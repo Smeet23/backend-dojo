@@ -23,7 +23,15 @@ export default function Home() {
         Four tracks for AI engineer interviews. Read each lesson, play with the widgets, then prove it with real-world scenarios.
       </p>
 
-      <ul className="mt-6 grid gap-2 sm:grid-cols-3">
+      <Link href="/today" className="mt-6 flex items-center justify-between gap-3 rounded-xl bg-accent px-4 py-4 text-white dark:text-bg">
+        <span>
+          <span className="block text-xs opacity-80">Daily session · 20–30 min</span>
+          <span className="text-lg font-semibold">Today&apos;s practice</span>
+        </span>
+        <span className="text-2xl">→</span>
+      </Link>
+
+      <ul className="mt-4 grid gap-2 sm:grid-cols-3">
         {TOOLS.map((t) => (
           <li key={t.href}>
             <Link href={t.href} className="block h-full rounded-xl border border-border bg-surface p-3 hover:border-accent">

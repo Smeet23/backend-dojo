@@ -18,6 +18,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "Grokstack",
+  appleWebApp: { capable: true, title: "Grokstack", statusBarStyle: "default" },
   description: "Understand backend, system design and AI engineering deeply: lessons, interactive widgets and real-world scenarios.",
 };
 
@@ -40,11 +41,12 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="min-h-full flex flex-col font-sans">
         <header className="sticky top-0 z-20 border-b border-border bg-bg/90 backdrop-blur">
           <nav className="mx-auto flex h-14 max-w-3xl items-center justify-between px-4">
-            <Link href="/" className="font-semibold tracking-tight">
+            <Link href="/" className="shrink-0 font-semibold tracking-tight">
               Grok<span className="text-accent">stack</span>
             </Link>
-            <div className="flex items-center gap-4">
-              <Link href="/plan" className="text-sm text-muted hover:text-text">Plan</Link>
+            <div className="flex items-center gap-3 sm:gap-4">
+              <Link href="/today" className="text-sm font-medium text-accent">Today</Link>
+              <Link href="/plan" className="hidden text-sm text-muted hover:text-text sm:inline">Plan</Link>
               <Link href="/mocks" className="text-sm text-muted hover:text-text">Mocks</Link>
               <PracticeLink />
               <SyncBadge />

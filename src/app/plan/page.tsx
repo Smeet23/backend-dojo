@@ -9,6 +9,10 @@ export default function PlanPage() {
     <div>
       <Link href="/" className="text-sm text-muted hover:text-text">← All tracks</Link>
       <h1 className="mt-4 text-3xl font-semibold tracking-tight">16-week plan</h1>
+      <p className="mt-3 rounded-xl border border-accent bg-accent-soft px-4 py-3 text-sm">
+        Interviews sooner than that? Use <Link href="/today" className="font-medium text-accent">Today</Link>: a daily 20–30 minute session
+        that works through the highest-value lessons first and spaces your reviews toward your interview date.
+      </p>
       <p className="mt-2 max-w-2xl text-muted">
         About 15 hours a week: 10 on the course for that block, 5 on DSA (Grind 75 by pattern, mostly mediums) and, from week 6, the AI
         coding drills. Applications start around week 10. At 20 hours a week, skip lessons marked Optional and it fits in about 12 weeks.
