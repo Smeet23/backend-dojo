@@ -139,4 +139,55 @@ export const quiz: Question[] = [
       "Validation runs after routing (which decides which rules apply) and before any business logic. Casting comes before the numeric checks, because query params arrive as strings.",
     lessonAnchor: "where-validation-runs",
   },
+  {
+    id: "backend-validation-bulk-body-bytes",
+    lectures: [9],
+    tags: ["validation"],
+    type: "number",
+    prompt:
+      "A bulk endpoint accepts up to 100 notes per request, and each title may be up to 200 characters. A UTF-8 character can take up to 4 bytes. What is the worst-case size of the titles alone, in bytes? Answer as a whole number.",
+    answer: 80000,
+    unit: "bytes",
+    explanation:
+      "100 × 200 characters × 4 bytes = 80,000 bytes. Length rules count characters but body caps count bytes, so size the cap from the worst case (about 100 KB here) and reject larger bodies before parsing.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-validation-duplicate-email-race",
+    lectures: [9],
+    tags: ["validation"],
+    type: "scenario",
+    prompt:
+      "The signup handler validates the body, then runs `SELECT ... WHERE email = ?` and inserts only if no row comes back. Once a week, two accounts appear with the same email, created about 20 ms apart. What is the cause, what is the fix, and what should the losing request get?",
+    fields: [
+      {
+        label: "Cause",
+        options: [
+          "Two requests both ran the check before either inserted",
+          "The email regex is too lenient",
+          "The frontend skipped its validation",
+          "The database is losing writes",
+        ],
+        answer: "Two requests both ran the check before either inserted",
+      },
+      {
+        label: "Fix",
+        options: [
+          "A unique index on the normalized email",
+          "A stricter email regex",
+          "Run the existence check twice",
+          "Disable the button after one click",
+        ],
+        answer: "A unique index on the normalized email",
+      },
+      {
+        label: "Losing request gets",
+        options: ["400 Bad Request", "409 Conflict", "422 Unprocessable Content", "500 Internal Server Error"],
+        answer: "409 Conflict",
+      },
+    ],
+    explanation:
+      "A check-then-insert in application code is a race; only the database can enforce uniqueness atomically. Index the normalized (trimmed, lowercased) email and map the constraint violation to 409, because the input is valid but clashes with existing state.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

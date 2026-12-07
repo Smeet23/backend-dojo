@@ -184,4 +184,35 @@ export const quiz: Question[] = [
       "Everyone reconnecting at once makes connecting the most expensive moment. Jitter spreads reconnects over time, and an edge cache for initial state keeps the storm away from core services. Sticky sessions don't help when the instance itself is gone.",
     lessonAnchor: "reconnect-storms",
   },
+  {
+    id: "backend-real-time-gateway-count",
+    lectures: [25],
+    tags: ["real-time"],
+    type: "number",
+    prompt:
+      "At peak, 2,000,000 users hold a WebSocket open. You cap each gateway instance at 50,000 connections to keep the blast radius of a crash small, and you want one spare instance on top. How many gateway instances do you run? Whole number.",
+    answer: 41,
+    unit: "instances",
+    explanation:
+      "2,000,000 / 50,000 = 40 instances to hold the load, plus one spare = 41. The cap is deliberately below what memory allows, because a crashed instance's clients all reconnect at once.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-real-time-direct-message-routing",
+    lectures: [25],
+    tags: ["real-time"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"User 42 is connected from a phone and a laptop, and the two sockets landed on different instances. Another user sends 42 a direct message, handled by a third instance. How does the message reach both devices?\"",
+    options: [
+      "Each instance subscribes to a topic like user:42 for every user connected to it, and the handling instance publishes the message to that topic",
+      "Store both socket objects in Redis so the third instance can write to them directly",
+      "Use sticky sessions so both of 42's devices always land on the same instance",
+      "Have the third instance open new WebSocket connections to 42's devices",
+    ],
+    answer: "Each instance subscribes to a topic like user:42 for every user connected to it, and the handling instance publishes the message to that topic",
+    explanation:
+      "A socket lives in one process's memory and can't be shared, and a server can't initiate a connection to a browser. Pub/sub on a per-user topic lets whichever instances hold 42's sockets deliver locally.",
+    lessonAnchor: "pubsub-between-instances",
+  },
 ];

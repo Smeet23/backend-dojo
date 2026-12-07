@@ -292,6 +292,64 @@ Egress is often the biggest surprise for media-heavy apps, which is why **Cloudf
 - Large files use **multipart** with a computed part size, SDK checksums rather than ETags, and the **abort-incomplete lifecycle rule**.
 - Downloads come from the **bucket or a CDN**, never through your API. **Ranges** give seeking, resuming and parallel downloads; **segments** give adaptive video.
 
+## Interview answer
+
+> "For large files I use multipart upload with presigned part URLs. My API creates the multipart upload, writes a pending row with the upload ID, computes the part size as the larger of 16 MB and file size divided by 10,000, and hands the browser presigned `UploadPart` URLs in batches. The browser sends four to six parts in parallel and retries only the parts that fail; on completion I call `CompleteMultipartUpload`, check the result with `HeadObject`, mark the row ready and emit an event for processing like transcoding. Resume works through `ListParts`. Every bucket gets an abort-incomplete-multipart lifecycle rule. Downloads never go through my API: public assets come from a CDN with content-addressed keys, private files through presigned or CDN-signed URLs."
+
+## Numbers to know
+
+- **Single `PUT`:** **5 GB** maximum.
+- **Multipart:** up to **10,000** parts, each **5 MiB to 5 GiB** (the last part can be smaller).
+- **Maximum object size:** about **50 TB** (48.8 TiB) on S3 as of 2026, raised from the long-standing 5 TB limit.
+- **Sweet-spot part size:** **16–64 MB**; client concurrency **4–6** parts.
+- **Request pricing shape (S3 Standard, long stable):** writes about **$0.005 per 1,000**, reads about **$0.0004 per 1,000**, so writes cost over 10× more.
+- **Egress:** internet egress from AWS starts around **$0.09 per GB**; R2 charges **$0** egress. Check current pricing pages (as of 2026).
+- **Cache lifetime for content-addressed assets:** `max-age=31536000` (one year) plus `immutable`.
+
+```text
+8 GB video on a 20 Mbps uplink:
+8,000,000,000 bytes x 8 bits / 20,000,000 bits/s = 3,200 s, about 53 minutes
+Part size = max(16 MB, 8 GB / 10,000) = 16 MB -> 500 parts
+A dropped connection costs one 16 MB part (about 6.4 s), not 53 minutes.
+```
+
+## Failure modes
+
+- **Invisible storage growth.** Abandoned multipart uploads are billed but never listed as objects. Symptom: bill grows faster than total object size. Notice it with S3 Storage Lens or `ListMultipartUploads`. Fix: the abort-incomplete lifecycle rule.
+- **Complete fails with `InvalidPart` or `InvalidPartOrder`.** The client sent a wrong or unquoted ETag, or the list out of order. Usually the root cause is CORS not exposing `ETag`, so the browser read `null`. Fix: expose `ETag`, sort parts by number before completing.
+- **Part 10,001.** A fixed small part size works in testing and fails on the first very large file, after tens of GB were transferred. Fix: compute part size from file size and validate it at init.
+- **Zero CDN hit rate.** Presigned GETs with per-request signatures make every URL unique. Symptom: CDN bill plus full bucket egress. Fix: rounded signing time or CDN signed cookies.
+- **Range request quirks behind proxies.** A proxy or compression layer strips `Range` or returns `200` with the full body. Symptom: video seeking downloads from byte zero. Fix: check for `206` and `Accept-Ranges: bytes` end to end, and don't gzip video.
+- **Duplicate processing.** The client calls complete twice, or the event is redelivered, and transcoding runs twice. Fix: make complete idempotent on the upload ID and make workers idempotent.
+
+## Likely follow-ups
+
+**How would you design video upload and playback for a YouTube-like product?**
+Multipart direct uploads into a raw bucket, a `file.uploaded` event on a queue, and transcoding workers that produce HLS or DASH renditions and segments into a separate bucket. Playback is a manifest plus segments served by a CDN, with signed cookies for private videos. The database tracks each video's state: uploading, processing, ready, failed.
+
+**What changes at 100× traffic?**
+Uploads already bypass the API, so the API load grows only by init and complete calls. Egress becomes the dominant cost, so CDN hit rate is the key metric, and transcoding capacity becomes the bottleneck, so it scales on queue depth. I'd consider a zero-egress provider or negotiated CDN pricing.
+
+**How do you guarantee the transcoder starts exactly when an upload is ready?**
+Write the ready status and an outbox row in one database transaction, then have a relay publish the event. Workers are idempotent on the upload ID, so at-least-once delivery is safe. That avoids the dual write of "update the database, then publish" where either step can fail alone.
+
+**How do you deduplicate identical uploads?**
+Have the client compute a SHA-256 before uploading and ask the API whether that hash already exists for the tenant. If it does, link the existing object instead of uploading. Verify the hash server-side afterwards, because the client could lie.
+
+## Common wrong answers
+
+- **"Compare the ETag with the file's MD5 to check integrity."** Multipart ETags end in `-N` and are not the file's MD5; use the SDK's checksums or your own SHA-256.
+- **"Use the biggest parts possible to reduce requests."** Parts are the retry unit; huge parts make every failure expensive on flaky networks.
+- **"Stream downloads through the API so we can check auth."** Check auth once, then hand out a presigned or CDN-signed URL; proxying ties up workers and doubles bandwidth.
+- **"Range requests need special server code."** Object stores and CDNs support `Range` natively; your job is not to break it in between.
+
+## Go deeper
+
+- [Design YouTube and Reels](/courses/system-design-interviews/design-youtube-and-reels): the transcoding pipeline, ABR and CDN design built on this lesson.
+- [Design Dropbox](/courses/system-design-interviews/design-dropbox): chunked, resumable sync and deduplication by content hash.
+- [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes): making "mark ready and publish an event" reliable.
+- [Index freshness and incremental ingestion](/courses/rag-fundamentals/index-freshness-and-incremental-ingestion): turning upload events into re-indexing for a RAG system.
+
 ## Cheat sheet
 
 - A single PUT tops out at 5 GB, fails all-or-nothing, and one TCP stream can't fill a fast link.

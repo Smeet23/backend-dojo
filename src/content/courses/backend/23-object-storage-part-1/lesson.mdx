@@ -492,6 +492,63 @@ A page on `app.notes.dev` uploading to `notes-uploads.s3.amazonaws.com` is makin
 If an upload **works with curl or Postman but fails in the browser**, it's almost always CORS. curl doesn't enforce CORS; browsers do. Check the bucket's CORS configuration first.
 </Callout>
 
+## Interview answer
+
+> "I keep files out of the app servers and out of the database. Bytes go in object storage like S3 or R2, and Postgres holds the index: which objects exist, who owns them, and their status. For uploads I use a two-phase flow: the client asks my API for permission, the API generates the key (`tenant/user/uuid`), writes a pending row, and returns a presigned POST whose policy pins the key prefix, content type and a `content-length-range`. The browser uploads straight to the bucket, then calls complete; I verify with `HeadObject` and flip the row to ready. A lifecycle rule and a sweeper job clean up anything left pending. Durability comes from the provider's erasure coding, but I still turn on versioning, because durability doesn't protect me from my own bugs."
+
+## Numbers to know
+
+- **Durability:** S3 is designed for **11 nines** (99.999999999%); availability is a separate, much lower SLA (99.9% for S3 Standard).
+- **Request rate per prefix (S3):** at least **3,500** writes and **5,500** reads per second per partitioned prefix, scaling up automatically after sustained load. Above that, `503 SlowDown`.
+- **Single `PUT`:** at most **5 GB**; anything larger must use multipart.
+- **`LIST`:** at most **1,000** keys per page.
+- **Presigned URL lifetime:** up to **7 days** with SigV4, and never longer than the credentials that signed it (STS or role credentials often expire within hours).
+- **Proxy and platform caps:** Nginx `client_max_body_size` defaults to **1 MB**; load balancer idle timeouts are commonly **60 s**; serverless and API gateway payloads are capped at single-digit MB.
+- **Latency:** first byte from object storage is typically **tens of milliseconds**, versus microseconds for local SSD.
+
+```text
+Buffered uploads on one 2 GB container:
+20 concurrent uploads x 100 MB each buffered in memory = 2,000 MB -> OOM-killed
+Streamed: 20 uploads x ~64 KB buffer = ~1.3 MB
+Direct-to-bucket with presigned POST: ~0 MB of upload data on your servers
+```
+
+## Failure modes
+
+- **Orphans in both directions.** Objects with no row (completion call never arrived) and rows pointing at missing objects (row marked ready without verifying). Symptom: storage bill grows faster than the `uploads` table; occasional `404` on download. Fix: never mark ready without `HeadObject`; lifecycle-expire the pending area; run a reconciliation job.
+- **Presigned URL `403` storms.** URLs signed with short-lived role credentials expire when the credentials do, even if `X-Amz-Expires` says longer. Symptom: uploads that start late fail with `ExpiredToken`. Fix: sign with long-enough credentials or keep expiry short and re-request.
+- **Clock skew.** A server clock a few minutes off makes every signature look expired or not yet valid. Symptom: `RequestTimeTooSkewed`. Fix: NTP on every host.
+- **Hot prefix.** Keys starting with a timestamp concentrate writes on one partition. Symptom: `503 SlowDown` on bursts. Fix: high-entropy prefixes and SDK retries with backoff.
+- **Accidental public bucket.** A policy or ACL change exposes user files. Fix: keep Block Public Access on at the account level and serve public content only through a CDN.
+- **Content-type spoofing.** The client claims `image/png` and uploads HTML or a script. Fix: check magic bytes in a background job, serve user files from a separate domain with `Content-Disposition: attachment` where possible.
+
+## Likely follow-ups
+
+**Why not store files in Postgres as `bytea`?**
+It works for small blobs, but it bloats the database, its backups and replication, and every byte read uses database connections and memory. Object storage is cheaper per GB, scales without capacity planning and can serve bytes directly to clients. Keep metadata in Postgres and bytes in the bucket.
+
+**How do you stop a user reading someone else's file?**
+The bucket stays private and every read goes through an authorization check in my API, which issues a short-lived presigned GET only after confirming ownership in the database. Encoding `tenant/user` in the key lets middleware reject a mismatched prefix before any lookup.
+
+**What changes at 100× upload traffic?**
+The API stays thin because bytes never touch it; the per-upload cost is two small API calls and two database writes. I'd watch key distribution for hot prefixes, move post-processing (thumbnails, scanning) to a queue triggered by bucket events, and batch the reconciliation job.
+
+**How do you scan uploads for malware without slowing the user?**
+Upload into a quarantine prefix, mark the row `pending_scan`, and let a bucket event trigger a scanner worker. Only after a clean result does the object move (copy and delete) or get tagged as ready, and only ready objects can be downloaded.
+
+## Common wrong answers
+
+- **"Use the original file name as the key."** Collisions overwrite silently and names carry hostile characters; generate the key server-side.
+- **"A presigned `PUT` with a 5-minute expiry limits abuse."** It limits time, not size; use a POST policy with `content-length-range`.
+- **"S3 is eventually consistent, so add a sleep after upload."** S3 has been strongly consistent for reads after writes since December 2020.
+- **"Eleven nines means we don't need backups."** Durability covers hardware loss, not deletes, bad overwrites or leaked credentials. Turn on versioning and cross-account replication.
+
+## Go deeper
+
+- [Design Dropbox](/courses/system-design-interviews/design-dropbox): uploads, chunking, sync and metadata at full system-design depth.
+- [AWS storage, data and messaging](/courses/devops-cloud/aws-storage-data-and-messaging): S3 storage classes, lifecycle rules and event notifications in AWS terms.
+- [API design drill: chat and ingestion](/courses/shipping-llm-apps/api-design-drill-llm-endpoints): designing the document-upload endpoints that feed a RAG pipeline.
+
 ## Cheat sheet
 
 - Files on an app server's disk break on deploys (ephemeral), across instances (1 in N hit rate), on growth (vertical-only disks) and on drive failure.

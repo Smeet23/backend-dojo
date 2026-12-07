@@ -138,4 +138,36 @@ export const quiz: Question[] = [
       "Code should be identical everywhere, with only configuration varying. Scattered environment checks are configuration chaos. Pointing staging at production keys risks real charges and real customer data.",
     lessonAnchor: "why-it-matters",
   },
+  {
+    id: "backend-config-pool-size",
+    lectures: [17],
+    tags: ["config"],
+    type: "number",
+    prompt:
+      "Postgres has max_connections = 400 and you reserve 40 for admin sessions and migrations. The app autoscales to at most 15 pods, and a rolling deploy can add 3 extra pods at once. What's the largest connection pool size per pod that can never exceed the limit? Answer as a whole number, rounded down.",
+    answer: 20,
+    unit: "connections",
+    explanation:
+      "400 - 40 = 360 connections for the app, shared by up to 15 + 3 = 18 pods. 360 / 18 = 20 per pod.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-config-secret-zero",
+    lectures: [17],
+    tags: ["config"],
+    type: "mcq",
+    prompt:
+      "Your services on EKS fetch secrets from AWS Secrets Manager. An interviewer asks how a pod authenticates to Secrets Manager in the first place without a stored credential. What do you answer?",
+    options: [
+      "Give the pod an IAM role through workload identity (IRSA or EKS Pod Identity) with read access to only its own secrets",
+      "Store an IAM access key in a Kubernetes Secret and mount it into every pod",
+      "Bake an access key into the container image at build time",
+      "Make the secrets readable without authentication inside the VPC",
+    ],
+    answer:
+      "Give the pod an IAM role through workload identity (IRSA or EKS Pod Identity) with read access to only its own secrets",
+    explanation:
+      "Workload identity lets the platform vouch for the pod and issue short-lived credentials, so no long-lived bootstrap key exists. A stored access key just moves the secret-zero problem somewhere easier to leak.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

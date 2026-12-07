@@ -151,4 +151,40 @@ export const quiz: Question[] = [
       "The query string is separated out first because it plays no part in matching. Routes are checked in order and the first full match wins. The handler gets raw strings, so it converts page itself.",
     lessonAnchor: "route-order-and-matching",
   },
+  {
+    id: "backend-routing-offset-cost",
+    lectures: [6],
+    tags: ["routing"],
+    type: "number",
+    prompt:
+      "A list endpoint uses offset pagination: OFFSET = (page − 1) × limit. A client requests GET /api/v1/notes?page=2500&limit=40. How many rows does the database read and throw away before returning the page? Answer as a whole number.",
+    answer: 99960,
+    unit: "rows",
+    explanation:
+      "OFFSET = (2,500 − 1) × 40 = 99,960 rows skipped, just to return 40. That cost grows with every page, which is why deep lists use cursor pagination.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-routing-move-post-endpoint",
+    lectures: [6],
+    tags: ["routing"],
+    type: "scenario",
+    prompt:
+      "You are moving POST /api/v1/notes to /api/v2/notes. For the migration window, old clients that still call v1 should be redirected without losing their request body, and they should be told when v1 will be removed. Choose the redirect status and the header that announces the removal date.",
+    fields: [
+      {
+        label: "Redirect status",
+        options: ["301 Moved Permanently", "302 Found", "303 See Other", "308 Permanent Redirect"],
+        answer: "308 Permanent Redirect",
+      },
+      {
+        label: "Header with the removal date",
+        options: ["Sunset", "Expires", "Retry-After", "Last-Modified"],
+        answer: "Sunset",
+      },
+    ],
+    explanation:
+      "308 requires the client to repeat the same method and body at the new URL, while 301 and 302 allow clients to switch a POST to a GET, and 303 always does. The Sunset header (RFC 8594) carries the date the old endpoint stops working; Expires is about caching.",
+    lessonAnchor: "common-wrong-answers",
+  },
 ];

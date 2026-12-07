@@ -181,4 +181,35 @@ export const quiz: Question[] = [
       "The producer serializes and enqueues before responding. The worker then takes the task (hidden, not deleted), runs the handler, and only after success sends the ack that lets the broker delete it.",
     lessonAnchor: "how-a-task-queue-works",
   },
+  {
+    id: "backend-task-queues-worker-sizing",
+    lectures: [14],
+    tags: ["task-queues"],
+    type: "number",
+    prompt:
+      "During a launch, 40 image-resize jobs arrive per second and each takes 1.5 seconds on average. Each worker process runs 10 jobs concurrently. What is the minimum number of worker processes needed to keep the queue from growing? Answer as a whole number.",
+    answer: 6,
+    unit: "worker processes",
+    explanation:
+      "By Little's law, jobs in progress = 40 × 1.5 = 60. At 10 concurrent jobs per process that is 60 / 10 = 6 processes; with fewer, arrivals outpace completions and queue depth climbs without bound.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-task-queues-postgres-queue",
+    lectures: [14],
+    tags: ["task-queues"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"You already run Postgres and don't want to add a broker yet. How do several workers safely pull jobs from a jobs table without two of them taking the same job or blocking each other?\"",
+    options: [
+      "Each worker runs SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1 inside a transaction, then marks the row done before committing",
+      "Each worker runs SELECT ... WHERE status = 'pending' LIMIT 1, then UPDATE status = 'running' in a separate statement",
+      "Each worker takes a table-level lock, picks the oldest job, and releases the lock",
+      "Workers rely on LISTEN/NOTIFY alone, so each job is delivered only to the worker that receives the notification",
+    ],
+    answer: "Each worker runs SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1 inside a transaction, then marks the row done before committing",
+    explanation:
+      "FOR UPDATE locks the claimed row and SKIP LOCKED makes other workers pass over it instead of waiting, so claims are exclusive and parallel. A separate SELECT then UPDATE races, a table lock serialises every worker, and notifications are lost when no worker is listening.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

@@ -43,7 +43,7 @@ The DORA research program surveyed tens of thousands of teams over many years an
 | Stability | **Change failure rate** | 4 of 100 deploys caused a problem: 4% |
 | Stability | **Failed deployment recovery time** | How long it takes to recover when a deploy goes wrong |
 
-In the 2024 report, the top group (roughly a fifth of teams) deployed on demand, had lead times under a day, a failure rate around 5% and recovered in under an hour. The bottom group deployed every one to six months, failed around 40% of the time and took about a week to recover.
+In the 2024 report, the top group (roughly a fifth of teams) deployed on demand, had lead times under a day, a failure rate around 5% and recovered in under an hour. The bottom group deployed every one to six months, failed around 40% of the time and took between a week and a month to recover.
 
 The striking finding is that **speed and stability are not a trade-off**. The teams that deploy most often are also the most stable. Why?
 
@@ -588,7 +588,7 @@ When Terraform creates a resource, it records the mapping from your block to the
 Three rules follow:
 
 1. **Don't lose the state.** Without it Terraform thinks nothing exists and plans to create everything again.
-2. **Keep it in one remote place with locking** (an S3 bucket with locking, Terraform Cloud and so on). Two people applying from different local copies will overwrite each other's changes.
+2. **Keep it in one remote place with locking** (an S3 bucket with locking, HCP Terraform and so on). Two people applying from different local copies will overwrite each other's changes.
 3. **Never commit it to Git.** State holds every attribute of every resource, including database passwords and keys. Store it encrypted with restricted access.
 
 ### Drift
@@ -680,6 +680,70 @@ Defences:
 - **Pin everything**: base images (ideally by digest), runtimes and every dependency through lock files. Never use `latest`.
 - **Scan** images and dependencies against public vulnerability databases in your pipeline, and actually act on the results.
 - Prefer small base images with fewer packages, so there's less to go wrong.
+
+## Interview answer
+
+**"Walk me through how a commit gets to production."**
+
+> Developers merge small changes to `main` at least daily. CI runs unit tests first, then builds one container image tagged with the commit hash, scans it and pushes it to a registry; nothing is ever rebuilt for production. The pipeline authenticates to the cloud with OIDC, so there are no stored keys. Deploy is a GitOps pull request that bumps the image digest; Argo CD or Flux applies it, and Kubernetes rolls it out behind readiness probes, ideally as a canary that is checked against the SLO and rolled back automatically. Unfinished features hide behind flags, and if a deploy hurts users the first move is rollback, then a blameless postmortem.
+
+**"What actually is a container?"**
+
+> A normal Linux process the kernel treats specially: namespaces limit what it can see, cgroups limit what it can use, and an OverlayFS stack of read-only image layers plus one writable layer gives it its own root filesystem. It shares the host kernel, which is why it starts in milliseconds and why it isolates less strongly than a VM.
+
+**"How do you deploy with zero downtime?"**
+
+> Run several replicas behind a Service, roll them with `maxUnavailable: 0`, and only send traffic to pods that pass readiness. Pods handle SIGTERM by failing readiness, finishing in-flight requests and exiting within the grace period. Because old and new versions overlap, API and schema changes are backward compatible, done as expand then contract.
+
+## Numbers to know
+
+- **Rolling update defaults**: `maxSurge` and `maxUnavailable` are both **25%**; surge rounds up and unavailable rounds down, so 3 replicas means 1 extra pod and 0 missing.
+- **Graceful shutdown**: Kubernetes waits **30 s** (`terminationGracePeriodSeconds`) after SIGTERM before SIGKILL.
+- **Error budgets**: 99.9% over 30 days is **43.2 minutes**; 99.99% is **4.3 minutes**. A burn rate of **14.4** spends 2% of a 30-day budget in one hour, the classic threshold for a fast-burn page.
+- **DORA 2024 elite**: on-demand deploys, lead time under a day, about **5%** change failure rate, recovery in under an hour.
+- **Certificates**: Let's Encrypt issues **90-day** certificates as of late 2026; it plans **64 days** from February 2027 and **45 days** from February 2028, so renew via ACME Renewal Information or at two-thirds of the lifetime, not on a fixed day 60.
+- **CI limits**: a GitHub Actions job is cancelled after **360 minutes** by default; set a much smaller `timeout-minutes` so hung jobs fail fast.
+- **CPU limits**: a CPU limit is enforced per **100 ms** CFS period, so a 500m limit means 50 ms of CPU per 100 ms, and a burst beyond it waits for the next period.
+
+```text
+Rollout time: 12 replicas, maxSurge 3 (25%), maxUnavailable 0
+New pod takes 40 s to pull, start and pass readiness
+Waves          = 12 / 3 = 4
+Rollout time   ≈ 4 × 40 s = 160 s (about 2.7 minutes), plus drain time
+With maxSurge 1 it would be 12 × 40 s = 8 minutes.
+```
+
+## Failure modes
+
+- **Every deploy causes a burst of 502s.** The pod was killed while the load balancer still sent it traffic, because endpoint removal and SIGTERM happen in parallel. Fix: a short `preStop` sleep, handle SIGTERM by draining in-flight requests, and keep `maxUnavailable: 0`.
+- **p99 latency spikes while average CPU looks low.** The container hits its CPU limit inside each 100 ms period and gets throttled. You see it in the cgroup's throttled-periods metric. Fix: raise or remove CPU limits for latency-sensitive services and keep accurate requests.
+- **CrashLoopBackOff right after a deploy.** Usually a missing env var, Secret or ConfigMap key, or a migration that hasn't run. `kubectl logs --previous` and `kubectl describe pod` show the reason; the readiness gate keeps old pods serving, so roll back and fix config.
+- **Rollback doesn't fix it.** The new version ran a destructive migration (dropped or renamed a column), so the old code can't read the schema. Fix: expand-contract migrations, so every schema state works with both the current and previous release.
+- **Certificate expires in production.** Auto-renewal failed silently weeks ago (DNS change, port 80 blocked, rate limit). Fix: monitor days-to-expiry from outside and alert at 14 days.
+
+## Likely follow-ups
+
+**How do you change a database schema without downtime?** Expand, migrate, contract. Add the new column or table in a backward-compatible way, deploy code that writes both and reads the new one, backfill in batches, then in a later release stop using the old column and drop it. Each step is separately deployable and rollback-safe.
+
+**Rollback or roll forward?** Roll back by default, because it is fast, rehearsed and restores a known-good state. Roll forward only when rollback is impossible (a data migration already ran, an external API changed) or the fix is trivial and already tested. Feature flags give a third option: turn the feature off without any deploy.
+
+**What changes when you go from 5 services to 200 and 100× the deploys?** Pipelines become a paved road: shared templates, build caching, policy checks and progressive delivery that promotes or rolls back on SLO metrics with no human watching. GitOps across several clusters and regions replaces per-team scripts, a platform team owns the internal developer platform, and per-service SLOs with burn-rate alerts replace threshold alerts on CPU.
+
+**How do you handle secrets in Kubernetes?** Plain Secrets are only base64-encoded and are stored unencrypted in etcd unless you enable encryption at rest, so I'd enable that, restrict RBAC, and source values from a cloud secret manager through something like External Secrets. Workloads get cloud access through workload identity rather than long-lived keys, the same idea as OIDC in CI.
+
+## Common wrong answers
+
+- **"A container is a lightweight VM."** It is a host process sharing the host kernel; isolation comes from namespaces and cgroups. A kernel exploit inside a container reaches the host, which is why VMs or sandboxed runtimes are used for untrusted code.
+- **"Rolling updates mean zero downtime, done."** They mean two versions serve at once, so APIs, message formats and schemas must be compatible with both, and pods must drain on SIGTERM.
+- **"Put the database check in the liveness probe so broken pods restart."** That turns a database slowdown into a restart storm. Dependencies belong in readiness, if anywhere.
+- **"We aim for 100% uptime."** No real service hits it, and each extra nine costs ten times more. Pick an SLO from what users notice and spend the budget on shipping.
+
+## Go deeper
+
+- [Production Docker for LLM services](/courses/devops-cloud/production-docker-for-llm-services): multi-stage builds, layer order, non-root images and CUDA image size in practice.
+- [Kubernetes for app engineers](/courses/devops-cloud/kubernetes-for-app-engineers): probes, rollouts, Ingress and how to debug failing pods.
+- [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates): GitHub Actions from PR to prod with OIDC, quality gates and rollback.
+- [Observability, SLOs and incidents](/courses/devops-cloud/observability-slos-and-incidents): RED and USE metrics, OpenTelemetry and burn-rate alerting.
 
 ## Cheat sheet
 

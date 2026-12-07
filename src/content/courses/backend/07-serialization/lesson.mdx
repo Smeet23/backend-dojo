@@ -74,7 +74,7 @@ A JSON document is a single **value**, and there are exactly six kinds:
 |---|---|---|
 | object | `{"id": 7}` | Keys **must be double-quoted strings** |
 | array | `["home", "work"]` | Ordered, may mix types |
-| string | `"Groceries"` | **Double quotes only**; escapes like `\n`, `\"`, `é` |
+| string | `"Groceries"` | **Double quotes only**; escapes like `\n`, `\"`, `\u00e9` |
 | number | `42`, `-3.5`, `1e9` | No `NaN`, `Infinity`, leading zeros or hex |
 | boolean | `true`, `false` | Lowercase |
 | null | `null` | An explicit "no value" |
@@ -154,6 +154,58 @@ Content-Type: application/json
 ```
 
 Notice the ID sent as a string and the timestamp as ISO-8601: two deliberate choices that keep the browser's deserializer from losing information.
+
+## Interview answer
+
+**"JSON or Protobuf?"** "JSON for anything public or browser-facing: every language reads it, I can debug it by eye, and the cost is fine at normal request rates. Protobuf with gRPC for high-volume service-to-service traffic, where a shared schema gives smaller payloads, faster parsing, generated types on both ends and clear rules for evolving the schema. The deciding questions are who the consumers are, how many messages per second we send, and whether we can share a schema."
+
+**"What goes wrong with serialization?"** "Information that JSON can't represent. 64-bit IDs lose precision in JavaScript past 2^53, so I send them as strings. Dates have no type, so I send ISO-8601 in UTC. Money goes as integer cents or a decimal string, never a float. Missing and `null` mean different things in a PATCH. And deserialization is untrusted input: I cap body size, map the body into an explicit request type and validate it, and never feed outside data to a format that can rebuild arbitrary objects."
+
+## Numbers to know
+
+- **2^53 − 1 = 9,007,199,254,740,991:** the largest integer a JavaScript number holds exactly. Snowflake-style 64-bit IDs pass it.
+- **Base64 adds a third:** every 3 bytes become 4 characters. Binary data inside JSON is about 33% bigger before compression.
+- **Express's `express.json()` limit is 100 KB by default** and returns `413` above it. Go's decoder has no limit until you wrap the body in `http.MaxBytesReader`.
+- **gRPC's default maximum received message is 4 MB.** Larger payloads need streaming or a raised limit on both sides.
+- **Protobuf field numbers 1–15 encode their tag in 1 byte**, so give them to the most frequent fields. Numbers 16–2047 take 2 bytes.
+- **Size:** Protobuf is typically several times smaller than the same data as JSON, and gzip narrows the gap a lot. Measure with your own payloads before switching.
+
+```text
+Image upload inside a JSON body as base64:
+  30 MB file × 4/3 = 40 MB of JSON text, plus parsing it all into memory
+→ upload the bytes with multipart or a presigned URL, and keep JSON for metadata
+```
+
+## Failure modes
+
+- **Serializing ORM entities straight into responses.** Symptom: `password_hash` or internal flags show up in an API response, usually spotted by a client or a security review. Fix: explicit response types (DTOs) that list exactly which fields go out.
+- **A renamed or removed field.** Symptom: an older mobile client shows blank values or crashes after a deploy, with no server errors. JSON decoders silently fill missing fields with defaults. Fix: add new fields, keep old ones until clients have migrated, and use contract tests. In Protobuf, never reuse a field number; mark old ones `reserved`.
+- **Wrong or missing `Content-Type`.** Symptom: the handler sees an empty or undefined body and throws a `500`, because the JSON parser only runs for `application/json`. Fix: reject unsupported content types with `415 Unsupported Media Type` before the handler runs.
+- **Timezone-naive timestamps.** Symptom: due dates off by hours for users in some regions, or shifting at daylight-saving changes. Fix: store and send UTC with an explicit `Z` or offset, and convert to local time only for display.
+- **Oversized or deeply nested payloads.** Symptom: memory or CPU spikes and crashes from a few requests. Fix: a body size cap at the proxy and the app, and a parser with a nesting depth limit.
+
+## Likely follow-ups
+
+**How do you evolve a Protobuf schema without breaking anyone?** Add new fields with new numbers, and old readers skip fields they don't know. Never change a field's number or type, and when a field is deleted, mark its number and name `reserved` so nobody reuses them. Renaming a field is safe on the wire, because only the number is sent, but it breaks JSON mappings and generated code.
+
+**Your TypeScript handler does `req.body as Note`. Is the body validated?** No. TypeScript types are erased at compile time, so the cast checks nothing at runtime and `{"title": 42}` passes straight through. Parse the body with a runtime schema such as Zod, and use the parsed result.
+
+**How would you return a 2 GB export?** Not as one JSON array, because both sides would have to hold it all in memory. Stream it as newline-delimited JSON (one object per line) or CSV with chunked transfer, reading rows from a database cursor. For very large or slow exports, write the file to object storage in a background job and return a download link.
+
+**What changes at 100× traffic?** JSON encoding and decoding can become a real share of CPU, and profiles show it near the top. First shrink payloads: drop unused fields, paginate and compress. Then use a faster serializer or cache serialized bytes for hot read-only responses. For internal hops with enough volume, move to Protobuf or another binary format.
+
+## Common wrong answers
+
+- **"JSON is a JavaScript object."** JSON is a text format defined by RFC 8259. A JavaScript object is an in-memory value, and it can hold things JSON can't (`undefined`, functions, `Map`, `BigInt`).
+- **"Protobuf is faster, so use it everywhere."** Browsers can't call native gRPC without gRPC-Web or a proxy, binary payloads are harder to debug, and every client needs the schema. Use it where volume or the contract between services justifies it.
+- **"Floats are fine for prices."** `0.1 + 0.2` gives `0.30000000000000004`. Use integer minor units (cents) or decimal strings, and a decimal type in the database.
+- **"If deserialization succeeds, the input is valid."** Parsing only proves the bytes are well-formed JSON. Types, required fields, ranges and unknown fields still need a validation step.
+
+## Go deeper
+
+- [Structured outputs](/courses/llm-fundamentals/structured-outputs): getting LLMs to emit JSON that matches a schema, and parsing it safely.
+- [API design in a system design round](/courses/system-design-interviews/api-design-in-system-design): choosing request and response shapes for an interview design.
+- [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses): serializing a response as a stream of events instead of one body.
 
 ## Cheat sheet
 

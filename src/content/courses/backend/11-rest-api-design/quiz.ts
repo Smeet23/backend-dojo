@@ -227,4 +227,45 @@ export const quiz: Question[] = [
       "Statelessness means every request carries everything needed to process it. Server-side session state only lives on one machine, so requests routed to the other five fail. Send the project ID on each request (in the path, query or body) instead.",
     lessonAnchor: "fieldings-constraints",
   },
+  {
+    id: "backend-rest-api-design-deep-offset",
+    lectures: [11],
+    tags: ["rest-api-design"],
+    type: "number",
+    prompt:
+      "A list endpoint uses offset pagination: OFFSET (page - 1) × limit. A client requests page 2,501 with limit 40. How many rows does the database read and throw away before returning the page? Answer as a whole number.",
+    answer: 100000,
+    unit: "rows",
+    explanation:
+      "(2,501 - 1) × 40 = 100,000 skipped rows, so the query walks 100,040 rows to return 40. Cursor pagination reads about 40 index entries at any depth.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-rest-api-design-idempotency-key",
+    lectures: [11],
+    tags: ["rest-api-design"],
+    type: "scenario",
+    prompt:
+      "Interviewer follow-up: you add an Idempotency-Key header to POST /payments, following the IETF Idempotency-Key draft. How should the server respond in each case?",
+    fields: [
+      {
+        label: "Same key and same body, first request already succeeded",
+        options: ["Return the stored original response", "Create a second payment", "409 Conflict", "422 Unprocessable Content"],
+        answer: "Return the stored original response",
+      },
+      {
+        label: "Same key, different body",
+        options: ["Return the stored original response", "Create a second payment", "409 Conflict", "422 Unprocessable Content"],
+        answer: "422 Unprocessable Content",
+      },
+      {
+        label: "Same key while the first request is still processing",
+        options: ["Return the stored original response", "Create a second payment", "409 Conflict", "422 Unprocessable Content"],
+        answer: "409 Conflict",
+      },
+    ],
+    explanation:
+      "A true retry replays the stored result, so the client sees one payment. Reusing a key for a different payload is a client bug the draft answers with 422, and a concurrent duplicate gets 409 so the client waits and retries instead of racing the first request.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

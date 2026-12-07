@@ -43,7 +43,7 @@ HTTP has evolved mainly to use connections more efficiently:
 |---|---|
 | HTTP/1.0 | A **new TCP connection for every request**. Slow, because every request pays the setup cost. |
 | HTTP/1.1 | **Persistent connections**: many requests reuse one connection. Also added chunked transfer and better caching. Still very common. |
-| HTTP/2 | **Multiplexing**: many requests in flight at once on one connection. Binary framing, header compression (HPACK), server push. |
+| HTTP/2 | **Multiplexing**: many requests in flight at once on one connection. Binary framing, header compression (HPACK). Server push was in the spec, but browsers have since dropped it. |
 | HTTP/3 | Runs on **QUIC over UDP**. Faster setup, better on lossy networks, and no head-of-line blocking (one slow packet no longer stalls everything). |
 
 For backend work, the takeaway is simple: **a connection is established, then messages flow over it.**
@@ -220,7 +220,7 @@ Hand-managing ETags is error-prone: forget to update one and clients keep showin
 
 Opening a TCP connection is expensive, so since HTTP/1.1 connections are **persistent by default**: many request/response pairs reuse the same connection.
 
-- `Connection: keep-alive` explicitly asks to keep it open, optionally with a timeout and a max request count.
+- `Connection: keep-alive` explicitly asks to keep it open, optionally with a `Keep-Alive` header giving a timeout and a max request count.
 - `Connection: close` closes it after the response, which was the HTTP/1.0 behaviour.
 
 You'll rarely touch these yourself, because the defaults are sensible.
@@ -238,6 +238,63 @@ You'll rarely touch these yourself, because the defaults are sensible.
 - **HTTPS** is simply **HTTP over TLS**.
 
 At the application level, that's all you need: use HTTPS everywhere, and let your platform or proxy handle the certificates.
+
+## Interview answer
+
+**"Walk me through an HTTP request."** "The client opens a connection, which is a TCP handshake plus a TLS 1.3 handshake, or one combined QUIC handshake on HTTP/3. Then it sends a start line, headers and an optional body. HTTP is stateless, so every request carries its own credentials, and that is what lets any server behind a load balancer answer it. The method states intent and tells every hop whether a retry is safe: GET, PUT and DELETE are idempotent, POST is not. The status code tells the client what happened without parsing the body. I reuse connections, compress bodies and set cache headers so the second request costs less than the first."
+
+**"Explain CORS."** "CORS is the browser relaxing the same-origin policy because the server opted in through headers. It protects the user's browser, not my API: curl ignores it, and the server still processes a simple request even when the browser hides the response. A JSON or authenticated cross-origin call is preflighted with OPTIONS, so I answer preflights from an origin allowlist and set `Access-Control-Max-Age` to avoid paying that extra round trip on every call."
+
+**"How does HTTP caching work?"** "`Cache-Control` says how long a response is fresh. After that, the client revalidates with `If-None-Match` and the ETag, and gets a bodyless `304` if nothing changed. Anything user-specific gets `Cache-Control: private` or `no-store` so a shared cache or CDN never serves it to someone else."
+
+## Numbers to know
+
+- **Ports:** 80 for HTTP and 443 for HTTPS. HTTP/3 also uses 443, over UDP.
+- **Round trips before the first response byte** on a new connection: TCP takes 1 RTT, TLS 1.3 adds 1 (TLS 1.2 added 2), and the request itself takes 1. HTTP/3 merges transport and TLS setup into 1 RTT.
+- **6 connections per origin:** the cap browsers put on HTTP/1.1 connections. HTTP/2 multiplexes over one connection, and RFC 9113 recommends allowing at least 100 concurrent streams.
+- **Preflight cache:** Chromium caps `Access-Control-Max-Age` at 2 hours (7200 s) and Firefox at 24 hours, as of 2026. A longer value is silently shortened.
+- **Header size:** Node.js rejects request headers over 16 KB by default with `431`. Nginx allows 8 KB per header line by default. Bloated cookies are the usual cause.
+- **Nginx defaults:** `proxy_read_timeout` is 60 s (then `504`), and `client_max_body_size` is 1 MB (then `413 Content Too Large`).
+- **Compression:** gzip or Brotli usually shrinks JSON by 70–90%, because JSON repeats the same keys.
+
+```text
+Cost of not reusing connections (RTT = 80 ms, HTTP/1.1 over TLS 1.3):
+  new connection per request = TCP 1 + TLS 1 + request 1 = 3 RTT = 240 ms
+  10 sequential requests, new connection each   = 10 × 240        = 2,400 ms
+  10 sequential requests, one kept-alive conn   = 240 + 9 × 80    =   960 ms
+```
+
+## Failure modes
+
+- **Keep-alive timeout race behind a load balancer.** Symptom: rare, random `502`s that no app log explains. Node's default `keepAliveTimeout` is 5 s and an AWS ALB keeps idle connections for 60 s, so the app closes a socket just as the balancer reuses it. Fix: set the app's keep-alive timeout above the balancer's idle timeout.
+- **Reflecting any `Origin` with `Access-Control-Allow-Credentials: true`.** Symptom: nothing, until another site reads your users' data with their cookies. You find it in a security review or scanner. Fix: check the origin against an explicit allowlist.
+- **Caching per-user responses in a shared cache.** Symptom: users see someone else's account page after a CDN change. Fix: `Cache-Control: private` or `no-store` on authenticated responses, and `Vary` on any header the response depends on (`Origin`, `Accept-Encoding`).
+- **Timeouts that retry a POST.** Symptom: duplicate orders or emails at the same moments as latency spikes. A client or proxy gave up and retried a request that had actually succeeded. Fix: idempotency keys on create endpoints, and no automatic retries of non-idempotent methods.
+- **Header bloat.** Symptom: some users get `400` or `431` on every request while others are fine; they have accumulated large cookies. Fix: keep session state server-side and send only a session ID cookie.
+
+## Likely follow-ups
+
+**Is PATCH idempotent?** Not by definition. A JSON Merge Patch that sets `title` to a value is idempotent in practice, but a patch that says "append this tag" or "increment the count" is not. If clients may retry PATCHes, design them as "set" operations or require an idempotency key.
+
+**How would you make `POST /payments` safe to retry?** The client sends an `Idempotency-Key` header with a unique value per logical attempt. The server stores the key with a hash of the request and the final response, inside the same transaction as the payment. A repeat with the same key returns the stored response, a repeat while the first is still running gets `409`, and keys expire after about 24 hours.
+
+**When does HTTP/3 actually help?** On lossy or mobile networks. HTTP/2 multiplexes streams over one TCP connection, so a single lost packet stalls every stream until it is retransmitted. QUIC recovers loss per stream, sets up in fewer round trips and survives a network change (Wi-Fi to cellular) without reconnecting. Between services in one data center, the gain is small.
+
+**What changes at 100× traffic?** Put a CDN in front of anything cacheable and set honest `Cache-Control` headers, so most reads never reach the origin. Terminate TLS at the load balancer and keep pooled, long-lived connections to upstreams. Compress at the edge, add rate limits that return `429` with `Retry-After`, and make every endpoint clients may retry idempotent, because at this scale retries become a large share of traffic.
+
+## Common wrong answers
+
+- **"CORS protects my API from other sites."** It only stops a browser from showing the response to another origin's JavaScript. Any script or server can call your API directly, so authentication and authorization still do the protecting.
+- **"HTTPS hides which site I'm visiting."** It encrypts the path, query, headers and body. The hostname is still visible through DNS and the TLS SNI field unless Encrypted Client Hello is in use, and the server's IP address is always visible.
+- **"Stateless means the app has no sessions."** HTTP has no memory between requests, but apps keep state in cookies, tokens, databases and Redis. A "stateless server" means that state lives outside the process, so any instance can serve any request.
+- **"A `304` means the server did no work."** The server still received the request and checked the ETag. It saves bandwidth and body serialization, not the request itself; only a fresh cache entry (`max-age`) avoids the round trip.
+
+## Go deeper
+
+- [Networking, DNS and proxies](/courses/system-design-interviews/networking-dns-and-proxies): what sits between client and server, and where TLS ends.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): idempotency keys and safe retries in a design round.
+- [Caching at scale](/courses/system-design-interviews/caching-at-scale): CDNs and cache layers beyond the browser.
+- [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses): SSE over HTTP for token streaming.
 
 ## Cheat sheet
 

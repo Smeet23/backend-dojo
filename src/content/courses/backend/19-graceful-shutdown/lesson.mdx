@@ -153,6 +153,68 @@ Notice the 25-second timeout: shorter than Kubernetes' default 30-second grace p
 In a container, your app must actually **receive** the signal. If it's started through a shell script, the shell may be the main process and swallow SIGTERM, so your app never hears it and gets SIGKILLed after the grace period. Use `exec` in start scripts, or run the binary directly.
 </Callout>
 
+## Interview answer
+
+> When the process gets SIGTERM, I treat it exactly like SIGINT and run one shutdown path. First I fail the readiness probe and wait a few seconds, because the load balancer and Kubernetes endpoints learn about the shutdown at the same moment my process does, not before. Then I stop the listener, let in-flight requests finish under a hard deadline that sits inside the grace period, stop workers from pulling new jobs and requeue anything unfinished, flush logs and traces, close Redis and the database pool last, and exit 0. Anything that can't finish in that window shouldn't be running in a request handler in the first place: it belongs in a job queue with idempotent retries, because SIGKILL and machine crashes will happen anyway.
+
+## Numbers to know
+
+- **Kubernetes grace period:** `terminationGracePeriodSeconds` defaults to **30 s**, and the `preStop` hook runs inside that same budget, not before it.
+- **Docker:** `docker stop` waits **10 s** before SIGKILL (change it with `--time` or `stop_grace_period` in Compose).
+- **AWS ALB deregistration delay:** defaults to **300 s**. Most HTTP APIs lower it to 10–30 s, or deploys crawl.
+- **Exit codes:** `143` = killed by SIGTERM (128 + 15), `137` = killed by SIGKILL (128 + 9), which is also what an OOM kill looks like.
+- **preStop sleep:** 5–10 s is the usual pause to let endpoint removal reach every node and proxy. Kubernetes has a built-in `sleep` action for this (stable since v1.32, as of 2026), so you don't need a `sleep` binary in the image.
+- **Requests in flight** follow Little's law: in-flight = arrival rate × average latency.
+
+```text
+Budget for a 30 s grace period:
+  preStop sleep (endpoints update)   5 s
+  drain HTTP + finish current jobs  20 s
+  flush telemetry, close pools       3 s
+  safety margin before SIGKILL       2 s
+                                    ----
+                                    30 s
+
+In flight at SIGTERM: 800 req/s x 0.15 s = 120 requests to drain
+```
+
+## Failure modes
+
+- **Spike of 502s on every deploy.** The pod closed its listener while the load balancer still had it in rotation. You see it as 5xx bursts lined up with rollout times. Add a preStop sleep or fail readiness before closing the listener.
+- **Deploys always take exactly the grace period.** The app never sees SIGTERM (shell as PID 1, or a wrapper that doesn't forward signals). Logs show no shutdown message and exit code 137. Use `exec` in the entrypoint, or a tiny init such as `tini`.
+- **WebSockets or streams never close.** Go's `Shutdown` doesn't wait for hijacked connections, and Node's `server.close()` waits for connections that are still active. The drain hangs until SIGKILL. Track long-lived connections yourself, send a close frame or a "reconnect" event, then close them.
+- **Duplicate side effects after a deploy.** A worker was killed mid-job, the queue redelivered it, and the job ran twice: a second email, a second charge. Make jobs idempotent with an idempotency key, and extend or release the job lease on shutdown.
+- **Lost telemetry around the incident.** The last seconds of logs and traces sat in an in-memory buffer that was never flushed. The gap shows up exactly where you need evidence. Flush exporters before exit.
+- **"Database is closed" errors at shutdown.** Cleanup ran in the wrong order, or on a separate goroutine that raced the drain. Make shutdown one sequential path.
+
+## Likely follow-ups
+
+**Kubernetes sends SIGTERM and removes the pod from endpoints at the same time. Why is that a problem?**
+The two happen in parallel, and kube-proxy, ingress controllers and cloud load balancers update over the next few seconds. If the app closes its listener immediately, requests still being routed to it get refused. A short preStop sleep, or keeping the listener open briefly after SIGTERM while readiness fails, covers that propagation window.
+
+**How do you shut down a queue worker that's halfway through a 10-minute job?**
+Stop pulling new jobs, then either finish the current one if it fits in the grace period, or checkpoint progress and release it back to the queue. For SQS that means the message simply becomes visible again after its visibility timeout. Either way the job must be safe to run twice, because a crash gives you no shutdown hook at all.
+
+**What changes at 100× traffic, with 300 pods rolling out?**
+Shutdown quality turns into deploy speed and error budget. Each pod has far more in flight, so drain time grows, and rollout settings (`maxSurge`, `maxUnavailable`, PodDisruptionBudgets) decide how many pods drain at once. You also need connection-level care: clients with long keep-alive pools should get `Connection: close` or HTTP/2 GOAWAY so they move to new pods instead of hammering a closing one.
+
+**How do you prove graceful shutdown works?**
+Run a load test while doing a rolling restart and assert zero non-2xx responses and no duplicate side effects. Watch exit codes (143 or 0, never 137) and the duration of terminating pods. It's cheap to put in CI against a staging cluster.
+
+## Common wrong answers
+
+- **"I catch SIGKILL and clean up there."** SIGKILL can't be caught or ignored. Cleanup belongs in the SIGTERM path, and correctness after SIGKILL comes from idempotency and transactions.
+- **"Just raise the grace period to 10 minutes."** That makes every deploy and every node drain slow, and a stuck request blocks the rollout. Move long work to background jobs instead.
+- **"Graceful shutdown means data is never lost."** It only covers planned stops. Crashes, OOM kills and lost hosts skip it entirely, so durable writes, transactions and redelivery still have to be correct.
+- **"Closing the listener is enough."** Without coordinating with the load balancer, traffic keeps arriving for a few seconds and fails.
+
+## Go deeper
+
+- [Kubernetes for app engineers](/courses/devops-cloud/kubernetes-for-app-engineers): probes, rollouts and pod lifecycle settings that drive the shutdown timeline.
+- [Long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows): moving work out of the request so deploys don't have to wait for it.
+- [Durable execution](/courses/agents-mcp/durable-execution): checkpointing long agent runs so a killed process resumes instead of starting over.
+- [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses): what happens to open SSE streams when the pod serving them goes away.
+
 ## Cheat sheet
 
 - Zero-downtime deploys still stop old instances; graceful shutdown makes that moment safe.

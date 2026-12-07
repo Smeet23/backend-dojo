@@ -440,6 +440,72 @@ if (!user || !ok || user.locked) {
 }
 ```
 
+## Interview answer
+
+**"Sessions or JWTs?"**
+
+> For our own browser app I use server-side sessions: a random 128-bit ID in an HttpOnly, Secure, SameSite=Lax cookie, with the session record in Redis. Revocation is a key delete, "log out other devices" is a list query, and the lookup costs well under a millisecond. I switch to JWTs when many services or third parties have to verify identity without calling home. Then access tokens live 5 to 15 minutes, are signed with an asymmetric key published as a JWKS, and come with rotating refresh tokens that are stored server-side, so revocation is still possible.
+
+**"How does Sign in with Google work?"**
+
+> It's OpenID Connect on top of OAuth 2.0, using the authorization code flow with PKCE. We redirect to Google with a `state` value and a code challenge, get a short-lived code back, and exchange it server to server for an ID token and an access token. We verify the ID token's signature, `iss`, `aud` and `exp`, map `sub` to a local user, and start our own session. The access token is only used to call Google APIs.
+
+**"How do you do authorization?"**
+
+> Authentication middleware attaches the identity, and every handler checks a permission plus ownership: RBAC answers "can members edit notes?", and a query scoped to the caller answers "is this their note?". Missing identity is 401, missing permission is 403, and for objects the caller shouldn't even know exist I return 404.
+
+## Numbers to know
+
+- **Access token lifetime:** 5 to 15 minutes. **Refresh token:** days to weeks, rotated on every use.
+- **Session ID entropy:** OWASP asks for at least 64 bits; 128 random bits (16 bytes) is the usual choice.
+- **Argon2id, OWASP minimum (as of 2026):** 19 MiB of memory, 2 iterations, parallelism 1. **bcrypt:** cost 10 or more, and it only reads the first **72 bytes** of the password.
+- **Cookie size:** browsers guarantee about **4 KB** per cookie, so a JWT stuffed with claims can stop fitting.
+- **Redis session lookup:** well under 1 ms inside one data centre. **JWT signature check:** microseconds of CPU, no network.
+- **Status codes:** 401 = no valid identity, 403 = known identity without permission, 429 = too many login attempts.
+
+```text
+Credential-stuffing load on login:
+  attack rate          = 2,000 attempts/s
+  Argon2id cost        = 50 ms of one core per attempt
+  CPU needed           = 2,000 × 0.05 = 100 cores, just hashing
+  → rate-limit per IP and per account BEFORE the hash runs
+```
+
+## Failure modes
+
+- **Login endpoint melts under credential stuffing.** Symptom: CPU pinned on the auth service, login latency in seconds. You notice it in a spike of 401s from a few ASNs or IPs. Fix: rate limiting before hashing, per account and per IP, plus breached-password checks and MFA.
+- **Clock skew rejects valid tokens.** Symptom: a few servers return 401 for freshly issued JWTs. You notice 401s correlated with one host. Fix: NTP everywhere and a small leeway (30 to 60 seconds) on `exp`, `nbf` and `iat`.
+- **Signing key rotation logs everyone out.** Symptom: a wall of 401s right after a deploy. Fix: publish the new key in the JWKS before signing with it, keep the old key until every token it signed has expired, and pick the key by `kid`.
+- **Refresh token race.** Symptom: users randomly logged out on mobile. Two tabs or requests refresh at once, rotation invalidates one token, and reuse detection revokes the whole family. Fix: a short grace window for the previous token, or a single in-flight refresh on the client.
+- **Session store outage.** Symptom: every request returns 401 or 500 when Redis is down. Fix: replicated Redis with failover, alerts on store errors, and failing closed (no access) rather than open.
+
+## Likely follow-ups
+
+**How do you revoke a JWT immediately?**
+You can't without state. The usual answer is short access tokens plus revocable refresh tokens. If a disabled account must stop working within seconds, keep a small "revoked after" timestamp per user, push it to every service through pub/sub into memory, and reject tokens whose `iat` is older. That's a cheap in-memory check, not a per-request network lookup.
+
+**Why PKCE if we already have a client secret?**
+PKCE binds the authorization code to the client that started the flow: the client sends a hash of a random verifier up front and the verifier itself at exchange time. A stolen code is useless without the verifier. RFC 9700, the 2025 OAuth security best practice, requires it for public clients and recommends it for confidential ones, and the OAuth 2.1 draft makes it the default for every client.
+
+**What changes at 100× traffic, across several regions?**
+Session lookups become cross-region calls, so either keep sessions region-local with sticky routing or move to JWTs verified locally with a cached JWKS. Login hashing becomes a real CPU cost, so the auth service scales separately from the API. Rate limits need a shared counter per region.
+
+**How would you store API keys you issue?**
+Generate 32 random bytes, show the key once, and store only its SHA-256 hash plus a short visible prefix for lookup and display. A fast hash is fine here because the key is high-entropy, unlike a human password. Scope each key, record last-used time, and support rotation with two active keys.
+
+## Common wrong answers
+
+- **"JWTs are more secure than sessions."** They're a different trade-off: easier to scale, harder to revoke. For a single browser app, sessions are usually the safer choice.
+- **"I store the JWT in localStorage."** Any XSS reads it. In browsers, use an HttpOnly cookie, and handle CSRF with SameSite plus a CSRF token for state-changing requests.
+- **"OAuth is for login."** OAuth is delegated authorization; login is OpenID Connect and its ID token. Treating an access token as proof of identity is a known vulnerability.
+- **"I hash passwords with SHA-256 and a salt."** Too fast: GPUs try billions per second. Use Argon2id or bcrypt with a tuned cost.
+
+## Go deeper
+
+- [Auth for remote MCP servers](/courses/agents-mcp/mcp-auth): OAuth 2.1, PKCE and protected-resource metadata applied to MCP servers.
+- [Permission-aware retrieval](/courses/rag-fundamentals/permission-aware-retrieval): carrying authorization into retrieval so users only see documents they're allowed to.
+- [Rate limiting](/courses/system-design-interviews/rate-limiting): designing the limiter that protects login endpoints at scale.
+
 ## Cheat sheet
 
 - **Authentication** = who are you (`401`); **authorization** = what may you do (`403`).

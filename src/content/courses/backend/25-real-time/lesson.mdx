@@ -299,6 +299,64 @@ Two big topics build on everything here and each deserves its own study:
 - **Presence**: reliably showing who's online, across devices, instances and flaky networks.
 - **Collaborative editing**: two people editing the same document at once, with live cursors. Someone's change has to win or merge, which leads to algorithms like operational transforms and **CRDTs**.
 
+## Interview answer
+
+> "I start from the direction of traffic. If only the server pushes, like notifications, dashboards or LLM token streams, I use Server-Sent Events: plain HTTP, automatic reconnect, and `Last-Event-ID` for resume. If both sides send frequently, like a live board, chat or cursors, I use WebSockets. Either way, a persistent connection is state pinned to one instance, so instances talk through pub/sub: the instance that handles a write publishes to a topic like `board:412`, and every instance with subscribers on that topic writes to its local sockets. Every event carries a sequence number so clients can catch up after a disconnect, heartbeats detect dead connections, and clients reconnect with jittered backoff."
+
+## Numbers to know
+
+- **Browser HTTP/1.1 limit:** about **6** connections per origin; HTTP/2 multiplexes SSE streams over one connection.
+- **WebSocket frame header:** **2–14 bytes** (client frames add a 4-byte mask), versus hundreds of bytes of headers per HTTP request.
+- **Default soft file-descriptor limit:** **1,024** on many Linux setups; Go raises its own soft limit automatically (since Go 1.19).
+- **Linux ephemeral ports:** 32768–60999, about **28,000** outbound connections per source IP to one destination IP and port.
+- **Memory per idle connection:** about **10 KB** of heap in a goroutine-per-connection Go server, plus kernel socket buffers.
+- **Idle timeouts:** load balancers and proxies often cut idle connections at **60 s** (AWS ALB default, Nginx `proxy_read_timeout`), so heartbeat every **25–30 s**.
+- **Polling delay:** on average **half the interval**.
+
+```text
+Polling vs push for 10,000 open boards, 50 changes per minute in total:
+polling every 3 s: 10,000 / 3 = 3,333 requests/s, all day
+push: 50 events/min, about 0.83 events/s, plus heartbeats on idle sockets
+Memory to hold 10,000 WebSockets at ~10 KB each: about 100 MB
+```
+
+## Failure modes
+
+- **Silent dead connections.** Clients behind a NAT or on a switching phone network vanish without a close frame. Symptom: connection count climbs while active users stay flat; memory creeps up. Fix: ping/pong with a deadline, close on miss.
+- **Proxy cuts idle streams.** SSE or WebSocket connections drop every 60 s exactly. Symptom: reconnect spikes on a fixed period in the logs. Fix: heartbeats more often than the shortest idle timeout, or raise the timeout.
+- **Proxy buffering SSE.** Nginx buffers the response, so events arrive in bursts or only when the buffer fills. Fix: `X-Accel-Buffering: no` or `proxy_buffering off` for event-stream routes, and no response compression middleware that buffers.
+- **Lost events during deploys.** Redis Pub/Sub drops messages for instances not subscribed at that moment. Symptom: users see stale state until refresh. Fix: sequence numbers with catch-up from a durable log (Redis Streams, Kafka, a table).
+- **Slow consumer.** One client reads slower than events arrive, and its send buffer grows in server memory. Fix: bounded per-connection queues; drop or disconnect and force a resync when the queue is full.
+- **Reconnect storm.** An instance dies and its clients all reconnect within a second, hammering initial-state queries. Fix: jittered backoff, cheap cached initial state, and draining connections gradually on deploy.
+
+## Likely follow-ups
+
+**How do you authenticate a WebSocket?**
+Browsers can't set custom headers on the WebSocket handshake, so I authenticate the upgrade request with the session cookie (and check `Origin` to block cross-site WebSocket hijacking) or with a short-lived single-use token in the query string fetched from the API just before connecting. Long-lived connections also need re-checking: when a session is revoked, close its sockets.
+
+**What changes at 100× connections?**
+Connections per instance stop being the limit sooner than you think, so I'd run a dedicated connection tier (gateway instances that only hold sockets) separate from the API tier, scale it on connection count and memory, and keep the blast radius of one instance small. Pub/sub moves to sharded topics or a broker that scales horizontally, and fan-out for huge topics is spread across instances.
+
+**SSE or WebSockets for streaming LLM tokens?**
+SSE. The traffic is server to client, it works through every proxy and load balancer as plain HTTP, and the client sends its prompt as a normal `POST`. WebSockets add connection state and custom reconnect logic without a benefit for that pattern.
+
+**How do you show who's online?**
+Each connection refreshes a presence key with a TTL (for example in Redis) on heartbeat, and changes publish to the relevant topic. Expiry handles crashed clients. Throttle presence updates, because they are often the highest-volume event in the system.
+
+## Common wrong answers
+
+- **"Sticky sessions solve WebSocket scaling."** They keep one client on one instance; they don't let instance 1 reach users on instance 2. You need pub/sub between instances.
+- **"A server can only hold 65,535 connections."** The limit is per source IP and port pair on the client side; servers hold far more from many clients.
+- **"Masking encrypts WebSocket frames."** It prevents proxy cache poisoning; use `wss://` for confidentiality.
+- **"Redis Pub/Sub guarantees delivery."** It is at-most-once; use a stream or log plus sequence numbers for anything that must arrive.
+
+## Go deeper
+
+- [Real-time delivery](/courses/system-design-interviews/real-time-delivery): the same choices framed as a system design round, with capacity numbers.
+- [Design a chat system](/courses/system-design-interviews/design-chat-system): connection gateways, message storage, ordering and presence end to end.
+- [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses): SSE for token streams, cancellation and resumable streams.
+- [MCP transports and the stateless spec](/courses/agents-mcp/mcp-transports-and-stateless-spec): how a modern protocol uses HTTP streaming instead of persistent sockets.
+
 ## Cheat sheet
 
 - HTTP clients always initiate; real-time techniques work around that rule.

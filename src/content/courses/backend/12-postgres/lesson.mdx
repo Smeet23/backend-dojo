@@ -599,6 +599,64 @@ So don't index every column that ever appears in a `WHERE`. Index what your freq
 On a busy production table, plain `CREATE INDEX` blocks writes until it finishes. Use `CREATE INDEX CONCURRENTLY` there; it takes longer but lets traffic continue. Note that it can't run inside a transaction, so check how your migration tool handles that.
 </Callout>
 
+## Interview answer
+
+**"How would you design the data layer for this feature?"**
+
+> I start in Postgres unless something rules it out. I model entities as tables with foreign keys, make most columns `NOT NULL`, and push invariants into constraints: `UNIQUE` for emails, `CHECK` for ranges, foreign keys with a deliberate `ON DELETE`. Money is `NUMERIC`, time is `TIMESTAMPTZ`, and the genuinely unstructured part goes in a `JSONB` column. Then I look at the access patterns, list the three or four hottest queries, and index the columns they join, filter and sort on, including foreign keys, which Postgres doesn't index for me. Every change ships as a migration, and anything that does read-modify-write uses an atomic `UPDATE` or `SELECT ... FOR UPDATE`.
+
+**"Why did this query get slow?"**
+
+> I run `EXPLAIN (ANALYZE, BUFFERS)` on the real query with real parameters. A `Seq Scan` over millions of rows on a hot path means a missing or unusable index. A big gap between estimated and actual rows means stale statistics, so I run `ANALYZE`. If the plan is fine but latency isn't, I check for lock waits in `pg_stat_activity` and connection pool saturation before touching the query.
+
+## Numbers to know
+
+- **Default `max_connections` is 100.** Each connection is a separate server process using several MB, so a few hundred is the practical ceiling without a pooler such as PgBouncer.
+- **`shared_buffers` defaults to 128 MB**; the common starting point on a dedicated server is about 25% of RAM.
+- **Page size is 8 kB.** Values larger than about 2 kB are compressed or moved out of line (TOAST), and a single field can hold at most 1 GB.
+- **B-tree depth stays at 3–4 levels** even for hundreds of millions of rows, which is why an indexed lookup costs a handful of page reads.
+- **Transaction IDs are 32-bit**, so about 2 billion transactions can pass before autovacuum must freeze old rows. A blocked autovacuum on a busy table is how teams get forced into emergency maintenance.
+- **Postgres 18** (released September 2025) added a built-in `uuidv7()` for time-ordered UUIDs, which index better than random v4 UUIDs. New major versions ship every year and are supported for five years.
+
+```text
+Connection budget for a small fleet:
+  12 pods × 4 worker processes × pool size 10 = 480 connections
+  Postgres default max_connections            = 100
+→ put PgBouncer (transaction mode) in front, or shrink pools to fit
+```
+
+## Failure modes
+
+- **Connection exhaustion.** Symptom: `FATAL: sorry, too many clients already` after a deploy or autoscale event. You notice it as a spike of 500s while database CPU is low. Fix: a pooler (PgBouncer or the cloud provider's proxy), smaller per-pod pools, and an alert on connection count.
+- **Long-running transaction.** A forgotten `BEGIN` in a script or an idle-in-transaction connection holds locks and stops vacuum from cleaning dead rows, so tables bloat and queries slow down over days. Find it in `pg_stat_activity` by `xact_start`; set `idle_in_transaction_session_timeout`.
+- **Migration takes a heavy lock.** `ALTER TABLE` waits behind a long query, and every new query queues behind the `ALTER`, so the whole table freezes. Set `lock_timeout` (say 5 s) in migrations and retry, and build indexes `CONCURRENTLY`.
+- **Bad plan after data grows.** A query that was fast at 10,000 rows becomes a sequential scan or a nested loop over millions. You see it in p99 latency and slow query logs (`pg_stat_statements`). Fix with the right index or fresh statistics, not by guessing.
+- **Deadlocks.** Two transactions lock the same rows in opposite order; Postgres kills one with `deadlock detected`. Fix by always locking rows in a consistent order (for example, sorted by id) and retrying the aborted transaction.
+
+## Likely follow-ups
+
+**What changes at 100× read traffic?** First I'd make sure the hot queries are indexed and cached where staleness is acceptable. Then add read replicas and route read-only, lag-tolerant queries to them, keeping read-your-own-writes paths on the primary. Sharding comes last, because it gives up cross-shard joins and transactions; I'd only do it when write volume or data size outgrows one primary.
+
+**UUID or BIGINT for primary keys?** `BIGINT` identity is smaller and inserts append to the end of the index. Random v4 UUIDs scatter inserts across the B-tree, which hurts cache locality at high write rates. If I need IDs that are safe to expose and generated anywhere, I use UUIDv7, which is time-ordered and gets most of the locality back.
+
+**Offset pagination is slow on page 5,000. Why, and what do you do?** `OFFSET 100000` still reads and discards 100,000 rows. Keyset pagination uses the last row's sort key (`WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT 20`) with a matching composite index, so every page costs the same. The tie-breaker `id` stops rows with equal timestamps being skipped.
+
+**When would you not use Postgres?** When the workload is a poor fit for one relational primary: very high write throughput of simple key lookups across regions (a distributed key-value store), full-text relevance at scale (a search engine), or large analytical scans (a columnar warehouse). Even then Postgres usually stays the system of record and the others are fed from it.
+
+## Common wrong answers
+
+- **"Wrap it in a transaction and the race is gone."** At the default Read Committed level, two transactions can still read the same value and both write. You need an atomic `UPDATE`, `FOR UPDATE`, or Serializable with retries.
+- **"Index every column used in a `WHERE`."** Each index slows every write and costs memory. Index for the frequent queries and check `pg_stat_user_indexes` for unused ones.
+- **"NoSQL scales, SQL doesn't."** A single well-indexed Postgres primary with replicas handles far more than most products need. The real trade-off is integrity and joins versus flexible schema and easy horizontal partitioning.
+- **"Foreign keys are indexed automatically."** Only primary keys and unique constraints are. Foreign key columns need their own index.
+
+## Go deeper
+
+- [Data modeling and indexing](/courses/system-design-interviews/data-modeling-and-indexing): choosing keys and indexes from access patterns in a design round.
+- [Replication and high availability](/courses/system-design-interviews/replication-and-high-availability): read replicas, failover and replication lag.
+- [Sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing): what to do when one primary is not enough.
+- [pgvector](/courses/rag-fundamentals/pgvector): storing and searching embeddings inside the same Postgres.
+
 ## Cheat sheet
 
 - **Persistence**: data outlives the process. Databases live on disk; caches live in RAM.

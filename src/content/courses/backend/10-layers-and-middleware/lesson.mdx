@@ -244,7 +244,7 @@ Treat this as a sensible default, not a law. Think through each requirement and 
 
 A **request context** is a small store, usually key–value, **scoped to a single request**. Every request gets its own fresh context, and it's discarded when the response is sent. Every middleware and handler along the way can read and write it.
 
-Implementations vary: `req.locals` or `res.locals` in Express, `AsyncLocalStorage` in Node, `context.Context` in Go, `request.state` in Starlette and FastAPI. The concept is the same.
+Implementations vary: `res.locals` in Express, `AsyncLocalStorage` in Node, `context.Context` in Go, `request.state` in Starlette and FastAPI. The concept is the same.
 
 Why bother? Without it, the auth middleware would have to pass the user ID as a parameter through every function call down to the handler. With a context, one component **sets** a value and a later one **reads** it, without the two knowing about each other. The pieces stay **loosely coupled**.
 
@@ -273,6 +273,67 @@ A context can carry a **deadline** ("this request must finish within 5 seconds")
 <Callout kind="tip">
 Keep the context small: identity, request ID, deadline, maybe a locale. Don't use it to pass ordinary business data between your own functions; explicit parameters are easier to follow and test.
 </Callout>
+
+## Interview answer
+
+**"How do you structure a backend service?"**
+
+> I keep three layers. Handlers own HTTP: they bind and validate input, call one service method, and map the result or a domain error to a status code. Services own business rules and orchestration and never see a request object, so the same logic runs from an API call, a queue worker or a script. Repositories own queries, one method per access pattern. Cross-cutting work such as CORS, request IDs, logging, rate limiting and authentication runs as middleware, registered once and ordered so cheap rejections happen before expensive work, with a single error handler last. Identity, request ID and the deadline travel in a per-request context, never in the body.
+
+**"What is middleware, exactly?"**
+
+> A function wrapped around the handler that gets the request, the response and `next`. It can read, modify or short-circuit. Order is behaviour: the error handler goes last, rate limiting goes before anything costly, and auth runs before any route that needs an identity.
+
+## Numbers to know
+
+- **Express JSON body limit:** `express.json()` defaults to **100 KB**; bigger bodies get 413. Raise it per route, not globally.
+- **Compression threshold:** the Express `compression` middleware skips bodies under **1 KB** by default; JSON usually shrinks 70 to 90% with gzip.
+- **Middleware cost:** most steps are microseconds. The expensive ones do I/O: a session lookup (under 1 ms to Redis), a database permission check (1 to 5 ms) or synchronous logging to disk.
+- **Node.js `keepAliveTimeout`:** **5 seconds** by default; AWS ALB's idle timeout is **60 seconds**. The server's keep-alive must be longer than the load balancer's.
+- **Rate limit example:** 100 requests per minute per user, answered with **429** and `Retry-After`.
+- **Request ID:** a UUID is 36 characters; put it in every log line and every outgoing call.
+
+```text
+Access-log volume:
+  2,000 requests/s × 500 bytes per log line = 1 MB/s
+  1 MB/s × 86,400 s/day                     ≈ 86 GB/day
+  → sample successful requests, keep every error
+```
+
+## Failure modes
+
+- **Intermittent 502s behind a load balancer.** The app closes idle keep-alive connections at 5 seconds while the load balancer reuses them for up to 60, so some requests land on a socket that just closed. You notice 502s in LB logs with no matching app log. Fix: set the server's keep-alive timeout above the LB idle timeout.
+- **Errors swallowed or returned as HTML.** An async handler throws, and the error never reaches the error handler because it was registered before the routes, or the framework version doesn't forward rejected promises (Express 4 doesn't; Express 5 does). You notice hanging requests or default stack-trace pages. Fix: register the error handler last and upgrade or wrap async handlers.
+- **Logs leak secrets.** Body logging writes passwords and tokens to the log store. You notice in a security review, usually too late. Fix: log metadata by default and redact by field name.
+- **Context lost across async boundaries.** Log lines from queued work or callbacks have no request ID. Fix: use `AsyncLocalStorage` (or pass `context.Context` explicitly in Go) and copy the ID into job payloads.
+- **Fat services become a god object.** One `NotesService` grows to 3,000 lines and every change conflicts. You notice in slow reviews and broad test failures. Fix: split services by use case and keep them depending on repository interfaces.
+
+## Likely follow-ups
+
+**Where does authorization go: middleware or service?**
+Coarse checks that need only the identity ("is this an admin route?") fit middleware. Object-level checks ("does this user own note 42?") need the resource, so they live in the service or in a repository query scoped by owner. The service is the safest place because a queue worker or CLI calling it gets the same check.
+
+**How do you test each layer?**
+Services get unit tests with fake repositories, since they're plain functions. Repositories get integration tests against a real database in a container, because mocks can't catch SQL mistakes. A few end-to-end tests hit the HTTP layer to prove the middleware order and status codes.
+
+**What changes at 100× traffic?**
+Per-request work multiplies, so anything synchronous in middleware shows up: synchronous logging, a database call for every auth check, or a rate limiter that keeps its counters in memory on each instance. Move counters to a shared store, cache permission lookups, log asynchronously with sampling, and push edge concerns (TLS, CORS, coarse rate limits) to the gateway.
+
+**How do you stop work when the client gives up?**
+Pass the request's deadline and cancellation signal down through the service to every outgoing call: `context.Context` in Go, an `AbortSignal` in Node. Each downstream timeout should be smaller than the remaining budget, so the server stops working before the caller has stopped waiting.
+
+## Common wrong answers
+
+- **"Middleware is only for authentication."** It's for any cross-cutting concern: request IDs, logging, limits, compression, errors.
+- **"The repository should decide permissions."** Repositories run queries. They can apply an owner filter the service passes in, but the rule belongs in the service.
+- **"Each service method returns an HTTP response."** That couples business logic to the transport and breaks reuse from jobs and tests. Return data or throw domain errors.
+- **"Order doesn't matter as long as everything runs."** Order decides what gets logged, what gets rate-limited before costly work and whether errors are caught at all.
+
+## Go deeper
+
+- [Microservices, gateways and discovery](/courses/system-design-interviews/microservices-gateways-and-discovery): which middleware moves to the API gateway once there are many services.
+- [Resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads): timeouts, retries and circuit breakers around outgoing calls.
+- [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability): request IDs grown into full traces for LLM calls.
 
 ## Cheat sheet
 

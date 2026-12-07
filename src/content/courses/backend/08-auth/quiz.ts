@@ -253,4 +253,35 @@ export const quiz: Question[] = [
       "The session is only created after the password checks out (and with a fresh ID, to prevent session fixation). From then on the browser attaches the cookie automatically, and each request costs one fast store lookup.",
     lessonAnchor: "stateful-authentication",
   },
+  {
+    id: "backend-auth-hash-cores",
+    lectures: [8],
+    tags: ["auth"],
+    type: "number",
+    prompt:
+      "Your login endpoint verifies passwords with Argon2id tuned to take 40 ms of CPU on one core. At peak you see 600 login attempts per second. How many CPU cores does password hashing alone need? Answer as a whole number.",
+    answer: 24,
+    unit: "cores",
+    explanation:
+      "600 attempts/s × 0.04 core-seconds = 24 cores. That cost is deliberate, which is why login needs rate limiting per IP and per account before the hash runs, or a credential-stuffing attack becomes a CPU outage.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-auth-fast-disable",
+    lectures: [8],
+    tags: ["auth"],
+    type: "mcq",
+    prompt:
+      "Interviewer follow-up: your mobile API uses 15-minute JWTs verified locally by 20 services. Security now requires that disabling an account takes effect within 10 seconds everywhere, without adding a network call to every request. What do you propose?",
+    options: [
+      "Publish a per-user \"revoked after\" timestamp through pub/sub into each service's memory and reject tokens whose iat is older",
+      "Rotate the signing key every time an account is disabled",
+      "Shorten access tokens to 10 seconds and let clients refresh constantly",
+      "Add an \"active\": true claim to the token and check it on every request",
+    ],
+    answer: "Publish a per-user \"revoked after\" timestamp through pub/sub into each service's memory and reject tokens whose iat is older",
+    explanation:
+      "A small in-memory revocation set keeps verification local while making one user's tokens invalid within seconds. Rotating the key logs everyone out, 10-second tokens turn every client into a refresh storm, and a claim inside the token can't change after it was signed.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

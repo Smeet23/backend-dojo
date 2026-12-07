@@ -12,10 +12,10 @@ export const course: Course = {
 const yt = (id: string) => `https://www.youtube.com/watch?v=${id}`;
 
 export const lectures: Lecture[] = [
-  { id: 1, slug: "roadmap", title: "The roadmap", summary: "The map of everything a backend engineer needs, and the order to learn it in.", videoUrl: yt("0Rwb4Xmlcwc"), minutes: 31, available: true },
-  { id: 2, slug: "path-of-a-backend-engineer", title: "Walk the path of a backend engineer", summary: "Why fundamentals beat frameworks.", videoUrl: yt("3qFjZbFRSAU"), minutes: 4, available: true },
+  { id: 1, slug: "roadmap", title: "The roadmap", summary: "The map of everything a backend engineer needs, and the order to learn it in.", videoUrl: yt("0Rwb4Xmlcwc"), optional: true, minutes: 31, available: true },
+  { id: 2, slug: "path-of-a-backend-engineer", title: "Walk the path of a backend engineer", summary: "Why fundamentals beat frameworks.", videoUrl: yt("3qFjZbFRSAU"), optional: true, minutes: 4, available: true },
   { id: 3, slug: "what-is-a-backend", title: "What is a backend?", summary: "What a backend is, how a request reaches it, and why we need one.", videoUrl: yt("6Ss4dJD9Kzg"), minutes: 19, available: true },
-  { id: 4, slug: "first-principles", title: "Why learn from first principles", summary: "Concepts transfer across languages; syntax doesn't.", videoUrl: yt("6fqZs5Z3k9A"), minutes: 10, available: true },
+  { id: 4, slug: "first-principles", title: "Why learn from first principles", summary: "Concepts transfer across languages; syntax doesn't.", videoUrl: yt("6fqZs5Z3k9A"), optional: true, minutes: 10, available: true },
   { id: 5, slug: "http", title: "HTTP for backend engineers", summary: "Statelessness, messages, headers, methods, CORS, status codes, caching and more.", videoUrl: yt("a3C1DMswClQ"), minutes: 78, available: true },
   { id: 6, slug: "routing", title: "Routing", summary: "How a method and URL find their handler: params, route types, versioning.", videoUrl: yt("SubuU1iOC2s"), minutes: 24, available: true },
   { id: 7, slug: "serialization", title: "Serialization and deserialization", summary: "Turning data into bytes on the wire and back: JSON, Protobuf and the pitfalls.", videoUrl: yt("vzg90tY3uM0"), minutes: 22, available: true },

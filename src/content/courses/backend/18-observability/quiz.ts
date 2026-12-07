@@ -124,4 +124,50 @@ export const quiz: Question[] = [
       "OpenTelemetry is a vendor-neutral standard. Instrument once, and changing backends becomes a collector config change instead of a code rewrite.",
     lessonAnchor: "opentelemetry",
   },
+  {
+    id: "backend-observability-log-volume",
+    lectures: [18],
+    tags: ["observability"],
+    type: "number",
+    prompt:
+      "An API handles a steady 2,000 requests per second and writes 3 structured log lines per request, each about 500 bytes. How many GB of logs does it produce per day? Use 1 GB = 1,000,000,000 bytes and round to the nearest whole GB.",
+    answer: 259,
+    unit: "GB/day",
+    explanation:
+      "2,000 x 3 x 500 = 3,000,000 bytes per second. Multiplied by 86,400 seconds that's 259.2 GB, which rounds to 259 GB per day.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-observability-cardinality",
+    lectures: [18],
+    tags: ["observability"],
+    type: "scenario",
+    prompt:
+      "After a deploy, Prometheus memory climbs steadily until it's OOM-killed. The diff added a user_id label to the http_request_duration_seconds histogram so the team could debug slow requests per user.",
+    fields: [
+      {
+        label: "Cause",
+        options: [
+          "Label cardinality: each user creates new time series",
+          "The scrape interval is too short",
+          "Histograms can't be used for latency",
+          "Logs and metrics are sharing a disk",
+        ],
+        answer: "Label cardinality: each user creates new time series",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Remove user_id from the metric and record it as a log field and trace attribute",
+          "Raise Prometheus's memory limit",
+          "Switch the histogram to an average",
+          "Scrape every 5 minutes instead",
+        ],
+        answer: "Remove user_id from the metric and record it as a log field and trace attribute",
+      },
+    ],
+    explanation:
+      "Every unique label combination is its own series, and a histogram multiplies that by its bucket count. Per-user detail belongs in logs and traces, which are built for high-cardinality fields.",
+    lessonAnchor: "failure-modes",
+  },
 ];

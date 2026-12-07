@@ -169,4 +169,35 @@ export const quiz: Question[] = [
       "Python threads are fine for IO-bound work, but the Global Interpreter Lock blocks CPU parallelism in pure Python code. Separate processes each get their own interpreter and core.",
     lessonAnchor: "shared-memory",
   },
+  {
+    id: "backend-concurrency-pool-throughput",
+    lectures: [22],
+    tags: ["concurrency"],
+    type: "number",
+    prompt:
+      "A Java service uses a fixed pool of 400 threads. Each request holds its thread for 80 ms, almost all of it waiting on the database. Using Little's law, what is the maximum throughput before requests start queuing? Answer in requests per second, as a whole number.",
+    answer: 5000,
+    unit: "req/s",
+    explanation:
+      "Throughput = threads in flight / time each is held = 400 / 0.080 s = 5,000 req/s. Above that, requests wait in the pool's queue and latency climbs even though the CPU is mostly idle.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-concurrency-node-multicore",
+    lectures: [22],
+    tags: ["concurrency"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"Your Node.js API runs as one process on an 8-core VM. CPU shows about 12% overall and throughput has plateaued while the database is barely loaded. What do you change first?\"",
+    options: [
+      "Run one Node process per core (cluster mode or several containers) behind the load balancer",
+      "Raise UV_THREADPOOL_SIZE to 64 so JavaScript runs on more threads",
+      "Add await in front of every function call so the loop yields more often",
+      "Double the database connection pool size",
+    ],
+    answer: "Run one Node process per core (cluster mode or several containers) behind the load balancer",
+    explanation:
+      "12% of eight cores is one core fully busy: a single event loop runs JavaScript on one thread. More processes use the other cores; the libuv pool only serves file system, DNS and some crypto work, not your handlers.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

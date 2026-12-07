@@ -159,13 +159,64 @@ What happens when someone requests `GET /api/v3/notes` and no route matches? Wit
 A **catch-all route** is a wildcard registered **last** that matches anything left over:
 
 ```ts
-// after every other route
-router.all("/*", (req, res) =>
+// after every other route (Express 5 wildcard syntax; Express 4 used "/*")
+router.all("/{*splat}", (req, res) =>
   res.status(404).json({ error: "Route not found", path: req.path })
 );
 ```
 
 It must come last precisely because it matches everything: registered first, it would swallow every request. Single-page apps use the same idea differently, sending every unknown path to `index.html` so the client-side router can take over.
+
+## Interview answer
+
+"A router maps the pair of method and path pattern to a handler. Fast routers build a radix tree of path segments, so a lookup costs about the length of the path, not the number of routes, and static segments win over parameters. Express-style routers scan routes in registration order instead, so I register specific routes before general ones. Path parameters identify the resource and arrive as strings, so I parse and validate them before use. Query parameters carry how the client wants it: filters, sorting and pagination, with a default and a capped page size. An unknown path is `404`, and a known path with the wrong method is `405` with an `Allow` header. I version the path only for breaking changes, and retire old versions with `Deprecation` and `Sunset` headers and a migration window."
+
+## Numbers to know
+
+- **URL length:** keep URLs under about 2,000 characters. Nginx's default buffer is 8 KB for the request line, and longer URLs get `414 URI Too Long`. Big search filters belong in a POST body or a saved-search resource.
+- **Page size:** default 20–50 items and cap `limit` at about 100. Anything larger is a full export, not a page.
+- **Nesting depth:** at most two levels (`/users/:id/notes`); deeper hierarchies become a top-level route plus a filter.
+- **Deprecation window:** 6–12 months is common for public APIs. `Sunset` is RFC 8594, and `Deprecation` became RFC 9745 in 2025.
+- **Redirects:** `301` and `302` let clients turn a POST into a GET; `307` and `308` keep the method and body.
+- **Router cost:** a radix-tree lookup takes microseconds, so routing is almost never the bottleneck. A linear scan only matters with thousands of routes.
+
+```text
+Why deep offset pagination gets slow (?page=2500&limit=40):
+  OFFSET = (page − 1) × limit = 2,499 × 40 = 99,960 rows read and thrown away
+  rows returned                            =     40
+→ use a cursor: WHERE (created_at, id) < (last_seen) ORDER BY created_at DESC, id DESC LIMIT 40
+```
+
+## Failure modes
+
+- **A route shadowed after a refactor.** Symptom: an endpoint that worked yesterday now returns "note not found: search" or a `404`. Someone moved a dynamic route above a static one in a first-match router. Fix: a test that hits every registered route, or a router where the most specific match wins.
+- **Raw paths as metric labels.** Symptom: the metrics bill or the time-series database explodes, because `/notes/1`, `/notes/2` and so on each create a new series. Fix: label metrics and traces with the route template (`/notes/:id`), never the concrete path.
+- **Trailing slash and redirect mismatches.** Symptom: `/notes/` returns `404` while `/notes` works, or a redirect turns a client's POST into a GET and the body disappears. Fix: pick one form, normalize it, and use `308` for any redirect that must keep the method.
+- **No cap on `limit`.** Symptom: one client sends `?limit=100000`, and database CPU and app memory spike together. Fix: clamp `limit` to a maximum and prefer cursor pagination for large lists.
+- **Encoded characters slipping past checks.** Symptom: a file or proxy route serves `../` paths sent as `%2e%2e%2f`. Fix: decode exactly once, normalize the path, then check it, and never join a raw path parameter onto a file system path.
+
+## Likely follow-ups
+
+**How does a router stay fast with thousands of routes?** It stores routes in a radix tree keyed by segments, one tree per method or one tree with per-method handlers. Matching walks the path segment by segment, trying a static child first, then a parameter, then a wildcard. The cost depends on path length, so ten routes and ten thousand cost about the same.
+
+**Path versioning or header versioning?** I'd pick path versioning (`/v1`) for a public API because it is visible in logs, easy to route at the gateway and simple to test with curl. Header or media-type versioning keeps URLs stable and suits APIs with sophisticated clients. Either way, only breaking changes get a new version, and additive changes ship in place.
+
+**Offset or cursor pagination?** Offset is simple and allows jumping to page 7, but deep pages make the database read and discard every skipped row, and rows inserted between requests shift items across pages. A cursor encodes the last item's sort key, so each page is an index seek plus `limit` rows and stays stable while data changes. Most large feeds use cursors and give up random page access.
+
+**What changes at 100× traffic, or across many services?** Routing moves up a level: an API gateway or ingress routes by host and path prefix to separate services and applies auth, rate limits and version routing before the request reaches any service router. Inside each service, routing stays cheap. What changes is metrics and logs keyed by route template, and per-route limits so one expensive endpoint cannot starve the rest.
+
+## Common wrong answers
+
+- **"Verbs in URLs are fine, like `/createNote`."** The method already carries the verb, and verb URLs multiply endpoints and break caching and tooling conventions. Use nouns and let the method say what happens.
+- **"Use `301` to move an endpoint."** Clients may replay a redirected POST as a GET and drop the body. Use `308 Permanent Redirect` (or `307` for temporary) when the method must be kept.
+- **"Every change needs a new version."** Adding an optional field or a new endpoint is backward compatible. Versioning every change forces clients to migrate for nothing and leaves you maintaining many copies.
+- **"Search terms go in the path, like `/notes/search/groceries`."** Search terms describe how to filter a collection, so they belong in the query string (`/notes?q=groceries`), where they are optional and combine with other filters.
+
+## Go deeper
+
+- [API design in a system design round](/courses/system-design-interviews/api-design-in-system-design): designing endpoints, pagination and versioning under interview time pressure.
+- [Microservices, gateways and discovery](/courses/system-design-interviews/microservices-gateways-and-discovery): routing at the gateway before the request reaches a service.
+- [API design drill: chat and ingestion](/courses/shipping-llm-apps/api-design-drill-llm-endpoints): routes and resources for LLM chat and document ingestion APIs.
 
 ## Cheat sheet
 

@@ -420,6 +420,67 @@ Now test yourself. Each finding below, from an app you've just inherited, breaks
 
 <TwelveFactorAudit />
 
+## Interview answer
+
+**"What is a twelve-factor app, and does it still matter?"**
+
+> It's a contract between an app and the platform that runs it, written by Heroku in 2011. The parts I'd defend in any design review: one immutable build promoted through every environment, with everything that varies per deploy injected as config; stateless, share-nothing processes, so any instance can be killed or added at any moment; backing services attached by URL; logs written to stdout for the platform to collect; and fast startup with a graceful drain on SIGTERM. Kubernetes and every PaaS assume these rules, so it matters more now, not less. Where I'd update it: secrets belong in a secret manager rather than plain env vars, observability means metrics and traces as well as logs, and serverless functions don't bind ports.
+
+**"How do you get zero-downtime deploys?"**
+
+> Rolling replacement of stateless instances. Each new instance passes a readiness check before it gets traffic. Each old one gets SIGTERM, fails its readiness check so the load balancer stops sending new requests, drains in-flight ones inside the grace period, and exits. Schema changes go out as backward-compatible migrations, run as one-off processes, so old and new code can run side by side.
+
+## Numbers to know
+
+- **Kubernetes `terminationGracePeriodSeconds`:** default **30 s** between SIGTERM and SIGKILL. Heroku also gives **30 s**.
+- **Kubernetes rolling update defaults:** `maxSurge` **25%**, `maxUnavailable` **25%**.
+- **AWS load balancer deregistration delay:** default **300 s**, often lowered to 30 to 60 s for short HTTP requests.
+- **Heroku dyno cycling:** every dyno restarts **at least once a day**, so in-memory state is lost daily even with no deploys.
+- **Linux environment size:** one env var string is capped at **128 KiB**, and arguments plus environment share a limit of about **2 MB** by default. Env vars are for handles and flags, not certificate bundles or large documents.
+- **Startup target:** **a few seconds**. Boot time times the number of batches is your deploy time and your autoscaling lag.
+
+A rolling deploy estimate:
+
+```text
+20 instances, maxSurge 25% -> batches of 5 -> 4 batches
+per batch: 40 s boot + readiness + 30 s drain  ≈ 70 s
+total ≈ 4 × 70 s ≈ 280 s, about 5 minutes
+cut boot to 5 s: 4 × 35 s ≈ 140 s
+```
+
+## Failure modes
+
+- **502s on every deploy.** The process exits the moment it gets SIGTERM, or the load balancer keeps routing to it for a few seconds after termination starts. You see a spike of 502 or 503 at each rollout. Fix: handle SIGTERM, fail readiness first, keep serving briefly (a `preStop` sleep of a few seconds in Kubernetes) and then drain.
+- **Random logouts after scaling out.** Sessions or caches live in process memory. You notice support tickets that line up with autoscaling events. Fix: move session state to Redis or Postgres.
+- **"Works in staging", fails in production.** Staging was built separately, or uses a different engine such as SQLite. You notice when a rollback doesn't reproduce the bug in staging. Fix: build once, promote the same image digest, and use the same backing service types everywhere.
+- **Secret in a crash report.** The error tracker or a debug endpoint dumped the full environment. You notice in a security review or a leaked-key alert. Fix: scrub env vars from reporters, load secrets from a secret manager and rotate any key that appeared.
+- **Lost jobs on deploy.** A worker killed mid-job drops it, or rerunning it double-charges. You notice through missing emails or duplicate charges. Fix: requeue on SIGTERM, acknowledge jobs only after completion, and make jobs idempotent.
+- **Disk fills up.** The app writes log files inside a container. You notice evicted pods or full volumes. Fix: write to stdout and let the platform ship logs.
+
+## Likely follow-ups
+
+**What changes at 100× traffic?** The factors still hold, but their edges show. Statelessness pushes all state into backing services, so the database and its connection count become the bottleneck: add a connection pooler such as PgBouncer, read replicas and caching. Deploys must roll in smaller batches with automatic rollback on error-rate alarms, and log volume makes sampling and structured fields necessary.
+
+**Where would you deliberately break a factor?** WebSocket and other long-lived connections hold per-process state; keep them in dedicated process types and route messages with pub/sub. Large ML models are sometimes baked into the image or a local cache for fast startup, which bends disposability for speed. The point is to break a rule knowingly and contain the exception.
+
+**How do you run migrations without downtime?** Expand and contract: add new columns or tables in a backward-compatible migration, deploy code that writes both and reads the new shape, backfill, then remove the old column in a later release. Each step runs as a one-off process from the release's own image, so old and new code can run side by side during the rollout.
+
+**Env vars or a secret manager?** Env vars for non-secret config, always. For secrets, a platform secret store that injects env vars is acceptable for a small team. A secret manager adds rotation, audit logs and short-lived credentials, and is worth it once several services or compliance requirements are involved.
+
+## Common wrong answers
+
+- **"Twelve-factor means microservices."** The factors say nothing about how you split a system. A single monolith can be fully twelve-factor.
+- **"Stateless means no database."** It means processes keep no state between requests. State lives in backing services.
+- **"We build a separate image for each environment."** Then staging tests a different artifact. Build once and change only config per release.
+- **"Env vars are secure because they aren't in the repo."** They leak to child processes, crash reporters and `/proc`. Not committing them is necessary but not enough.
+
+## Go deeper
+
+- [Kubernetes for app engineers](/courses/devops-cloud/kubernetes-for-app-engineers): probes, rolling updates, ConfigMaps and Secrets, the modern platform side of this contract.
+- [Production Docker for LLM services](/courses/devops-cloud/production-docker-for-llm-services): building one immutable image and keeping it small and fast to start.
+- [Scale from zero to millions](/courses/system-design-interviews/scale-from-zero-to-millions): why stateless web tiers are the first step in every scaling story.
+- [Observability, SLOs and incidents](/courses/devops-cloud/observability-slos-and-incidents): metrics and traces, which the 2011 logs factor leaves out.
+
 ## Cheat sheet
 
 - The twelve factors are a 2011 contract between an app and its platform, written to stop snowflake servers and software erosion.

@@ -207,4 +207,40 @@ export const quiz: Question[] = [
       "The repository has no HTTP context and shouldn't know about responses. Wrapping keeps the cause and adds context; the global handler at the top decides the response in one place. Returning an empty book hides the error and causes confusing bugs later.",
     lessonAnchor: "propagation",
   },
+  {
+    id: "backend-error-handling-retry-amplification",
+    lectures: [16],
+    tags: ["error-handling"],
+    type: "number",
+    prompt:
+      "A request flows API -> service A -> service B -> database. Each of the three hops makes up to 4 attempts (1 call plus 3 retries) when the next hop fails. If the database is failing every call, how many database calls does one user request cause in the worst case? Answer as a whole number.",
+    answer: 64,
+    unit: "calls",
+    explanation:
+      "Each hop multiplies the attempts below it by 4, so 4 x 4 x 4 = 64. Retrying at only one layer keeps it at 4.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-error-handling-safe-retry",
+    lectures: [16],
+    tags: ["error-handling"],
+    type: "multiple",
+    prompt:
+      "Your service calls a payment API to create a charge. Which failures are reasonable to retry automatically with backoff? Select all that apply.",
+    options: [
+      "A connection timeout, when the request carries an idempotency key",
+      "A 503 Service Unavailable response",
+      "A 429 Too Many Requests response, waiting for Retry-After",
+      "A 400 Bad Request saying the amount is invalid",
+      "A 402 card declined response",
+    ],
+    answers: [
+      "A connection timeout, when the request carries an idempotency key",
+      "A 503 Service Unavailable response",
+      "A 429 Too Many Requests response, waiting for Retry-After",
+    ],
+    explanation:
+      "Timeouts, 503s and 429s are transient, and the idempotency key makes a repeated charge safe if the first attempt actually succeeded. A 400 or a declined card will fail identically on every attempt.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

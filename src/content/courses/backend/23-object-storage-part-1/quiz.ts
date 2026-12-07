@@ -189,4 +189,42 @@ export const quiz: Question[] = [
       "The browser is talking to the bucket's origin, not your API, so the bucket's CORS rules must allow your origin and methods. curl doesn't enforce CORS, which is why it works there. Exposing ETag lets JavaScript read part ETags for multipart uploads.",
     lessonAnchor: "cors-for-direct-uploads",
   },
+  {
+    id: "backend-object-storage-part-1-erasure-raw",
+    lectures: [23],
+    tags: ["object-storage-part-1"],
+    type: "number",
+    prompt:
+      "A storage system keeps 7 PB of customer data using erasure coding with 14 data shards and 6 parity shards per object. How much raw drive capacity does it use? Answer in PB, as a whole number.",
+    answer: 10,
+    unit: "PB",
+    explanation:
+      "Each object is stored as 20 shards for every 14 shards of data, so raw = 7 x 20 / 14 = 10 PB. Three-way replication of the same data would need 21 PB.",
+    lessonAnchor: "erasure-coding",
+  },
+  {
+    id: "backend-object-storage-part-1-enforce-direct",
+    lectures: [23],
+    tags: ["object-storage-part-1"],
+    type: "multiple",
+    prompt:
+      "Interviewer: \"Browsers upload avatars directly to your bucket. Which of these actually enforce limits on what gets stored, even against a malicious client?\" Select all that apply.",
+    options: [
+      "A presigned POST policy with content-length-range",
+      "A starts-with condition on $key in the POST policy",
+      "HeadObject at completion, checking size and content type before marking the row ready",
+      "A background job that checks the file's magic bytes before the object is served",
+      "Checking file.size and file.type in the browser before requesting the URL",
+      "A short X-Amz-Expires on a presigned PUT",
+    ],
+    answers: [
+      "A presigned POST policy with content-length-range",
+      "A starts-with condition on $key in the POST policy",
+      "HeadObject at completion, checking size and content type before marking the row ready",
+      "A background job that checks the file's magic bytes before the object is served",
+    ],
+    explanation:
+      "Policy conditions are enforced by the storage service, and server-side checks after upload look at the real object. Browser checks can be skipped by any client, and a short expiry limits time, not size.",
+    lessonAnchor: "failure-modes",
+  },
 ];

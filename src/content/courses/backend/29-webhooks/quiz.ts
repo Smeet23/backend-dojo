@@ -243,4 +243,41 @@ export const quiz: Question[] = [
       "Inside the provider, the event log is ordered; separate network deliveries aren't. Using the webhook only as a nudge to pull from your last processed id gives near-real-time sync without depending on delivery order, duplicates or lost events.",
     lessonAnchor: "webhooks-are-notifications-not-sync",
   },
+  {
+    id: "backend-webhooks-burst-concurrency",
+    lectures: [29],
+    tags: ["webhooks"],
+    type: "number",
+    prompt:
+      "Your billing provider sends 300,000 renewal webhooks spread evenly over 10 minutes. Your current handler does all the work inline and takes 150 ms per request. Using Little's law, how many requests are in flight at once on average? Give a whole number.",
+    answer: 75,
+    unit: "requests",
+    explanation:
+      "300,000 / 600 s = 500 requests per second, and 500 × 0.15 s = 75 requests in flight. A thin handler at 5 ms would need only 2.5, which is why verifying, storing and acknowledging fast frees so many connections and database sessions.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-webhooks-burst-design",
+    lectures: [29],
+    tags: ["webhooks"],
+    type: "multiple",
+    prompt:
+      "Interviewer: \"A partner is about to send you 100× the usual webhook volume in short bursts. What do you put in place on the receiving side?\" Pick every change that helps.",
+    options: [
+      "Verify, write to an inbox table and return 2xx in milliseconds, then process in background workers",
+      "Autoscale the workers on queue depth or the age of the oldest message",
+      "Keep the unique constraint on the event ID so retries during the burst stay harmless",
+      "Return 429 during bursts so the provider slows down",
+      "Process inline on larger instances so each event is finished before acknowledging",
+      "Skip signature verification while the burst lasts to save CPU",
+    ],
+    answers: [
+      "Verify, write to an inbox table and return 2xx in milliseconds, then process in background workers",
+      "Autoscale the workers on queue depth or the age of the oldest message",
+      "Keep the unique constraint on the event ID so retries during the burst stay harmless",
+    ],
+    explanation:
+      "A fast acknowledgement keeps you inside the deadline, and the queue absorbs the burst while workers scale on backlog. A 429 is still a failed delivery to most providers, so it adds retries and can get the endpoint disabled; inline processing on bigger machines just moves the deadline problem, and skipping verification opens the door to forged events.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

@@ -133,7 +133,7 @@ You don't need to memorize BM25's formula to use search well. What matters is kn
 
 ### Typo tolerance
 
-Elasticsearch handles typos with **fuzzy matching** based on **edit distance**: the number of single-character insertions, deletions, substitutions or swaps needed to turn one word into another. "laptpo" is one swap away from "laptop", so a fuzzy query with `"fuzziness": "AUTO"` finds it. AUTO allows zero edits for very short words, one for medium words and two for longer ones, so "cat" doesn't fuzzily match "car".
+Elasticsearch handles typos with **fuzzy matching** based on **edit distance**: the number of single-character insertions, deletions, substitutions or swaps needed to turn one word into another. "laptpo" is one swap away from "laptop", so a fuzzy query with `"fuzziness": "AUTO"` finds it. AUTO allows zero edits for very short words, one for medium words and two for longer ones, so a two-letter word like "ox" doesn't fuzzily match "on".
 
 "Did you mean" suggestions, like the ones big search engines show when you type "what is treading today", combine edit distance with how common each candidate word or phrase is: "trending" is close and far more frequent, so it's suggested.
 
@@ -190,6 +190,63 @@ To compare fairly, both sides should return the same matches. Keep in mind that 
 ## How much to learn
 
 Search is a tool to keep within reach, not a career to master on day one. Know **why** `LIKE '%x%'` doesn't scale, how an inverted index and analysis work, what drives ranking, and when Postgres is enough versus when a search engine earns its operational cost. The Elasticsearch documentation covers query syntax well when you need specifics. Your deeper investment should go into **databases**, which nearly every backend feature touches; search engines sit beside them.
+
+## Interview answer
+
+> "When search outgrows `LIKE '%term%'`, I use an inverted index: a map from each analyzed term to the documents that contain it. Text goes through an analyzer (tokenize, lowercase, stem) at write time, and the same analyzer runs on the query, so a search becomes a few dictionary lookups plus a merge of posting lists, and the cost depends on how many documents match, not how many exist. Matches are ranked with BM25, which rewards term frequency with diminishing returns, rare terms, and short fields, and I add field boosts like `title^3`. I start with Postgres full-text search on a GIN index because it needs no new infrastructure and stays transactionally consistent. I move to Elasticsearch or OpenSearch when I need serious relevance tuning, typo tolerance, facets or horizontal scale, and then I treat it as a secondary index fed from the database through an outbox or CDC pipeline, with a full reindex path for mapping changes."
+
+## Numbers to know
+
+- **BM25 defaults:** `k1 = 1.2` (how fast term frequency saturates) and `b = 0.75` (how strongly field length normalizes). BM25 has been the Elasticsearch default since version 5.0.
+- **Fuzziness AUTO:** terms of 0–2 characters must match exactly, 3–5 characters allow 1 edit, longer terms allow 2. Lucene never goes above 2 edits.
+- **Near real-time:** a new document becomes searchable after the next refresh, every **1 second** by default. Bulk loads often set `refresh_interval` to `-1` and restore it afterwards.
+- **Deep paging:** `from + size` is capped at **10,000** hits (`index.max_result_window`). Past that, use `search_after` with a point-in-time.
+- **Shard sizing:** aim for roughly **10–50 GB per shard**. Since 7.0 an index gets 1 primary shard and 1 replica by default, and the primary count is fixed at creation (changing it means split, shrink or reindex).
+- **Postgres FTS** comfortably serves millions of rows on one database with a GIN index; GIN writes are slower than B-tree writes, which `fastupdate` partly hides.
+
+```text
+Disk estimate for a product index
+40,000,000 docs x 1.5 KB indexed size = 60 GB of primaries
+1 replica doubles it                 = 120 GB on the cluster
+At ~30 GB per shard                  = 2 primary shards (+2 replicas)
+```
+
+## Failure modes
+
+- **Index drifts from the database.** Symptom: deleted or repriced products still show in results. Notice it with a periodic count or checksum comparison between Postgres and the index. Fix: write changes through an outbox table or CDC (for example Debezium) instead of dual writes from the request path, and make index writes idempotent by document id.
+- **Mapping change needs a reindex.** You can't change a field from `text` to `keyword` in place. Fix: create a new index, reindex into it, then atomically switch an **alias** that the application queries, so there's no downtime and you can roll back.
+- **Deep pagination and leading wildcards.** Symptom: p99 latency spikes and heap pressure from a few queries. Notice it in the slow log. Fix: cap page depth, use `search_after`, and replace `*term*` queries with n-gram fields.
+- **Mapping explosion.** Indexing arbitrary JSON (user-defined attributes, log payloads) with dynamic mapping creates thousands of fields and bloats cluster state. Fix: strict or limited dynamic mapping, or a `flattened` field.
+- **Bad shard layout.** Thousands of tiny shards waste heap; a few huge ones make recovery slow and create hot nodes. Fix: size shards to the 10–50 GB range and use index lifecycle rollover for time-based data.
+- **Zero-result queries.** Relevance bugs don't throw errors. Track the zero-result rate and click-through per query as business metrics.
+
+## Likely follow-ups
+
+**How do you keep Elasticsearch in sync with Postgres?**
+Not with a dual write in the request handler, because one of the two writes will eventually fail and they drift. I write the change and an outbox row in one database transaction, or tail the write-ahead log with CDC, and a consumer applies it to the index with the row's version as the document version, so out-of-order updates can't overwrite newer data. A nightly reconciliation job catches anything that slipped.
+
+**What changes at 100× the documents and traffic?**
+Shard the index so each shard stays in the 10–50 GB range and add replicas for read throughput, since replicas also serve queries. Separate hot recent data from cold data, cache frequent queries and filters, and route type-ahead to a small dedicated index. Writes get batched through the bulk API with a longer refresh interval.
+
+**Elasticsearch or OpenSearch?**
+Functionally they're close for core search. Licensing differs: since 2021 Elasticsearch was under SSPL and the Elastic License, and in August 2024 Elastic added AGPLv3 as a further option, while OpenSearch stayed on Apache 2.0 and moved to the Linux Foundation's OpenSearch Software Foundation in 2024. As of 2026 the choice is usually decided by the managed offering you already have (Elastic Cloud vs Amazon OpenSearch Service) and which newer features (vector search, ML ranking) you need.
+
+**How would you add semantic search to this?**
+Keep BM25 for exact terms like SKUs and brand names, add a vector field with embeddings for meaning, run both, and fuse the ranked lists with reciprocal rank fusion. Then optionally rerank the top 50 with a cross-encoder. Measure with recall@k and nDCG on real queries rather than guessing.
+
+## Common wrong answers
+
+- **"Add an index on the column."** A B-tree can't serve `%term%`. The correct answer is an inverted index: GIN on a `tsvector`, a trigram index, or a search engine.
+- **"Elasticsearch is the database."** It's a secondary, eventually consistent index with no multi-document transactions. Keep the source of truth in your database.
+- **"Use wildcards for partial matches."** Leading wildcards bypass the term dictionary. Use edge n-grams or the `search_as_you_type` field type.
+- **"Relevance is automatic."** BM25 is a baseline. You still choose analyzers, boosts and synonyms, and you measure with real queries.
+
+## Go deeper
+
+- [BM25 keyword search](/courses/rag-fundamentals/bm25-keyword-search): the scoring formula, `k1` and `b`, worked through by hand.
+- [Hybrid search](/courses/rag-fundamentals/hybrid-search): combining BM25 with vector search and fusing rankings, the standard retrieval setup for RAG.
+- [Index freshness and incremental ingestion](/courses/rag-fundamentals/index-freshness-and-incremental-ingestion): keeping a search index current as source data changes.
+- [Design AI search](/courses/system-design-interviews/design-ai-search): the full interview design for a search product with an LLM on top.
 
 ## Cheat sheet
 

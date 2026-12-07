@@ -176,4 +176,43 @@ export const quiz: Question[] = [
       "Swagger is the spec's old name, so people still say \"Swagger file\" for an OAD. The OAS is the rulebook every description follows, and the OAI is the organisation maintaining it.",
     lessonAnchor: "four-terms-people-mix-up",
   },
+  {
+    id: "backend-openapi-contract-test-time",
+    lectures: [28],
+    tags: ["openapi"],
+    type: "number",
+    prompt:
+      "Your spec has 80 operations. Schemathesis is configured to generate 40 cases per operation, each request takes 25 ms on average, and CI runs it on 5 parallel workers. How many seconds does the contract test step take? Answer as a whole number of seconds.",
+    answer: 16,
+    unit: "s",
+    explanation:
+      "80 × 40 = 3,200 requests. 3,200 × 25 ms = 80 s on one worker, and 80 / 5 = 16 s. That's cheap enough to run on every pull request.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-openapi-breaking-changes",
+    lectures: [28],
+    tags: ["openapi"],
+    type: "multiple",
+    prompt:
+      "Interviewer: \"Mobile apps built with a generated client from your v1 spec can't be force-updated. Which of these spec changes would break them?\" Pick every breaking change.",
+    options: [
+      "Adding a new required field to a request body",
+      "Removing a field from a response",
+      "Moving an operation from /api/move to /api/tasks/move",
+      "Changing a response field's type from integer to string",
+      "Adding a new endpoint",
+      "Adding an optional query parameter",
+      "Adding a new optional field to a response",
+    ],
+    answers: [
+      "Adding a new required field to a request body",
+      "Removing a field from a response",
+      "Moving an operation from /api/move to /api/tasks/move",
+      "Changing a response field's type from integer to string",
+    ],
+    explanation:
+      "Old clients don't send the new required field, still read the removed one, call the old path and parse the old type. New endpoints, optional inputs and extra response fields are additive, so existing clients keep working.",
+    lessonAnchor: "common-wrong-answers",
+  },
 ];

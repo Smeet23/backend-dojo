@@ -195,4 +195,50 @@ export const quiz: Question[] = [
       "The server keeps no memory between requests, which is also what lets any server behind a load balancer handle any request. Login state is added on top of HTTP with tokens or cookies sent each time.",
     lessonAnchor: "statelessness",
   },
+  {
+    id: "backend-http-keepalive-savings",
+    lectures: [5],
+    tags: ["http"],
+    type: "number",
+    prompt:
+      "A client is 80 ms (one round trip) from your server and makes 10 sequential HTTPS requests over HTTP/1.1 with TLS 1.3. Each new connection costs 1 RTT for TCP and 1 RTT for TLS, and each request/response costs 1 RTT; ignore server processing time. How many milliseconds does reusing one kept-alive connection save compared with opening a new connection for every request? Answer as a whole number.",
+    answer: 1440,
+    unit: "ms",
+    explanation:
+      "A new connection per request is 3 RTT × 80 ms = 240 ms, so 10 requests take 2,400 ms. Reusing one connection is 240 ms for the first request plus 9 × 80 ms = 960 ms. The difference is 1,440 ms.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-http-alb-502",
+    lectures: [5],
+    tags: ["http"],
+    type: "scenario",
+    prompt:
+      "Your Node.js API runs behind an AWS Application Load Balancer (idle timeout 60 s). About 1 in 5,000 requests fails with 502 Bad Gateway. The app logs show no error and no matching request for those failures, and the rate rises when traffic is light and bursty. What's going on, and what do you change?",
+    fields: [
+      {
+        label: "Cause",
+        options: [
+          "The app closes idle keep-alive connections (default 5 s) while the balancer still reuses them",
+          "The app is crashing under load and restarting",
+          "Database queries exceed the 60 s balancer timeout",
+          "Clients are sending malformed requests",
+        ],
+        answer: "The app closes idle keep-alive connections (default 5 s) while the balancer still reuses them",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Set the app's keep-alive timeout above the balancer's idle timeout",
+          "Lower the balancer's idle timeout to 1 s",
+          "Disable HTTP keep-alive on the clients",
+          "Retry every 502 automatically at the client, including POSTs",
+        ],
+        answer: "Set the app's keep-alive timeout above the balancer's idle timeout",
+      },
+    ],
+    explanation:
+      "The request never reached the app, which is why nothing is logged: the balancer sent it on a socket the app had just closed. Node's default keepAliveTimeout is 5 s, so the app's idle timeout must be raised above the balancer's 60 s. Blindly retrying POSTs would risk duplicates.",
+    lessonAnchor: "failure-modes",
+  },
 ];

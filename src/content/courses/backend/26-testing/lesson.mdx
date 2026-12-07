@@ -374,6 +374,66 @@ Some problems can be found **without running the code at all**:
 
 None of these settles "is this code high quality?". Quality is partly subjective, and no deterministic tool decides it. Linters such as ESLint or Go's analysers encode a community's hard-won rules, which helps, but the final judgement stays with the team.
 
+## Interview answer
+
+**"How do you test a backend service?"**
+
+> I classify tests by what they touch, not by the word "unit". Most of my tests are small: pure business rules in a functional core, run in-process in milliseconds. The data layer gets medium tests against a real Postgres from Testcontainers, with a migrated template database cloned per test so they run in parallel. Third parties sit behind interfaces I own, so most tests use a stub or fake of that interface, plus a few contract tests against the provider's sandbox. On top sits a thin layer of end-to-end smoke tests for the critical journeys, like signup and checkout. Everything runs in CI on every pull request, and I treat a flaky test as a bug: quarantine it with an owner, never auto-retry it.
+
+**"Is 100% coverage a good goal?"**
+
+> No. Coverage tells me what ran, not what was checked. I read the uncovered lines for untested paths like refunds, aim for roughly 75 to 90% on the code that matters, and use mutation testing on critical modules to find out whether the assertions would actually catch a bug.
+
+## Numbers to know
+
+- **Pyramid mix:** Google's often-quoted rule of thumb is about **70% small, 20% medium, 10% end-to-end**.
+- **Bazel default timeouts by size:** small **60 s**, medium **300 s**, large **900 s**, enormous **3,600 s**. A healthy small test finishes in milliseconds.
+- **Coverage guidance (Google):** **60%** acceptable, **75%** commendable, **90%** exemplary.
+- **Flakiness at scale:** Google reported in 2016 that about **1.5%** of test runs were flaky and about **16%** of tests showed some flakiness.
+- **Causes of flaky-test fixes (Luo et al., 2014):** async wait about **45%**, concurrency about **20%**, test order dependency about **12%**.
+- **Cyclomatic complexity:** **10 or less** per function is the usual guideline.
+- **Real database cost:** Testcontainers Postgres start-up takes **several seconds once per package**; cloning a template database takes **milliseconds**.
+
+Flakiness compounds across a suite. This is the estimate to have ready:
+
+```text
+P(build red with no real bug) = 1 - (1 - p)^N
+p = 0.5% per test, N = 200 flaky-prone tests
+1 - 0.995^200 = 1 - 0.367 = 0.63   ->  about 63% of builds fail for nothing
+```
+
+## Failure modes
+
+- **Green suite, broken production.** The SDK mock returned the shape you guessed, not the real one. You notice in incident reports, not in CI. Fix: wrap the provider in your own interface and add sandbox contract tests that run at least nightly.
+- **Rerun culture.** Flaky tests teach the team to press "retry", and a real race slips through. You notice when the retry rate climbs and the same test fails on unrelated PRs. Fix: track flake rate per test, quarantine with an owner and a date, and fix the async wait or the shared state.
+- **Change-detector tests.** Every refactor turns hundreds of interaction assertions red. You notice when refactoring PRs are mostly test edits. Fix: assert state through the public interface and keep interaction checks for interactions that matter.
+- **CI wall-clock creep.** Each new feature adds an end-to-end test until the pipeline takes 40 minutes and people batch changes. You notice in CI duration dashboards. Fix: push behaviour down to small and medium tests, shard the suite across runners, and keep a short list of end-to-end smoke tests.
+- **Leaking test state.** Tests share one database and pass only in a certain order, then break when parallelism is turned on. Fix: transaction rollback or a template database per test, and run tests in random order so the dependency shows up early.
+- **Hidden clock.** Code calls the system time directly, so date logic breaks at month ends, leap days or time zone changes. Fix: inject a clock and add tests at those boundaries.
+
+## Likely follow-ups
+
+**What changes when the team and the suite grow 100×?** Running everything on every commit stops being affordable, so you run only the tests affected by the change (build-graph tools like Bazel or Nx know the dependencies) and shard the rest across many runners. Flake rate becomes a tracked metric, because at thousands of tests even a tiny per-test rate reds most builds. Large end-to-end suites move to a merge queue or a post-merge pipeline with fast rollback.
+
+**How do you test a service that depends on another team's service?** Not by mocking their API from memory. Use consumer-driven contract tests (Pact is the common tool): the consumer publishes the requests and responses it relies on, and the provider's CI verifies it still honours them. Add a few end-to-end checks in staging for the critical path.
+
+**How do you test idempotency or concurrency bugs?** Write a test that fires the same request twice, or many in parallel, and assert the final state: one charge, one order row, stock never below zero. Run it against the real database, because the protection usually lives in a unique constraint or a row lock. Repeat it many times in CI to shake out races.
+
+**When would you skip a test entirely?** For throwaway prototypes, code that is pure wiring with no logic, and spikes you plan to delete. The cost of a test is maintenance forever, so test behaviour that someone will rely on, and every bug you fix gets a regression test.
+
+## Common wrong answers
+
+- **"Unit tests mock everything except the class under test."** That produces brittle change-detector suites. The unit is a behaviour tested through a public interface, with real collaborators wherever they stay in-process.
+- **"We use SQLite or H2 in tests for speed."** It hides exactly the bugs that live in the data layer. Use the production database engine, made cheap with Testcontainers and template databases.
+- **"Our coverage is 90%, so the code is well tested."** Coverage measures execution, not assertions. Mutation score or boundary tests say more.
+- **"Flaky tests get an automatic retry."** Retries hide real races and train people to ignore red builds. Quarantine with an owner, then fix the cause.
+
+## Go deeper
+
+- [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates): how tests and quality gates fit into a deployment pipeline.
+- [Evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production): testing when the output is non-deterministic, as with LLM features.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): the behaviours your concurrency tests should prove.
+
 ## Cheat sheet
 
 - A test is a second program that runs your program and makes claims; its main job is catching regressions in CI before merge.

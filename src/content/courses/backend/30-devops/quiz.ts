@@ -333,4 +333,35 @@ export const quiz: Question[] = [
       "Mitigation comes before diagnosis: restore service first (rollback or flag off), then investigate calmly. The postmortem comes last, once the root cause is known, and focuses on systems rather than blaming people.",
     lessonAnchor: "on-call-and-incidents",
   },
+  {
+    id: "backend-devops-burn-rate-hours",
+    lectures: [30],
+    tags: ["devops", "slo"],
+    type: "number",
+    prompt:
+      "Your SLO is 99.9% of requests succeeding over a 30-day window. A bad config starts failing 1.44% of requests, steadily. Starting from a full budget, how many hours until the whole month's error budget is spent? Give a whole number.",
+    answer: 50,
+    unit: "hours",
+    explanation:
+      "The allowed error rate is 0.1%, so 1.44% is a burn rate of 14.4. The window is 720 hours, and 720 / 14.4 = 50 hours. That is why a burn rate of 14.4 is the classic fast-burn paging threshold: it spends 2% of the budget every hour.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-devops-expand-contract",
+    lectures: [30],
+    tags: ["devops", "deployments"],
+    type: "order",
+    prompt:
+      "Interviewer: \"You need to rename users.fullname to users.display_name on a service that deploys with rolling updates. How do you do it with zero downtime and a safe rollback at every step?\" Put the steps in order.",
+    steps: [
+      "Add the display_name column as nullable, without touching fullname",
+      "Deploy code that writes both columns and still reads fullname",
+      "Backfill display_name for existing rows in small batches",
+      "Deploy code that reads display_name and stops using fullname",
+      "In a later release, drop the fullname column",
+    ],
+    explanation:
+      "During a rolling update old and new code run together, so every schema state must work for both the current and previous release. Expanding first and contracting last keeps each step rollback-safe; dropping or renaming early breaks the old pods still serving traffic.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

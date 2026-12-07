@@ -176,4 +176,50 @@ export const quiz: Question[] = [
       "Vertical scaling needs no code changes and suits steady, single-region traffic. Going horizontal would first require removing in-memory sessions and adding a load balancer; that's worth it later for redundancy or capacity beyond one machine.",
     lessonAnchor: "vertical-scaling",
   },
+  {
+    id: "backend-scaling-part-1-pool-littles-law",
+    lectures: [21.1],
+    tags: ["scaling-part-1"],
+    type: "number",
+    prompt:
+      "Your API fleet handles 3,000 requests per second in total, and each request holds a database connection for 12 ms on average. Using Little's law, how many connections are busy at any moment on average? Give a whole number.",
+    answer: 36,
+    unit: "connections",
+    explanation:
+      "Concurrency equals throughput times time held: 3,000 per second times 0.012 s is 36. Pool sizes far above that, multiplied across many instances, mostly add contention and can exceed the database's connection limit.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-scaling-part-1-stampede",
+    lectures: [21.1],
+    tags: ["scaling-part-1"],
+    type: "scenario",
+    prompt:
+      "Every 5 minutes, database CPU spikes to 100% for a few seconds and product-page p99 jumps to 4 s. The product page uses cache-aside with a fixed 300-second TTL on one very hot key, and cache hit rate is 98% the rest of the time.",
+    fields: [
+      {
+        label: "Cause",
+        options: [
+          "A cache stampede: the hot key expires and many concurrent misses query the database at once",
+          "A missing index on the products table",
+          "The cache is too small and evicts the key",
+          "Replication lag on a read replica",
+        ],
+        answer: "A cache stampede: the hot key expires and many concurrent misses query the database at once",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Let one request refill the key while others wait or get the stale value, and add jitter to TTLs",
+          "Remove the TTL so the key never expires",
+          "Double the database instance size",
+          "Switch from cache-aside to write-behind",
+        ],
+        answer: "Let one request refill the key while others wait or get the stale value, and add jitter to TTLs",
+      },
+    ],
+    explanation:
+      "Spikes that line up with the TTL point at simultaneous misses on a hot key. Coalescing the refill and serving stale during it removes the burst; removing the TTL trades the stampede for stale data, and a bigger database only hides it.",
+    lessonAnchor: "failure-modes",
+  },
 ];

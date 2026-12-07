@@ -155,12 +155,67 @@ The key link: every log line includes the **trace ID** (or request ID). From a l
 |---|---|---|
 | Metrics | Prometheus | New Relic, Datadog, Grafana Cloud |
 | Dashboards and alerts | Grafana | (built in) |
-| Logs | Loki with Promtail, or the ELK stack | (built in) |
+| Logs | Loki with Grafana Alloy, or the ELK stack | (built in) |
 | Traces | Jaeger, Tempo | (built in) |
 
 The open-source route is powerful and cheap in licence fees, but you have to deploy, configure, scale and maintain it. A small team without dedicated ops time is often better off with a hosted all-in-one tool, and can still instrument with OpenTelemetry to keep the option to switch later.
 
 Observability is a **shared job**: developers instrument the code (logs, attributes, spans, metrics), and whoever runs the infrastructure builds the pipeline that collects, stores and alerts on it.
+
+## Interview answer
+
+> "I instrument services with OpenTelemetry so logs, metrics and traces share one trace id and can go to any backend. Metrics drive alerting: for each user-facing endpoint I track rate, errors and duration (the RED method) and alert on SLO burn rate, for example how fast we're spending a 99.9% monthly error budget, rather than on CPU. Logs are structured JSON at INFO in production, with the trace id, request id and user id on every line and no secrets. Traces are propagated across services with the W3C `traceparent` header and sampled, keeping every error and slow trace. When an alert fires, I go from the metric to the failing slice, to filtered logs, to one trace that shows where the time went."
+
+## Numbers to know
+
+- **Scrape interval:** Prometheus's built-in default is 1 minute, but 15 seconds is the common setting. Alert rules usually add a `for: 5m` so one bad scrape doesn't page anyone.
+- **Error budget:** 99.9% availability over 30 days allows about **43 minutes** of failure; 99.99% allows about 4.3 minutes.
+- **Burn-rate alerts** (Google SRE workbook): page when 2% of the monthly budget burns in 1 hour (a 14.4× burn rate), open a ticket for slower burns.
+- **Trace context:** a W3C trace id is 16 bytes (32 hex characters), a span id 8 bytes (16 hex characters).
+- **Sampling:** high-traffic services often keep 1–10% of traces by head sampling, or use tail sampling in the collector to keep all errors and slow requests.
+- **Cardinality:** every unique combination of metric labels is a separate time series. A `user_id` label on a metric with a million users means a million series.
+- **Log shipping (as of 2026):** Promtail reached end of life on 2 March 2026; Grafana Alloy is its replacement for sending logs to Loki.
+
+```text
+Log volume estimate
+2,000 requests/s x 3 log lines x 500 bytes = 3,000,000 bytes/s
+x 86,400 s/day = 259.2 GB/day, about 7.8 TB for 30 days of retention
+```
+
+## Failure modes
+
+- **Cardinality explosion.** Someone adds `user_id` or a raw URL path as a metric label. Symptom: Prometheus memory climbs until it's OOM-killed, or the vendor bill jumps. Fix: label by route template (`/orders/:id`), never by id; put ids in logs and trace attributes instead.
+- **Alert fatigue.** Dozens of cause-based alerts (CPU above 80%, one pod restarted) page people for things users never notice, so real pages get ignored. Fix: page only on symptoms users feel, such as SLO burn rate, and send the rest to dashboards or tickets.
+- **Broken trace propagation.** Traces stop at a queue or a service using a different HTTP client, so every request looks like two unrelated traces. Notice it as orphan root spans. Fix: inject the trace context into message headers and use instrumented clients everywhere.
+- **Averages hide the problem.** Mean latency looks fine while p99 is several seconds for a subset of users. Fix: record histograms and alert on percentiles.
+- **Logging pipeline becomes the outage.** Synchronous logging to a slow destination blocks request threads, or a log storm fills the disk. Fix: log asynchronously to stdout, let an agent ship logs, and rate-limit repeated messages.
+
+## Likely follow-ups
+
+**What would you alert on for a new API?**
+User-facing symptoms: error rate and p95 or p99 latency per endpoint, measured against an SLO with burn-rate alerts. Plus saturation signals that predict trouble, like queue depth, connection pool usage and disk space, sent as tickets rather than pages. Every page should be actionable and link to a runbook.
+
+**What's the difference between head and tail sampling?**
+Head sampling decides at the start of a request (keep 5%), which is cheap but drops most errors because the decision happens before anything goes wrong. Tail sampling waits until the trace is complete in the collector and keeps traces that errored or were slow, at the cost of buffering every span for a few seconds.
+
+**What changes at 100× traffic?**
+Telemetry cost grows faster than the infrastructure, so it becomes a design problem: sample traces, drop DEBUG entirely, keep logs hot for days and archive to object storage, pre-aggregate metrics, and put an OpenTelemetry Collector tier in front of the backends to batch, filter and route. Cardinality limits get enforced in review.
+
+**How do logs, metrics and traces connect in practice?**
+The trace id goes on every log line, so a log search jumps to the trace. Metrics can carry **exemplars**, which attach a sample trace id to a histogram bucket, so you can click from a latency spike straight to a slow trace.
+
+## Common wrong answers
+
+- **"Observability means having dashboards."** Dashboards answer questions you predicted. Observability is being able to ask new questions from correlated, high-context telemetry.
+- **"Log everything at DEBUG in production."** It's expensive, slow to search and likely to leak data. INFO by default, with a way to raise the level for one service temporarily.
+- **"Alert when CPU is high."** High CPU with healthy latency is fine. Alert on symptoms users feel.
+- **"Use average latency."** Report and alert on p95 and p99 from histograms; averages hide the tail.
+
+## Go deeper
+
+- [Observability, SLOs and incidents](/courses/devops-cloud/observability-slos-and-incidents): SLIs, SLOs, burn-rate alerting and running an incident.
+- [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability): tracing prompts, token counts and cost per request in LLM apps.
+- [Evaluating and monitoring agents](/courses/agents-mcp/evaluating-agents): what to watch when the system makes multi-step decisions.
 
 ## Cheat sheet
 

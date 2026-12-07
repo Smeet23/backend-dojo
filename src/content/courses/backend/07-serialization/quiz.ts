@@ -149,4 +149,35 @@ export const quiz: Question[] = [
       "Each side converts between its own in-memory representation and the shared JSON format: serialize to send, deserialize to receive. Validation happens right after deserialization, before any business logic.",
     lessonAnchor: "serialization-and-deserialization",
   },
+  {
+    id: "backend-serialization-base64-size",
+    lectures: [7],
+    tags: ["serialization"],
+    type: "number",
+    prompt:
+      "A mobile client uploads a 30 MB photo by base64-encoding it into a JSON field. Base64 turns every 3 bytes into 4 characters. Ignoring the other JSON fields and any padding, how many MB is the request body? Answer as a whole number.",
+    answer: 40,
+    unit: "MB",
+    explanation:
+      "30 MB × 4/3 = 40 MB, a third more than the file, and the server must parse all of it as one JSON string. Multipart uploads or presigned URLs send the raw bytes instead.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-serialization-protobuf-evolve",
+    lectures: [7],
+    tags: ["serialization"],
+    type: "mcq",
+    prompt:
+      "Your Note message in Protobuf had `string folder = 4;`, which you just deleted. Now you need a new field, `string color`. Old and new services will run side by side for weeks. What is the safe change?",
+    options: [
+      "Add `string color = 5;` and mark field 4 as reserved",
+      "Add `string color = 4;`, since field 4 is free again",
+      "Rename `folder` to `color` and keep number 4",
+      "Add `string color = 5;` and bump the package version so old services reject new messages",
+    ],
+    answer: "Add `string color = 5;` and mark field 4 as reserved",
+    explanation:
+      "Only field numbers travel on the wire, so reusing 4 (directly or by renaming) makes old services read color values as folders. A new number is skipped by old readers, and reserving 4 stops anyone reusing it later.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

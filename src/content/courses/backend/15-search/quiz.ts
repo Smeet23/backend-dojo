@@ -138,4 +138,36 @@ export const quiz: Question[] = [
       "The expensive work happens at write time: analyze and index. At query time the same analyzer normalizes the query, lookups fetch posting lists, and scoring orders the merged matches.",
     lessonAnchor: "the-inverted-index",
   },
+  {
+    id: "backend-search-shard-disk",
+    lectures: [15],
+    tags: ["search"],
+    type: "number",
+    prompt:
+      "A product index holds 40,000,000 documents at about 1.5 KB of indexed size each, with 1 replica per primary shard. How much disk does the cluster use in total for primaries plus replicas? Use 1 GB = 1,000,000 KB and answer as a whole number of GB.",
+    answer: 120,
+    unit: "GB",
+    explanation:
+      "40,000,000 x 1.5 KB = 60,000,000 KB, which is 60 GB of primaries. One replica doubles that to 120 GB, which at about 30 GB per shard means 2 primary shards plus 2 replicas.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-search-sync-design",
+    lectures: [15],
+    tags: ["search"],
+    type: "mcq",
+    prompt:
+      "An interviewer asks how you'd keep an Elasticsearch product index in sync with Postgres so that updates are never lost and an older update can't overwrite a newer one. Which design do you propose?",
+    options: [
+      "Write the change and an outbox row in one Postgres transaction; a consumer applies it to the index using the row version as the document version",
+      "In the request handler, write to Postgres and then to Elasticsearch, returning an error if either write fails",
+      "Write to Elasticsearch first, then copy documents back to Postgres in a nightly job",
+      "Reindex the whole catalogue from Postgres every five minutes",
+    ],
+    answer:
+      "Write the change and an outbox row in one Postgres transaction; a consumer applies it to the index using the row version as the document version",
+    explanation:
+      "The outbox commits atomically with the data, so no change is lost, and versioned index writes reject out-of-order updates. Dual writes from the handler drift whenever one side fails, and full reindexing every few minutes doesn't scale and leaves gaps.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

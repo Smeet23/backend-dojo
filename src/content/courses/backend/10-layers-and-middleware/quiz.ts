@@ -155,4 +155,36 @@ export const quiz: Question[] = [
       "Making query params optional and filling sane defaults during transformation means everything downstream receives one predictable shape. Rejecting a missing optional param with 400 makes the API needlessly hard to use.",
     lessonAnchor: "step-2-validate-and-transform",
   },
+  {
+    id: "backend-layers-and-middleware-log-volume",
+    lectures: [10],
+    tags: ["layers-and-middleware"],
+    type: "number",
+    prompt:
+      "Your logging middleware writes one 500-byte access-log line per request. The service handles a steady 2,000 requests per second. How many GB of access logs is that per day? Use 1 GB = 1,000,000,000 bytes and round to the nearest whole GB.",
+    answer: 86,
+    unit: "GB/day",
+    explanation:
+      "2,000 × 500 bytes = 1 MB/s, and 1 MB/s × 86,400 s = 86.4 GB, which rounds to 86. At that volume teams sample successful requests and keep every error.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-layers-and-middleware-deadline",
+    lectures: [10],
+    tags: ["layers-and-middleware"],
+    type: "mcq",
+    prompt:
+      "Interviewer follow-up: the API gateway times out requests after 10 seconds, but your summarize handler calls an LLM provider that sometimes takes 30 seconds. Dashboards show the provider still billing for calls whose clients already got a 504. What do you change?",
+    options: [
+      "Pass the request's deadline and cancellation signal down to the provider call with a timeout below the remaining budget, and move genuinely long summaries to a background job that returns 202",
+      "Raise the gateway timeout to 60 seconds so every call can finish",
+      "Add a retry middleware that retries the provider call up to three times",
+      "Increase the Node.js keepAliveTimeout above 30 seconds",
+    ],
+    answer:
+      "Pass the request's deadline and cancellation signal down to the provider call with a timeout below the remaining budget, and move genuinely long summaries to a background job that returns 202",
+    explanation:
+      "Propagating the deadline stops paying for work nobody will receive, and slow work belongs off the request path. A longer gateway timeout just holds more connections open, retries multiply the wasted calls, and keep-alive settings govern idle connections, not request duration.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

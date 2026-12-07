@@ -518,6 +518,68 @@ Security isn't a feature you finish. It's a habit: thinking about boundaries and
 - **OWASP Top 10:** a regularly updated list of the most critical web application risks. **Broken Access Control** sits at the top, with Injection and Security Misconfiguration also on the list.
 - **OWASP Cheat Sheet Series:** short, practical guides per topic. Start with Authentication, Session Management, Password Storage and Authorization.
 
+## Interview answer
+
+**"How do you secure a backend API?"**
+
+> I start from boundaries: everywhere untrusted data crosses into a database, a shell, a browser or another tenant's data. Input is validated strictly at the edge, and every interpreter gets a safe API: parameterized queries, argument arrays, auto-escaping templates. Authorization is enforced at the point of access, so every query is scoped to the caller's account and admin functions have explicit role checks, with default deny and negative tests in CI. Passwords use Argon2id, sessions live in HttpOnly, Secure, SameSite cookies, auth endpoints are rate limited, secrets live in a secret manager, and failed logins and failed authorization checks are logged and alerted on.
+
+**"Sessions or JWTs?"**
+
+> For a web app I default to server-side sessions in Redis: instant revocation, nothing sensitive on the client, and it scales fine. I use JWTs when many services must verify identity without a central lookup, and then I keep access tokens to 5–15 minutes, rotate refresh tokens stored server-side, pin the expected algorithm, and validate `iss`, `aud` and `exp`.
+
+## Numbers to know
+
+- **OWASP Top 10 (2025 edition):** Broken Access Control is #1 (it now absorbs SSRF), Security Misconfiguration #2, Injection #5.
+- **Password length (NIST SP 800-63B-4, final 2025):** at least **15 characters** when the password is the only factor, at least 8 when it's part of MFA, accept at least 64, no composition rules, no forced periodic rotation; check new passwords against breached-password lists.
+- **Argon2id (OWASP minimum, as of 2026):** 19 MiB of memory, 2 iterations, parallelism 1. **bcrypt:** cost 10 or more, and it only uses the first **72 bytes** of input.
+- **Session IDs:** OWASP asks for at least 64 bits of entropy; 128 bits (16 random bytes) is the common choice.
+- **Access tokens:** 5–15 minutes; refresh tokens days to weeks, rotated on use.
+- **HSTS:** `max-age` of one year (31,536,000 s) is the norm, and the minimum for the browser preload list.
+
+```text
+Offline guessing, 8 chars of lowercase + digits = 36^8 ≈ 2.8 trillion passwords
+  SHA-256 on one GPU (~10 billion/s):        2.8e12 / 1e10  ≈ 5 minutes
+  Argon2id, 1,000 cores x 10 guesses/s:      2.8e12 / 1e4   ≈ 9 years
+```
+
+## Failure modes
+
+- **Tenant data leak through BOLA.** An endpoint returns another account's record by ID. You notice from a customer report or a spike of sequential-ID requests in access logs. Scope every query by account and add cross-tenant negative tests.
+- **Credential stuffing.** Login traffic jumps, success rate drops to a fraction of a percent, requests come from thousands of residential IPs. Layered rate limits, breached-password checks, bot detection and MFA; alert on the global failure rate.
+- **JWT accepted without real verification.** A library or config trusted the token's `alg` header (`none`, or an RS256 public key used as an HS256 secret). Pin the algorithm and key on the server and test with forged tokens.
+- **SSRF from a "fetch this URL" feature.** A webhook or link-preview endpoint is pointed at `169.254.169.254` or an internal service and returns cloud credentials. Allowlist destinations, block private ranges after DNS resolution, and enforce IMDSv2 on AWS.
+- **Secrets in logs.** Request bodies or headers with passwords and tokens get logged, then shipped to a third-party log tool. Redact at the logger, never log `Authorization` or cookies.
+- **Supply-chain compromise.** A dependency update ships malicious code. Lockfiles, pinned versions, dependency and secret scanning in CI, and least-privilege runtime credentials limit the blast radius.
+
+## Likely follow-ups
+
+**Why return 404 instead of 403 for another user's invoice, and when wouldn't you?**
+404 hides whether the object exists, which stops enumeration and social engineering. When the caller is allowed to know the object exists but lacks a specific permission (a teammate who can view but not edit), 403 is clearer and doesn't leak anything new.
+
+**How would you design authorization for a multi-tenant SaaS with 10,000 customers?**
+Put `tenant_id` on every tenant-owned table, set it from the authenticated context, and enforce it in one data-access layer. Add Postgres row-level security as a second layer, so a forgotten `WHERE` still can't cross tenants. Roles and permissions live in one policy module (or a policy engine) with default deny and tests for every role.
+
+**What changes at 100× traffic for login rate limiting?**
+Per-instance in-memory counters stop working, because each of 50 instances sees 1/50 of an attacker's attempts. Counters move to a shared store like Redis with atomic increments or a sliding window, and the edge (CDN or WAF) absorbs volumetric abuse before it reaches the app. Global anomaly alerts become the main signal for spraying.
+
+**A user's laptop is stolen. How do you sign them out everywhere?**
+With sessions, delete all their session rows. With JWTs, revoke their refresh tokens, bump a per-user token version that's checked on refresh, and accept that access tokens stay valid until they expire, which is why they're short.
+
+## Common wrong answers
+
+- **"We hash passwords with SHA-256 plus a salt."** The salt stops rainbow tables, but a fast hash still allows billions of guesses per second. Use Argon2id, scrypt or bcrypt.
+- **"JWTs are encrypted."** Standard signed JWTs are only encoded; anyone can read the payload. Signing prevents tampering, not reading.
+- **"We have CORS configured, so CSRF is handled."** CORS controls reading responses, not whether a cross-site form is sent. Use SameSite cookies, no state changes on GET, and tokens or Origin checks.
+- **"The admin URL isn't linked anywhere."** That's obscurity. Every admin function needs a server-side role check.
+
+## Go deeper
+
+- [Rate limiting](/courses/system-design-interviews/rate-limiting): token bucket, sliding windows and distributed counters behind the login limits above.
+- [Prompt injection and the lethal trifecta](/courses/agents-mcp/prompt-injection-and-lethal-trifecta): injection again, when the interpreter is an LLM with tools.
+- [MCP auth](/courses/agents-mcp/mcp-auth): OAuth flows and token scoping when agents call your APIs.
+- [Permission-aware retrieval](/courses/rag-fundamentals/permission-aware-retrieval): the BOLA problem inside a RAG index.
+
 ## Cheat sheet
 
 - Attackers look for your **assumptions**: clean input, real identity, your own frontend, an unopened network tab.

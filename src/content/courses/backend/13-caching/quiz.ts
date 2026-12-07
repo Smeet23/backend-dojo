@@ -174,4 +174,50 @@ export const quiz: Question[] = [
       "Write-through puts the fresh value into the cache as part of the write, so the next read is a hit. Deleting the key is correct but makes the next reads miss, and on a key this hot that miss can turn into a stampede. A TTL-only cache would serve the old bio for up to a day.",
     lessonAnchor: "write-through",
   },
+  {
+    id: "backend-caching-db-load",
+    lectures: [13],
+    tags: ["caching"],
+    type: "number",
+    prompt:
+      "A product API serves 20,000 reads per second through a cache-aside Redis layer with a 97% hit rate. Every miss runs one Postgres query. How many queries per second reach Postgres? Answer as a whole number.",
+    answer: 600,
+    unit: "queries per second",
+    explanation:
+      "Misses are 3% of reads: 20,000 × 0.03 = 600 queries per second. If the cache restarts and the hit rate falls to zero, Postgres suddenly gets all 20,000, which is why a cold cache is a real failure mode.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-caching-hourly-spike",
+    lectures: [13],
+    tags: ["caching"],
+    type: "scenario",
+    prompt:
+      "Dashboards show Postgres CPU jumping from 30% to 100% for about 20 seconds at the top of every hour, with p99 latency on the home page spiking at the same moment. The home page reads a handful of very popular keys, all written by a deploy-time warmup with SET key value EX 3600. Redis memory is at 40%.",
+    fields: [
+      {
+        label: "Cause",
+        options: [
+          "Hot keys expire together and the misses stampede the database",
+          "Redis is evicting keys because memory is full",
+          "A missing index on the home page query",
+          "DNS TTLs expiring every hour",
+        ],
+        answer: "Hot keys expire together and the misses stampede the database",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Add random jitter to TTLs and let one request recompute each key while others serve the old value",
+          "Switch maxmemory-policy to allkeys-lfu",
+          "Lower the TTL to 60 seconds",
+          "Remove the TTL so keys never expire",
+        ],
+        answer: "Add random jitter to TTLs and let one request recompute each key while others serve the old value",
+      },
+    ],
+    explanation:
+      "Keys set at the same moment with the same TTL expire together, so every request misses at once. Memory is only at 40%, so eviction isn't involved. Jitter spreads expiries out and single-flight recomputation stops the pile-up; a shorter TTL just makes the spikes more frequent.",
+    lessonAnchor: "failure-modes",
+  },
 ];

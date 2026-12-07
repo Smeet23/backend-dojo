@@ -484,6 +484,68 @@ Keeping the spec accurate as the API evolves is a discipline, and it's one of th
 Design first, code second. Spend a session in an OpenAPI editor or API client shaping routes, payloads and status codes the way a consumer will use them. It's much cheaper to change a design than a deployed API.
 </Callout>
 
+## Interview answer
+
+**"Design the API for X" (the core answer)**
+
+> I start from the nouns in the requirements, give each a collection and an item route under `/v1`, and let the method choose the action: GET to read, POST to create (201 with a `Location` header), PATCH for partial updates, DELETE returning 204. Anything that isn't CRUD becomes `POST /resources/:id/action`. Every list is paginated (cursor-based for feeds and large tables), has a default sort with an `id` tie-breaker, and only accepts allowlisted filters. Errors use one shape, ideally RFC 9457 Problem Details, with a stable code. POSTs that move money or create things accept an `Idempotency-Key` so clients can retry safely. And I write the OpenAPI spec before the code.
+
+**"How do you version and evolve it?"**
+
+> Additive changes, like new optional fields or new endpoints, ship without a version bump, and clients must ignore fields they don't know. Breaking changes go to `/v2`, run side by side with `/v1`, and `/v1` gets a deprecation date and a `Sunset` header.
+
+## Numbers to know
+
+- **Page size:** default 20, maximum 100. Reject or clamp anything above the maximum.
+- **Offset cost:** `OFFSET n LIMIT k` reads and discards **n** rows before returning **k**. Cursor pagination reads about **k** rows from an index at any depth.
+- **Idempotency key retention:** Stripe keeps keys for at least **24 hours**; that's a sensible default window for client retries.
+- **URL length:** keep URLs under about **2,000 characters** for broad compatibility. Long filter sets belong in a `POST /resources/search` body.
+- **Header limits:** Node.js caps request headers at **16 KB** by default; many proxies use 8 KB per header line.
+- **Status codes to name precisely:** 202 (accepted, processing later), 409 (state conflict), 412 (`If-Match` failed), 422 (valid JSON, invalid content), 429 (rate limited).
+
+```text
+Deep offset page:
+  page = 2,501, limit = 40
+  rows skipped = (2,501 − 1) × 40 = 100,000
+  → the database walks 100,040 rows to return 40
+  cursor: WHERE (created_at, id) < (cursor) LIMIT 40 → ~40 index rows
+```
+
+## Failure modes
+
+- **Duplicate orders on retry.** A mobile client times out on `POST /orders` and retries, creating two orders. You notice duplicate rows seconds apart and refund requests. Fix: an `Idempotency-Key` header stored with the response, so a retry returns the first result.
+- **Lost updates.** Two users edit the same project; the second PATCH silently overwrites the first. You notice "my change disappeared" tickets. Fix: return an `ETag` or `version`, require `If-Match` on writes, and answer 412 when it's stale.
+- **Slow list endpoint at depth.** p99 latency grows with page number, and the database shows large sequential reads. Fix: cursor pagination, an index matching the sort, and capping offset depth.
+- **Breaking change shipped silently.** A field is renamed or a default changes, and a partner's integration fails. You notice a spike of 4xx from one API key. Fix: contract tests against the OpenAPI spec in CI, and additive-only changes within a version.
+- **Unbounded list.** A missing `limit` maximum lets one request ask for 1,000,000 rows and take memory down with it. Fix: clamp `limit` and set statement timeouts.
+
+## Likely follow-ups
+
+**How do idempotency keys work under the hood?**
+The client generates a UUID per logical operation and sends it as `Idempotency-Key`. The server stores the key, a hash of the request body and the final response, scoped to the caller, under a unique constraint. A replay with the same body returns the stored response. Following the IETF Idempotency-Key draft (still a draft as of 2026), the same key with a different body gets 422, and a replay while the first is still running gets 409.
+
+**REST, GraphQL or gRPC?**
+REST for public and partner APIs, where HTTP caching and familiarity matter. GraphQL when many client screens need different shapes of deeply related data and one team owns both sides. gRPC for internal service-to-service calls, where you want typed contracts, streaming and binary Protobuf over HTTP/2.
+
+**What changes at 100× traffic?**
+Read-heavy GETs get cached: `Cache-Control` and `ETag` on responses, and a CDN for public data. Lists switch to cursor pagination and drop exact `total` counts. Expensive actions return 202 with a job URL to poll. Rate limits per API key with 429 and `Retry-After` protect the backend from one noisy client.
+
+**How do you handle an operation that takes minutes?**
+`POST /reports` returns **202 Accepted** with a `Location` pointing at `/reports/jobs/:id`. The client polls that resource (or gets a webhook) until its status is `succeeded`, which links to the result. The request thread never waits on the slow work.
+
+## Common wrong answers
+
+- **"POST is never safe to retry."** It is, with an idempotency key. That's how payment APIs work.
+- **"Return 200 with `success: false` for errors."** Status codes drive retries, caches, monitoring and client libraries. Use the right 4xx or 5xx, plus a structured body.
+- **"PUT and PATCH are the same thing."** PUT replaces the whole resource and is idempotent by definition; PATCH applies a partial change and isn't guaranteed to be.
+- **"Version every change with a new URL."** Only breaking changes need a new version. Additive changes ship in place.
+
+## Go deeper
+
+- [API design in a system design round](/courses/system-design-interviews/api-design-in-system-design): how much API detail to give in a design interview, and how fast.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): idempotency-key storage, ETags and `If-Match` in depth.
+- [API design drill: chat and ingestion](/courses/shipping-llm-apps/api-design-drill-llm-endpoints): these rules applied to streaming chat and document-ingestion endpoints.
+
 ## Cheat sheet
 
 - REST (Fielding, 2000): **client–server, stateless, cacheable, layered, uniform interface**, optional code on demand.

@@ -130,4 +130,50 @@ export const quiz: Question[] = [
       "The signal goes to the container's main process. A wrapper shell that doesn't forward it leaves your app unaware until SIGKILL. Use exec in the script, or start the binary directly.",
     lessonAnchor: "putting-it-together",
   },
+  {
+    id: "backend-graceful-shutdown-in-flight",
+    lectures: [19],
+    tags: ["graceful-shutdown"],
+    type: "number",
+    prompt:
+      "One API pod receives 800 requests per second with an average latency of 150 ms. Using Little's law, how many requests are in flight on that pod at the moment SIGTERM arrives? Give a whole number.",
+    answer: 120,
+    unit: "requests",
+    explanation:
+      "Little's law says in-flight work equals arrival rate times time in the system: 800 per second times 0.15 s is 120. That's how many requests your drain has to finish before the deadline.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-graceful-shutdown-deploy-502s",
+    lectures: [19],
+    tags: ["graceful-shutdown"],
+    type: "scenario",
+    prompt:
+      "Every rolling deploy on Kubernetes produces a 2-3 second burst of 502s from the ingress. The app handles SIGTERM, logs \"shutdown signal received\", calls server.Shutdown() immediately and exits with code 0 well inside the grace period.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "Endpoint removal is still propagating to the ingress while the pod has already closed its listener",
+          "The pod is being SIGKILLed before it can drain",
+          "The database pool is closed before the HTTP server",
+          "The readiness probe interval is too long for new pods",
+        ],
+        answer: "Endpoint removal is still propagating to the ingress while the pod has already closed its listener",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Add a 5-10 second preStop sleep (or keep serving briefly after SIGTERM) before shutting down the listener",
+          "Raise terminationGracePeriodSeconds to 10 minutes",
+          "Handle SIGKILL as well as SIGTERM",
+          "Switch the load balancer to round robin",
+        ],
+        answer: "Add a 5-10 second preStop sleep (or keep serving briefly after SIGTERM) before shutting down the listener",
+      },
+    ],
+    explanation:
+      "Kubernetes sends SIGTERM and removes the pod from endpoints in parallel, so proxies keep routing to it for a few seconds. Exit code 0 rules out SIGKILL; a short pause before closing the listener covers the propagation window.",
+    lessonAnchor: "failure-modes",
+  },
 ];

@@ -169,4 +169,35 @@ export const quiz: Question[] = [
       "Progressive download has one version of the file. Segmented streaming lets the player measure each segment's download speed and switch quality per segment. Storage-wise, segments and manifests are just more objects behind the CDN.",
     lessonAnchor: "video-streaming",
   },
+  {
+    id: "backend-object-storage-part-2-part-size",
+    lectures: [24],
+    tags: ["object-storage-part-2"],
+    type: "number",
+    prompt:
+      "A user uploads a 240 GB video. Your client uses partSize = max(16 MB, fileSize / 10,000). Treating 1 GB as 1,000 MB, what part size does it pick? Answer in MB, as a whole number.",
+    answer: 24,
+    unit: "MB",
+    explanation:
+      "240,000 MB / 10,000 parts = 24 MB, which is above the 16 MB floor, so 24 MB wins. With the fixed 16 MB floor alone, the upload would need 15,000 parts and fail past part 10,000.",
+    lessonAnchor: "choosing-the-part-size",
+  },
+  {
+    id: "backend-object-storage-part-2-ready-pipeline",
+    lectures: [24],
+    tags: ["object-storage-part-2"],
+    type: "order",
+    prompt:
+      "Interviewer: \"After a multipart video upload, how do you reliably kick off transcoding without losing or double-processing it?\" Put the server-side steps in order.",
+    steps: [
+      "Call CompleteMultipartUpload with the sorted part numbers and ETags",
+      "Call HeadObject to confirm size and content type match the pending row",
+      "In one database transaction, mark the upload ready and insert an outbox row",
+      "A relay reads the outbox and publishes file.uploaded to the queue",
+      "A transcoding worker consumes the event, idempotent on the upload ID",
+    ],
+    explanation:
+      "The object must exist and be verified before the row says ready. Writing the status and the outbox row in one transaction avoids a dual write, and an idempotent worker makes at-least-once delivery safe.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

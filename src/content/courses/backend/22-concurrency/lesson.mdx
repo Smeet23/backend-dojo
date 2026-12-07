@@ -376,6 +376,65 @@ Concurrency keeps the CPU productive while tasks wait on IO. Parallelism uses se
 
 For deeper reading on threads, scheduling and locks, *Operating Systems: Three Easy Pieces* is a free and excellent textbook.
 
+## Interview answer
+
+> "Most backend work is IO-bound, so what I want from a runtime is cheap waiting. There are two primitives: OS threads, which block and let the kernel switch to another thread, and event loops, which register a continuation with epoll or kqueue and move on. Goroutines and Java virtual threads sit in between: blocking-style code, but the runtime parks the task and reuses a few OS threads. I'd pick an event loop or goroutines for an IO-heavy API, push CPU-heavy work like image processing or hashing to parallel workers on other cores, and treat any shared mutable state as a race until proven otherwise. In a multi-instance backend that usually means making check-and-act one database operation, not taking an in-memory lock."
+
+## Numbers to know
+
+- **OS thread stack:** 8 MB of virtual address space by default on Linux; a goroutine starts at about **2 KB** and grows.
+- **Context switch:** roughly **1–10 µs** each, plus cold caches. A function call is nanoseconds.
+- **Node's libuv thread pool:** **4** threads by default (`UV_THREADPOOL_SIZE`), shared by file system calls, DNS lookups, `crypto.pbkdf2` and zlib.
+- **Postgres `max_connections`:** **100** by default. Your concurrency is capped by the smallest pool in the path, not by how many goroutines you can start.
+- **Java virtual threads:** stable since Java 21 (2023); since Java 24, blocking inside `synchronized` no longer pins the carrier thread.
+- **Python:** the free-threaded (no-GIL) build is officially supported from 3.14, but most deployments still run the GIL build (as of 2026).
+- **Little's law:** requests in flight = throughput × latency. Use it to size pools.
+
+```text
+Thread-pool server: 200 threads, each request holds a thread for 50 ms (mostly DB wait)
+max throughput = 200 / 0.050 s = 4,000 req/s
+At 6,000 req/s arriving, 2,000 req/s queue up: latency grows without bound until timeouts.
+Same service on an event loop: in-flight requests are cheap objects,
+so the ceiling moves to the DB pool (e.g. 20 connections / 0.010 s query = 2,000 queries/s).
+```
+
+## Failure modes
+
+- **Event-loop lag.** One synchronous call (a big `JSON.parse`, a sync bcrypt, a regex with catastrophic backtracking) stalls every request. Symptom: p99 rises on all endpoints at once, including health checks. Notice it with an event-loop-delay metric (`perf_hooks.monitorEventLoopDelay` in Node). Fix: move the work to a worker thread or job.
+- **Thread-pool starvation.** All pool threads blocked on a slow downstream; new requests queue while CPU sits near idle. Symptom: low CPU, high latency, growing queue. Fix: timeouts on every outbound call, bulkhead pools per dependency.
+- **Connection-pool exhaustion.** Thousands of goroutines or async tasks all waiting for 20 DB connections. Symptom: "timeout acquiring connection" errors while the database itself is quiet. Fix: bound concurrency before the pool (a semaphore or worker count) and shorten transactions.
+- **Hidden libuv saturation.** Four concurrent `crypto.pbkdf2` calls occupy the whole default pool, so `fs.readFile` and DNS lookups queue behind them. Fix: raise `UV_THREADPOOL_SIZE` or move hashing elsewhere.
+- **Deadlock.** Two tasks take two locks in opposite orders. Symptom: requests hang forever with zero CPU. Fix: always acquire locks in one global order, use lock timeouts; in the database, retry on deadlock errors.
+- **Races that only appear under load.** Tests pass on one instance; duplicates appear at 4 instances. Fix: conditional updates, unique constraints, idempotency keys.
+
+## Likely follow-ups
+
+**Your Node service uses 12% CPU on an 8-core box and throughput has plateaued. What do you do?**
+One Node process runs JavaScript on one core, so 12% of eight cores is one core pegged. Run one process per core (cluster module, PM2, or several containers) behind the load balancer, and check event-loop delay to confirm the loop is the bottleneck. If one hot path is CPU-heavy, move it to worker threads instead.
+
+**What changes at 100× traffic?**
+The process stops being the limit; shared resources become it. Database connections run out first, so I'd add a pooler like PgBouncer, cap concurrency per instance, and move slow work to queues. In-memory locks and counters stop working across instances, so coordination moves to the database or Redis.
+
+**Is `async`/`await` faster than threads?**
+Not per request: the database takes the same time either way. It's cheaper per waiting request, so one machine can hold far more requests in flight with less memory and no context switches. For CPU-bound work it's slower than threads because it can't use more cores.
+
+**How would you limit concurrent calls to a rate-limited downstream API?**
+A semaphore (or a fixed worker pool) sized to the provider's concurrency limit, with a timeout on acquiring it so callers fail fast instead of piling up. Across instances, the limit has to live in a shared store or a queue with a fixed number of consumers.
+
+## Common wrong answers
+
+- **"JavaScript is single-threaded, so it can't have race conditions."** Any `await` between a check and an act is an interleaving point.
+- **"More threads means more throughput."** Past the point where cores and downstream pools are saturated, more threads only add memory and switching cost.
+- **"Concurrency and parallelism are the same."** Concurrency is structure (interleaving, works on one core); parallelism is simultaneous execution on several cores.
+- **"Use a mutex."** In-process locks don't protect data shared by several instances; use the database or a distributed lock with fencing.
+
+## Go deeper
+
+- [Contention and distributed transactions](/courses/system-design-interviews/contention-and-distributed-transactions): races when the shared state lives across services and databases.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): version columns and idempotency keys as interview-grade race fixes.
+- [Resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads): bulkhead pools and timeouts that stop starvation from spreading.
+- [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries): bounding concurrent calls to a rate-limited LLM provider.
+
 ## Cheat sheet
 
 - Without concurrency, a typical API server's CPU sits idle most of the time, waiting on IO.

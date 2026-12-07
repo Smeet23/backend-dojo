@@ -234,4 +234,41 @@ export const quiz: Question[] = [
       "Rotation comes first: the key is already in the Git history and every clone, so deleting the file doesn't make it secret again. Then restore service with the new key, look for misuse, and prevent a repeat.",
     lessonAnchor: "secrets",
   },
+  {
+    id: "backend-security-crack-time",
+    lectures: [20],
+    tags: ["security"],
+    type: "number",
+    prompt:
+      "An attacker has one user's Argon2id hash and can test 10,000 guesses per second against it. The password is 6 random lowercase letters (26^6 = 308,915,776 possibilities). How many hours does it take to try every possibility? Round to the nearest whole hour.",
+    answer: 9,
+    unit: "hours",
+    explanation:
+      "308,915,776 / 10,000 is about 30,892 seconds, or 8.58 hours, which rounds to 9. A slow hash still can't save a tiny keyspace, which is why length requirements matter alongside Argon2id.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-security-multi-tenant-authz",
+    lectures: [20],
+    tags: ["security"],
+    type: "multiple",
+    prompt:
+      "Interviewer: \"Your SaaS has 10,000 tenants in one Postgres database. How do you make sure one tenant can never read another's data, even when a developer forgets a check?\" Pick every measure that genuinely helps.",
+    options: [
+      "Add tenant_id to every tenant-owned table and scope every query by the tenant from the authenticated context",
+      "Enable Postgres row-level security policies keyed on the current tenant as a second layer",
+      "Write CI tests where tenant A tries to read, update and delete tenant B's records",
+      "Use UUIDs instead of sequential IDs and rely on them being unguessable",
+      "Return 403 with the owner's account name so support can debug faster",
+      "Check the tenant only in the frontend router before calling the API",
+    ],
+    answers: [
+      "Add tenant_id to every tenant-owned table and scope every query by the tenant from the authenticated context",
+      "Enable Postgres row-level security policies keyed on the current tenant as a second layer",
+      "Write CI tests where tenant A tries to read, update and delete tenant B's records",
+    ],
+    explanation:
+      "Scoped queries, database-enforced row-level security and negative tests each catch what the others miss. UUIDs are only a secondary layer because IDs leak, revealing the owner leaks data, and frontend checks are trivially bypassed.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

@@ -472,6 +472,64 @@ All of these have well-known answers, which the next lecture covers: statelessne
 Distributed systems don't remove problems; they trade one set of problems for another. Choosing an architecture means choosing which set you'd rather solve.
 </Callout>
 
+## Interview answer
+
+> When an endpoint is slow, I don't guess. I look at its p95 and p99, not the average, and pull the slowest traces to see where the time goes. Most of the time it's waiting, not computing, so tracing beats a CPU profiler. If it's the database, I check the cheap things first: N+1 queries, a sequential scan that needs an index (confirmed with `EXPLAIN ANALYZE`), and pool wait time. Only after that do I add a cache-aside layer with a TTL and invalidation on writes. Then I check utilization, because past about 80% queueing makes latency explode, and I scale vertically first if one bigger machine solves it, horizontally when I need redundancy or more than one machine can give.
+
+## Numbers to know
+
+- **Rough latencies:** main memory read ~100 ns, SSD random read ~0.1 ms, same-data-center round trip ~0.5 ms, Redis `GET` well under 1 ms, simple indexed query 1–5 ms, cross-continent round trip 100–150 ms.
+- **Little's law:** concurrency = throughput × latency. It sizes pools, worker counts and in-flight requests.
+- **Queueing:** response time ≈ `service time / (1 - utilization)`, so plan for **60–80%** peak utilization.
+- **Fan-out amplifies the tail:** if a page calls 100 backends and each is slow 1% of the time, about **63%** of pages hit at least one slow call.
+- **Postgres:** `max_connections` defaults to **100**; each connection is a process using several MB. A pool far bigger than about `2 × CPU cores` per database rarely helps throughput.
+- **Cache hit rate:** ~90% healthy, under ~50% suspect. A 90% hit rate means the database sees 10% of reads.
+
+```text
+Pool sizing with Little's law
+  3,000 req/s, each holds a DB connection for 12 ms
+  busy connections = 3,000 x 0.012 = 36 on average
+  with headroom for bursts: ~50 across the fleet
+  10 instances x pool of 20 = 200  -> too many for max_connections = 100
+  fix: smaller per-instance pools, or PgBouncer in front
+```
+
+## Failure modes
+
+- **Cache stampede.** A hot key expires and thousands of requests miss at once and hit the database together. You see a database CPU spike lined up with TTL boundaries. Use request coalescing (one refill per key), a lock on refill, jittered TTLs, or serve stale while refreshing.
+- **Pool exhaustion.** p99 jumps while database CPU is low; traces show time spent waiting to acquire a connection. Usually a slow query or a long transaction holding connections. Fix the query, set pool and statement timeouts, and alert on pool wait time.
+- **Index that the planner ignores.** The query still shows a Seq Scan after you add an index, because of a function on the column (`lower(email)`), a type mismatch, a leading wildcard, or stale statistics. Index the expression, match the types, run `ANALYZE`.
+- **Coordinated omission in load tests.** The load tool waits for each slow response before sending the next request, so the reported p99 looks great while real users queue. Use an open-model tool that sends at a fixed rate.
+- **Memory-hungry local caches.** An unbounded in-process map grows until the instance is OOM-killed. Always bound size and evict with LRU or LFU.
+
+## Likely follow-ups
+
+**The average is fine but p99 doubled after a release. Where do you look?**
+Compare traces from slow requests before and after, grouped by endpoint. A doubled tail with a flat median usually means one code path got slower (a new query, an external call) or a resource started queueing (pool, lock, GC pauses). Exemplars that link a latency histogram bucket to a trace get you there fastest.
+
+**When would you not add a cache?**
+When the data must be fresh on every read (balances, permissions), when the access pattern has no hot set, so the hit rate would be low, or when an index or a better query fixes the actual problem. A cache adds an invalidation bug surface and a dependency that can fail.
+
+**What changes at 100× traffic?**
+The single database becomes the limit long before the app tier does. You add read replicas and an external pooler, push cacheable reads to Redis and the CDN, and make writes cheaper (fewer indexes, batching, async work). You also start capacity planning from numbers: requests per second per instance at your target utilization, connections per instance, and the cost of one cache miss storm.
+
+**How do you size a connection pool?**
+Start from Little's law with real query durations, then load test. More connections than the database has cores mostly adds contention and memory use. Total connections across all instances must stay under the database limit, which is why autoscaled fleets use PgBouncer or a managed proxy.
+
+## Common wrong answers
+
+- **"Our average latency is 80 ms, so we're fine."** Averages hide the tail. Talk in p95 and p99, and say which endpoints.
+- **"Add Redis."** Without a measurement showing the database is the bottleneck, a cache can change nothing, like the 500 ms logging call in the worked example.
+- **"Index every column used in a WHERE."** Each index slows every write and uses memory. Index for the hottest real queries and confirm with the plan.
+- **"Run servers at 95% CPU to save money."** Queueing makes latency explode near saturation, and bursts push you over. Plan for 60–80% at peak.
+
+## Go deeper
+
+- [Back-of-the-envelope estimation](/courses/system-design-interviews/back-of-the-envelope): turning traffic into QPS, storage and server counts out loud.
+- [Caching at scale](/courses/system-design-interviews/caching-at-scale): stampedes, hot keys and invalidation across many cache nodes.
+- [Data modeling and indexing](/courses/system-design-interviews/data-modeling-and-indexing): choosing schemas and indexes from access patterns.
+- [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency): the same percentile and queueing ideas applied to time-to-first-token.
+
 ## Cheat sheet
 
 - **Latency** is time per request; report it as **percentiles** (p50, p95, p99), never just the average.

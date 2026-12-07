@@ -163,7 +163,7 @@ export const quiz: Question[] = [
       { label: "C: 40-minute export", options: ["Good fit for serverless", "Poor fit for serverless"], answer: "Poor fit for serverless" },
     ],
     explanation:
-      "Occasional, event-driven work is serverless's sweet spot: you pay only when uploads happen. Long-lived connections clash with short-lived instances, and Lambda caps a run at 15 minutes, so the export would be killed partway.",
+      "Occasional, event-driven work is serverless's sweet spot: you pay only when uploads happen. Long-lived connections clash with short-lived instances, and Lambda caps a run at 30 minutes (as of late 2026), so the 40-minute export would be killed partway.",
     lessonAnchor: "when-serverless-fits",
   },
   {
@@ -201,5 +201,37 @@ export const quiz: Question[] = [
     explanation:
       "Most products never reach that scale, and every added component must be run, monitored and understood. Build for today's measured needs and keep observability in from day one so you see real bottlenecks coming.",
     lessonAnchor: "rules-of-thumb",
+  },
+  {
+    id: "backend-scaling-part-2-instance-count",
+    lectures: [21.2],
+    tags: ["scaling-part-2"],
+    type: "number",
+    prompt:
+      "A launch is expected to peak at 12,000 requests per second. Load tests show one instance saturates at 1,000 requests per second, and you want instances to run at no more than 70% utilization at peak. How many instances do you need, before adding any spares? Round up to a whole number of instances.",
+    answer: 18,
+    unit: "instances",
+    explanation:
+      "At 70% each instance should take 700 requests per second, and 12,000 / 700 is about 17.1, so you need 18. Running fewer at higher utilization would push latency up sharply through queueing.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-scaling-part-2-deep-health-check",
+    lectures: [21.2],
+    tags: ["scaling-part-2"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"Your /health endpoint runs SELECT 1 against the shared Postgres primary. During a 20-second database failover, what happens, and what would you change?\"",
+    options: [
+      "Every instance fails its check at once, the load balancer removes them all, and a brief database blip becomes a full outage; keep the load-balancer check shallow and handle database errors per request",
+      "Only the instance closest to the database fails its check, so traffic shifts smoothly; no change needed",
+      "The load balancer retries the health check on another database replica automatically",
+      "Nothing, because health checks are only evaluated when instances start",
+    ],
+    answer:
+      "Every instance fails its check at once, the load balancer removes them all, and a brief database blip becomes a full outage; keep the load-balancer check shallow and handle database errors per request",
+    explanation:
+      "A shared dependency makes all instances look unhealthy simultaneously, so removing them helps nobody. The load balancer should only remove instances that are broken themselves; dependency failures are better handled with timeouts, retries and degraded responses.",
+    lessonAnchor: "health-checks",
   },
 ];

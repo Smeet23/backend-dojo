@@ -93,7 +93,7 @@ This fails with "tags[0]: expected string, received number", even though `tags` 
 
 Does the value follow the required **structure**?
 
-- **Email**: a local part, an `@`, a domain and a top-level domain (`.com`, `.in`, `.dev` and thousands more).
+- **Email**: a local part, an `@`, a domain and a top-level domain (`.com`, `.in`, `.dev` and over a thousand more).
 - **Phone number**: a country code plus the right number of digits for that country.
 - **Date**: a fixed format such as `YYYY-MM-DD`.
 - **IDs**: a UUID really looks like a UUID.
@@ -185,6 +185,56 @@ So the rule is simple: be **as strict and specific on the server as possible**, 
 <Callout kind="remember">
 Ideally both sides share the same rules (for example, one schema used by the web app and the API), so the form and the server never disagree about what's valid.
 </Callout>
+
+## Interview answer
+
+"I validate every external input, meaning body, query, path parameters and headers, at the edge of the request, after routing and before any business logic. Each endpoint has one schema, in Zod or Pydantic for example, that casts, normalizes and validates in a single pass, and the handler only ever uses the parsed output, never the raw request. Unknown fields are rejected or stripped, so nobody can mass-assign `role`. Failures return `400` (or `422`, consistently) with every error at once, each with a field path. Rules that need the database, such as a unique email, are enforced by a database constraint and mapped to `409`, because a check-then-insert in code races. Frontend validation is for user experience; the backend is the contract."
+
+## Numbers to know
+
+- **Email:** at most 254 characters in total, and 64 before the `@` (from RFC 5321's limits). Cap the length before any regex runs.
+- **Phone numbers:** E.164 allows at most 15 digits after the `+`.
+- **Passwords:** bcrypt only uses the first 72 bytes and ignores the rest, so set a maximum length (or pre-hash) instead of letting long passwords be silently truncated. Accept at least 64 characters, as NIST SP 800-63B recommends.
+- **Characters are not bytes:** a UTF-8 character takes 1 to 4 bytes, so a 200-character limit can mean up to 800 bytes. Set body size caps in bytes.
+- **Status codes:** `400` for invalid input (or `422` for well-formed but rule-breaking input), `409` for a clash with existing state, `413` for a body over the size limit, `415` for an unsupported `Content-Type`.
+- **Cost:** schema validation of a typical request body takes microseconds to well under a millisecond, which is noise next to one database query. Speed is not a reason to skip it.
+
+```text
+Worst-case body for a bulk endpoint (100 notes, titles up to 200 characters):
+  100 notes × 200 characters × 4 bytes per character = 80,000 bytes of titles alone
+→ a body cap of about 100 KB fits it; reject anything larger before parsing
+```
+
+## Failure modes
+
+- **Validating, then using the raw input.** Symptom: emails stored with uppercase letters, or extra fields such as `isAdmin` written to the database even though the schema "passed". Fix: pass only the schema's parsed output to the service.
+- **Regex denial of service (ReDoS).** Symptom: CPU pinned at 100% and latency spiking from a handful of requests with long, crafted strings. A regex with nested quantifiers backtracks exponentially. Fix: cap length first, use a linear-time regex engine such as RE2, or use a vetted validator.
+- **Rules stricter than reality.** Symptom: signups drop for some users, and per-field `400` counts show the cause: names with apostrophes, emails with `+`, new TLDs or foreign phone numbers rejected. Fix: loosen syntactic checks, and verify ownership by sending a confirmation code instead.
+- **Frontend and backend schemas drifting apart.** Symptom: a spike in `400`s right after a deploy, with users stuck on a form that looks valid to them. Fix: share one schema, or generate both sides from an OpenAPI contract and run contract tests.
+- **Uniqueness checked only in code.** Symptom: rare duplicate accounts with the same email, created milliseconds apart. Fix: a unique index (on the normalized value) and mapping the violation to `409`.
+
+## Likely follow-ups
+
+**Where do you check that an email isn't taken?** Not only in the validation layer. A "does it exist?" query followed by an insert is a race: two requests can both see "not taken". The database's unique constraint is the real guarantee, and the handler turns the constraint violation into `409 Conflict`. A pre-check is fine for a nicer message, but it never replaces the constraint.
+
+**`400` or `422`?** Both are defensible. `422 Unprocessable Content` says the syntax was fine but the content broke the rules, and frameworks like FastAPI use it by default. What matters is consistency across the API and a body that lists each failing field.
+
+**How do you validate output from an LLM or a third-party API?** Treat it like any other untrusted input. Parse it with the same kind of schema, and decide what happens on failure: retry with the error in the prompt, fall back, or return a clean error. With LLMs, structured output modes reduce failures, but the schema check stays, because a valid shape can still hold invalid values.
+
+**What changes at 100× traffic, or across 30 services?** Validation cost stays small; consistency becomes the problem. Put coarse checks at the gateway (body size, content type, auth, OpenAPI request validation), keep business rules in each service, and publish shared schemas as a package or generate them from one contract. Track validation failures per endpoint and field, because a sudden rise usually means a broken client release.
+
+## Common wrong answers
+
+- **"Validation prevents SQL injection."** It reduces the attack surface, but parameterized queries are the defence, and output encoding is the defence against XSS. A perfectly valid name like `O'Brien` must still be stored safely.
+- **"A regex can validate an email address."** A regex can only check the shape. The only proof an address works and belongs to the user is sending a confirmation link or code to it.
+- **"Coerce everything leniently."** Naive coercion causes bugs: in JavaScript `Boolean("false")` is `true` and `Number("")` is `0`. Coerce deliberately, per field, and reject values that don't convert cleanly.
+- **"Database constraints are enough."** They are the last line of defence, but they produce `500`s and vague errors unless mapped, and they can't express most rules. Validate at the edge for clear errors, and keep constraints for integrity.
+
+## Go deeper
+
+- [Structured outputs](/courses/llm-fundamentals/structured-outputs): schema-constrained LLM output and validating it before use.
+- [Input and output guardrails](/courses/agents-mcp/input-and-output-guardrails): validation applied to LLM inputs and outputs in agent systems.
+- [Designing tools for agents](/courses/agents-mcp/tool-design): typed, validated tool arguments that a model can call safely.
 
 ## Cheat sheet
 

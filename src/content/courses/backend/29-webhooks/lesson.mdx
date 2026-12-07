@@ -370,6 +370,66 @@ The robust approach uses the provider's **event log**: an API (often something l
 A good default for any webhook: verify it, record it, acknowledge it, and then **ask the provider for the truth** rather than trusting the payload's view of the world.
 </Callout>
 
+## Interview answer
+
+**"How would you receive webhooks from a payment provider?"**
+
+> I give the provider its own endpoint, say `/hooks/stripe`. The handler reads the raw body, verifies the HMAC signature in constant time and rejects timestamps older than five minutes. Then it inserts the event into an inbox table keyed by the provider's event ID with a unique constraint, enqueues it, and returns 2xx within milliseconds. A worker does the real work in one transaction with the dedupe record, and treats the event as a signal: it fetches the object's current state from the provider instead of trusting the payload's order. Because delivery is at-least-once and unordered, I also run a reconciliation job against the provider's event list so a missed or disabled endpoint can't leave us silently out of sync.
+
+**"How would you send webhooks to your customers?"**
+
+> The business change and an outbox row commit in one transaction. A dispatcher fleet reads the outbox, signs each payload with the endpoint's secret in the Standard Webhooks format, checks the resolved IP against private ranges on every send, POSTs with a 10-second timeout, and records every attempt. Failures retry with exponential backoff and jitter, per-endpoint queues isolate dead customers, and endpoints that keep failing get disabled with an email to the owner.
+
+## Numbers to know
+
+- **Response deadlines**: Slack 3 s, Shopify 5 s, GitHub 10 s. Aim to answer in tens of milliseconds, not seconds.
+- **Replay window**: Stripe's libraries reject signatures older than **300 s** (5 minutes) by default; the Standard Webhooks spec suggests the same order of tolerance.
+- **Retry horizons** (as of 2026): Stripe retries for up to **3 days**; Slack's Events API retries **3 times** (almost immediately, after 1 minute, after 5 minutes); GitHub does **not** retry.
+- **Event history**: Stripe's List Events API returns events from the last **30 days**, which bounds how far back a reconciliation job can repair.
+- **Payload size**: GitHub caps webhook payloads at **25 MB** and skips the delivery if an event is larger; your proxy's body-size limit must sit above what your providers send.
+- **Sender timeout**: about **10 s** per attempt is the common choice; store only the first ~2 KB of each response.
+- **Concurrency rule of thumb** (Little's law): requests in flight = arrival rate times time per request.
+
+```text
+Burst: 1,000,000 delivery receipts spread over 1 hour
+Arrival rate          = 1,000,000 / 3,600 s       ≈ 278 req/s
+Inline handler 200 ms → 278 × 0.2   ≈ 56 requests in flight
+Thin handler 5 ms     → 278 × 0.005 ≈ 1.4 requests in flight
+Same traffic, about 40× fewer connections and DB sessions held open.
+```
+
+## Failure modes
+
+- **Secret rotation breaks every delivery.** Symptom: a sudden wall of 401s right after someone rotated the secret in the provider dashboard. Fix: accept both the old and the new secret during an overlap window (Stripe and Standard Webhooks can send several signatures at once), then retire the old one.
+- **Clock skew on one host.** Symptom: "timestamp outside tolerance" errors only from one instance. The provider's clock is fine; yours drifted because time sync stopped. Fix: monitor NTP or chrony offset and alert on it.
+- **The endpoint gets disabled and nobody notices.** Symptom: no errors at all, just missing upgrades and support tickets days later. Fix: alert on "no events received in N hours" for providers that normally send steadily, and run a periodic reconciliation against the provider's API.
+- **Poison event.** One malformed event makes the worker throw every time and blocks a partition or burns retries forever. Fix: cap attempts, move it to a dead-letter queue with the error, alert, and keep processing the rest.
+- **Infrastructure in front of the handler rejects deliveries.** A WAF, bot protection or a 1 MB proxy body limit returns 403 or 413 before your code runs, so your app logs show nothing. Check the provider's delivery log and the edge logs, then exempt the webhook path.
+
+## Likely follow-ups
+
+**How do you recover after your endpoint was down for a day?** It depends on the provider. Stripe keeps retrying for up to three days, so the inbox catches up on its own, but you should still run reconciliation over the outage window using the events API. For GitHub there are no automatic retries, so a script lists failed deliveries through the API and calls redeliver for each.
+
+**How do you rotate a webhook secret with zero dropped events?** Generate the new secret, deploy receivers that accept either secret, switch the provider to the new one, wait past the longest retry horizon, then remove the old one. Verification tries each active secret and succeeds if any matches. Never rotate in a single step.
+
+**You're the sender and traffic grows 100×. What changes?** Fan-out becomes the cost: events times subscribed endpoints. I'd partition the outbox and run a separate dispatcher fleet in an isolated network behind an egress proxy, cap concurrency per endpoint and trip a per-endpoint circuit breaker so slow customers can't consume all workers. Big customers get batched payloads or a pull-based events API, and at that point buying a managed service like Svix is a serious option.
+
+**A customer needs events in order. Can you offer that?** Yes, per object rather than globally: partition deliveries by object ID, allow one in-flight delivery per key, and include a sequence number so the receiver can detect gaps. The cost is head-of-line blocking, because one failing event stalls every later event for that object, so it should be opt-in.
+
+## Common wrong answers
+
+- **"HTTPS makes it secure."** TLS protects bytes in transit, not who wrote them. You still need a signature over the raw body and a timestamp check.
+- **"The provider guarantees exactly-once delivery."** No provider can, because acknowledgements get lost. Say "at-least-once" and describe the unique-constraint dedupe in the same transaction.
+- **"Return 4xx or 5xx for duplicates and event types I don't handle."** Every non-2xx is a failure that triggers retries and can get your endpoint disabled. Acknowledge duplicates and unknown types with 2xx and ignore them.
+- **"Sort events by their timestamp to fix ordering."** Timestamps have coarse resolution and retries arrive minutes late. Refetch current state or apply only newer versions.
+
+## Go deeper
+
+- [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes): the outbox pattern from this lesson, generalized to service-to-service consistency.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): idempotency keys and version checks on your own API, the other half of dedupe.
+- [Resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads): the backoff, jitter and per-endpoint isolation a sender needs, as an interview topic.
+- [Design a payment system](/courses/system-design-interviews/design-payment-system): a full design where provider webhooks, ledgers and reconciliation meet.
+
 ## Cheat sheet
 
 - A webhook is an HTTP POST from the provider to an endpoint you registered: a reverse API call, backend to backend.

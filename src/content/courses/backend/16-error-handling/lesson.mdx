@@ -250,6 +250,68 @@ Logs travel further than you think. Busy systems generate huge volumes of them, 
 
 Never log **passwords, API keys, tokens, full card numbers**, or personal data like email addresses and phone numbers unless you truly must. Log a **user id** and a **request or correlation id** instead; that's enough to trace what happened without exposing anyone.
 
+## Interview answer
+
+**"How do you handle errors in a backend?"**
+
+> "I split errors into what the client did wrong and what we did wrong. Lower layers don't decide responses: they wrap errors with context and let them propagate to one global error handler, which maps typed errors to status codes, so validation is a 400 with field errors, not found a 404, a unique violation a 409, and anything unknown a generic 500 with a request id, while the full cause goes to structured logs. The client only ever sees messages I wrote."
+
+**"How do you make a service fault tolerant?"**
+
+> "Every outbound call gets a timeout. Transient failures get a small number of retries with exponential backoff and jitter, only on idempotent operations or with an idempotency key. A circuit breaker stops us hammering a dependency that's down, and non-critical features degrade instead of failing the whole request. Config is validated at startup, readiness probes keep traffic off instances that can't serve, and I alert on business metrics as well as error rates, because logic bugs don't throw."
+
+## Numbers to know
+
+- **Postgres error codes:** `23505` unique violation, `23503` foreign key violation, `40P01` deadlock detected, `40001` serialization failure. The last two are safe to retry as a whole transaction.
+- **Retry budget:** a common setting is 3 retries with backoff starting near 100 ms, doubling, capped at a few seconds, with full jitter (a random wait between 0 and the computed delay).
+- **Kubernetes probe defaults:** `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3`, so a dead instance is noticed in about 30 seconds.
+- **Circuit breaker defaults** (Resilience4j): opens at a 50% failure rate over the last 100 calls and stays open for 60 seconds before going half-open.
+- **Availability budgets:** 99.9% allows about 43 minutes of downtime in a 30-day month; 99.99% allows about 4.3 minutes.
+- **Retries multiply across layers.** Each layer that makes 1 attempt plus 3 retries multiplies load by up to 4.
+
+```text
+Worst-case amplification with retries at every hop
+API -> service A -> service B -> database, each hop making up to 4 attempts
+4 x 4 x 4 = 64 database calls for one user request
+Fix: retry at one layer only (usually the edge), fail fast everywhere else
+```
+
+## Failure modes
+
+- **Retrying non-idempotent calls.** Symptom: double charges or duplicate orders after a timeout, because the first call actually succeeded. Notice it with duplicate-payment reconciliation. Fix: idempotency keys on every write to a payment or order API, and only retry what's safe.
+- **Swallowed errors.** A `catch` that logs nothing and returns an empty result. Symptom: blank pages and missing data with no errors in the dashboard. Fix: lint against empty catches, and always rethrow or return a typed error.
+- **Timeout mismatch.** The client gives up at 5 s, the server keeps working for 30 s and the retry starts a second copy. Notice it as duplicate work in traces. Fix: propagate a deadline through the request context and set inner timeouts shorter than outer ones.
+- **Health check that checks too much.** A liveness probe that queries the database restarts every pod when the database blips, turning a dependency hiccup into a full outage. Fix: liveness checks only the process; readiness checks dependencies.
+- **Crash on unhandled promise rejection or panic** in background code outside the request path, where the global handler can't see it. Fix: a process-level handler that logs, reports and exits cleanly so the orchestrator restarts the instance.
+
+## Likely follow-ups
+
+**When is it safe to retry?**
+When the error is transient (timeout, 503, 429, deadlock) and the operation is idempotent, or carries an idempotency key that the server uses to return the stored result of the first attempt. A 400 or 409 will fail the same way every time, so retrying it only adds load.
+
+**What is a bulkhead and how does it differ from a circuit breaker?**
+A bulkhead caps the resources one dependency can consume, for example a separate connection pool or a concurrency limit of 20 calls to the recommendations service, so a slow dependency can't exhaust the threads that checkout needs. A circuit breaker stops calls after failures are detected. They complement each other: bulkheads limit blast radius, breakers cut off a dependency once it's clearly failing.
+
+**What changes at 100× traffic?**
+Retry storms become the main risk, so I add retry budgets (for example, retries limited to 10% of requests), server-side load shedding with fast `503` responses, and rate limits per client. Synchronous chains get shorter: work that doesn't need an immediate answer goes to a queue with a dead-letter queue for poison messages.
+
+**How do you return errors to API clients?**
+A consistent JSON body with a stable machine-readable code, a human message and field errors, or the RFC 9457 Problem Details format (`application/problem+json`). Clients branch on the code, never on the message text, and every response carries a request id that support can search for.
+
+## Common wrong answers
+
+- **"Retry everything three times."** Retrying 4xx errors or non-idempotent writes causes duplicates and storms. Retry only transient errors, with backoff, jitter and an idempotency key.
+- **"Catch errors where they happen and return 500."** That scatters mapping logic and loses context. Wrap and propagate to one handler.
+- **"Check uniqueness before inserting."** Two requests can pass the check at once. The database constraint is the guard; translate its error to a 409.
+- **"Show the real error so users can report it."** Show a generic message plus a request id, and keep the details in logs.
+
+## Go deeper
+
+- [Resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads): the full toolbox for a system design round, including retry budgets and load shedding.
+- [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency): how idempotency keys make retries safe.
+- [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries): the same ideas applied to LLM APIs, where 429s are routine.
+- [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks): graceful degradation by falling back across model providers.
+
 ## Cheat sheet
 
 - Errors are routine; design every component around **how it fails**.

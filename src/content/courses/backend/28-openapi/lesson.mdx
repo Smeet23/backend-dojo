@@ -329,6 +329,64 @@ OpenAPI is how the industry describes HTTP APIs. Large platforms publish their f
 
 A newer use: **tools for AI agents**. When an agent needs to call an HTTP API, an OpenAPI description tells it exactly which operations exist, what inputs they accept and what comes back, the same information a generated client needs.
 
+## Interview answer
+
+**"How do you keep a frontend, a backend and the API docs in sync?"**
+
+> I make one OpenAPI description the source of truth and generate everything else from it. For a new service I go design-first: write the spec, lint it with Spectral in CI, and give the frontend a Prism mock on day one. The backend implements generated server interfaces, so a handler that drifts from the spec fails to compile. The client uses generated types, so a renamed field is a compile error instead of a production bug. Docs render from the same file, and a Schemathesis run in CI sends generated requests to the real server to catch responses that break the contract. On an existing service I go code-first with schema-in-code, such as Zod or FastAPI, so the spec can't disagree with the validator.
+
+**"How do you evolve a published API without breaking clients?"**
+
+> Additive changes only within a version: new endpoints, new optional request fields, new response fields. A breaking-change check (oasdiff is one tool) diffs the spec against main in CI and blocks removals, renames, type changes and newly required inputs. A truly breaking change gets a new version, with the old one marked `deprecated: true` and a sunset date.
+
+## Numbers to know
+
+- **Spec versions (as of 2026):** 3.0 (2017), 3.1 (2021, full JSON Schema), 3.2 (September 2025). The latest 3.1 patch is **3.1.2**, and 3.1.x is still the safest target for tool support.
+- **HTTP methods per path item:** **8** in 3.1 (`get`, `put`, `post`, `delete`, `options`, `head`, `patch`, `trace`). 3.2 adds `query` and `additionalOperations` for others.
+- **Required root fields:** `openapi` and `info` (with `title` and `version`), plus **at least one** of `paths`, `components` or `webhooks`.
+- **Prism mock server:** listens on **port 4010** by default.
+- **Status code keys:** quoted strings; ranges `"1XX"` to `"5XX"` are allowed, and an explicit code wins over its range.
+- **Large real specs:** GitHub's and Stripe's descriptions are each **hundreds of thousands of lines**, which is why they're split into files and bundled.
+
+Contract tests are cheap enough to run on every pull request:
+
+```text
+60 operations × 50 generated cases each = 3,000 requests
+3,000 × 20 ms average = 60 s on one worker
+4 workers in parallel  ->  about 15 s
+```
+
+## Failure modes
+
+- **Spec drift in code-first annotations.** Comments say a field is required; the handler accepts it missing. You notice when a generated client rejects real responses. Fix: derive the spec from the same schemas that validate requests, and run contract tests against the server.
+- **Silent breaking change.** Someone renames a response field or tightens an enum, and mobile apps that can't update quickly start failing. You notice in client error rates after a deploy. Fix: a breaking-change diff gate in CI and a versioning policy.
+- **Generated client churn.** Missing or changing `operationId`s make generators invent names like `postApiMove1`, and every regeneration renames functions. Fix: lint for unique, stable, function-style `operationId`s.
+- **Undocumented error shapes.** Only the `200` is described, so clients parse a `500` HTML page as JSON. Fix: one shared error schema (RFC 9457 problem details is the standard) on every operation, enforced by a lint rule.
+- **Tool version mismatch.** The team bumps to `openapi: 3.2.0` and the generator or gateway rejects the file. Fix: pin the version your whole toolchain supports and upgrade deliberately.
+
+## Likely follow-ups
+
+**What changes when 50 teams publish APIs?** A shared Spectral ruleset becomes the API style guide: naming, pagination, error format and auth, enforced in every repo's CI. Specs are published to a central catalog or developer portal, and breaking-change checks block merges. Gateways can validate requests against the spec at the edge, so bad input never reaches services.
+
+**Code-first or design-first for a public API?** Design-first. A public contract is reviewed before anyone builds it, consumers can mock it immediately, and changes are discussed as spec diffs. Code-first is fine for internal services where the server is the only producer and speed matters more than review.
+
+**How do you describe streaming or event-driven endpoints?** OpenAPI 3.2 adds sequential media types for streams such as Server-Sent Events and JSON Lines, and `webhooks` (since 3.1) describes requests your API sends to subscribers. For message brokers such as Kafka, AsyncAPI is the sister specification.
+
+**What does OpenAPI not tell a client?** Rate limits, latency, ordering guarantees, idempotency semantics and business rules across calls. Document them in descriptions or extensions, and put critical behaviour such as an `Idempotency-Key` header into the spec as a declared parameter.
+
+## Common wrong answers
+
+- **"OpenAPI and Swagger are competing standards."** Swagger 2.0 became OpenAPI 2.0. Swagger is now the name of a tool family.
+- **"The spec is just documentation."** Its value is enforcement: generated types, server interfaces, validation and contract tests. Docs are the cheapest by-product.
+- **"Adding a field is always safe."** Adding a **required** request field breaks every existing client. Adding an optional request field or a new response field is safe.
+- **"We hand-write the spec next to the code."** Two hand-maintained copies drift. Either generate the spec from code or generate code from the spec.
+
+## Go deeper
+
+- [API design in a system design round](/courses/system-design-interviews/api-design-in-system-design): designing the endpoints themselves under interview pressure.
+- [API design drill: chat and ingestion](/courses/shipping-llm-apps/api-design-drill-llm-endpoints): contracts for streaming and long-running LLM endpoints.
+- [Designing tools for agents](/courses/agents-mcp/tool-design): turning API operations into tools an agent can call reliably.
+
 ## Cheat sheet
 
 - Across a network boundary nothing enforces a signature, so API knowledge copied into backend, frontend and docs drifts.

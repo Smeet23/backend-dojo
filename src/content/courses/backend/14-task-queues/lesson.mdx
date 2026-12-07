@@ -186,6 +186,58 @@ Not every failure deserves a retry. A 503 from the email provider is **transient
 3. **Handle and log errors properly.** Good logs tell you whether a failure was internal (your bug) or external (their outage), which decides the fix.
 4. **Alert on queue length and worker health.** A queue that keeps growing means workers can't keep up, so scale them up. Workers that keep crashing need debugging. Both should page someone before users notice that emails are an hour late.
 
+## Interview answer
+
+> Anything the response doesn't need goes on a queue. The request handler saves what must be saved, enqueues a small JSON task with ids rather than whole objects, and returns `201` or `202` right away. Workers pull from the broker, run the handler, and ack only after it succeeds, so a crash means the task is redelivered. That makes delivery at-least-once, so every handler is idempotent: it checks state before acting and passes idempotency keys to external APIs. Failures retry with exponential backoff and jitter, permanent errors skip straight to a dead-letter queue, and I alert on queue depth and the age of the oldest task, because those show users are waiting before they complain.
+
+## Numbers to know
+
+- **SQS visibility timeout** defaults to 30 seconds and can be set up to 12 hours. Messages are kept 4 days by default, 14 days at most.
+- **SQS maximum message size is 1 MiB** (raised from 256 KiB in August 2025). Large payloads still belong in object storage, with only the key in the message.
+- **Celery acks early by default**: the task is acknowledged when the worker receives it, so a crash mid-task loses it unless you set `acks_late=True`. With the Redis broker, Celery's visibility timeout defaults to 1 hour.
+- **BullMQ locks an active job for 30 seconds by default** and renews the lock while the worker is alive; a job whose lock lapses is treated as stalled and moved back to waiting.
+- **Backoff of 1, 2, 4, 8, 16 minutes** covers 31 minutes of outage over five retries; add jitter so failures that happened together don't retry together.
+- **Little's law sizes the worker pool:** concurrent jobs in progress = arrival rate × average job time.
+
+```text
+Worker pool sizing:
+  40 jobs/s arrive × 1.5 s per job = 60 jobs in progress at any moment
+  each worker process runs 10 jobs concurrently
+→ at least 60 / 10 = 6 worker processes, plus headroom for spikes
+```
+
+## Failure modes
+
+- **Queue grows without bound.** Producers outpace workers, often because an external API got slower so each job holds a worker longer. Symptom: rising queue depth and age of the oldest job. Fix: timeouts on every outbound call, more workers, and a rate limit so you don't simply hammer the slow dependency harder.
+- **Duplicate side effects.** A job runs longer than the visibility timeout or lock, a second worker picks it up, and the customer gets two emails or two charges. Fix: a timeout comfortably above the p99 run time, heartbeats for long jobs, and idempotent handlers.
+- **Poison message.** One malformed task fails every time, retries forever, and blocks or slows the queue. Fix: a max-retries cap, a dead-letter queue, and classifying permanent errors as non-retryable.
+- **Lost task on deploy.** Workers are killed mid-job and, with early acks, the job is gone. Fix: late acks plus graceful shutdown that stops taking new jobs and finishes or releases current ones before exit.
+- **Task enqueued for a rolled-back write.** The handler enqueues "send welcome email" and then the database transaction fails, so a worker emails a user who doesn't exist. Fix: enqueue after commit, or write the task to an outbox table in the same transaction and relay it.
+
+## Likely follow-ups
+
+**What changes at 100× job volume?** Workers scale horizontally because they're stateless, so the limits move to the broker and to the dependencies the jobs call. I'd split queues by kind and priority so a flood of reports can't delay password-reset emails, batch small jobs, and rate-limit per external provider. If ordering or replay matters, I'd move that stream to a log such as Kafka, partitioned by key.
+
+**How do you guarantee a task is enqueued only if the database write commits?** The transactional outbox: insert the task into an `outbox` table in the same transaction as the business change, then a relay process reads committed outbox rows and publishes them to the broker. You get at-least-once publishing, which idempotent handlers already tolerate.
+
+**Can you build a queue on Postgres alone?** Yes, for moderate volume. A `jobs` table, and workers that claim work with `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` inside a transaction, so each worker locks a different row without blocking the others. It gives transactional enqueue for free; it stops fitting when job volume starts competing with your main workload.
+
+**Queue or stream?** A queue hands each task to one worker and deletes it after the ack; it's for work to be done. A stream such as Kafka keeps an ordered log that many consumer groups read at their own pace and can replay; it's for events that several systems react to.
+
+## Common wrong answers
+
+- **"The queue guarantees exactly-once delivery."** Task queues deliver at least once. Exactly-once effects come from idempotent handlers, not from the broker.
+- **"Use Redis Pub/Sub as the job queue."** Messages go only to subscribers connected at that moment and are never acknowledged, so a restart loses work.
+- **"Retry everything immediately."** Immediate retries hammer a struggling dependency and turn an outage into a longer one. Back off with jitter, and don't retry permanent errors.
+- **"Put the whole user object in the task."** By the time the worker runs, it may be stale, and big payloads hit size limits. Send ids and reload current state in the worker.
+
+## Go deeper
+
+- [Queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven): queues versus logs, partitions and consumer groups.
+- [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes): enqueueing safely alongside a database write.
+- [Long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows): durable workflows for jobs that run for minutes or days.
+- [Long-running LLM jobs](/courses/shipping-llm-apps/long-running-llm-jobs): the same patterns applied to slow, expensive model calls.
+
 ## Cheat sheet
 
 - A background task runs **outside the request–response cycle**; use it for work the response doesn't need.

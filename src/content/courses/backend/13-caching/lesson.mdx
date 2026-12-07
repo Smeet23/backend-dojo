@@ -243,6 +243,58 @@ Behind a reverse proxy, the client's IP arrives in the `X-Forwarded-For` header.
 
 Why Redis rather than Postgres for the counters? It would work, but every single request would pay for a database write, and your database would spend its capacity counting requests instead of serving real data. Redis's `INCR` is atomic and takes microseconds, and keys expire on their own when the window ends.
 
+## Interview answer
+
+> I'd put a cache-aside layer in Redis in front of the read-heavy, rarely-written data. On a read I check Redis, and on a miss I load from Postgres and set the key with a TTL. On a write I update the database first, then delete the key, so the next read reloads it. The TTL, with a little random jitter, is the safety net for any invalidation I miss. I'd decide up front how stale each kind of data may be, watch the hit rate and database load to prove the cache is working, and protect hot keys from stampedes by letting one request recompute while others serve the old value. Static assets go to a CDN with hashed file names and long TTLs, so they never need invalidating.
+
+## Numbers to know
+
+- **Redis round trip** inside one data centre is typically 0.2–1 ms; a database query that misses cache is often 5–50 ms. That gap is the whole point.
+- **One Redis instance** runs commands on a single thread and handles on the order of 100,000 simple operations per second; beyond that you shard with Redis Cluster.
+- **Redis's default `maxmemory-policy` is `noeviction`** (as of 2026), so a full cache starts rejecting writes. Managed services often default differently (ElastiCache uses `volatile-lru`), so check it.
+- **Size limits:** a Redis string value can be up to 512 MB; Memcached's default item limit is 1 MB. Values over about 100 KB are a smell, because they block the single thread and the network.
+- **Common TTLs:** a year for content-hashed static assets, 5 minutes to 1 hour for query results, 300 seconds or less for DNS records you might change.
+- **Hit rate:** below about 80% a cache often isn't paying for its extra hop; 95% and above is typical for a well-chosen key space.
+
+```text
+Database load behind a cache:
+  20,000 reads/s at a 95% hit rate → 20,000 × 0.05 = 1,000 queries/s reach Postgres
+  same traffic at a 99% hit rate   → 20,000 × 0.01 =   200 queries/s
+→ going from 95% to 99% cuts database load by 5×
+```
+
+## Failure modes
+
+- **Cache stampede.** A hot key expires and hundreds of misses hit the database at once. Symptom: database CPU spikes at regular intervals that line up with TTLs. Fix: TTL jitter, a lock or single-flight so one request recomputes, or refresh hot keys before they expire.
+- **Cache penetration.** Requests for IDs that don't exist always miss and always hit the database, sometimes on purpose from a scraper or attacker. Fix: cache the "not found" result with a short TTL, or reject impossible IDs early.
+- **Cold start after a cache restart or failover.** The hit rate drops to zero and the database takes full traffic it was never sized for. Fix: size the database to survive it for a while, warm the hottest keys, and rate-limit at the edge during recovery.
+- **Stale data that never heals.** A code path writes the database without invalidating, and the key has no TTL. Users see old prices for days. Fix: every key gets a TTL, and invalidation lives in one place (the repository), not scattered across handlers.
+- **Memory full with `noeviction`.** Writes to Redis start failing with OOM errors and, if the app treats cache errors as fatal, requests fail too. Fix: set an eviction policy and treat cache errors as misses.
+
+## Likely follow-ups
+
+**What changes at 100× traffic?** One Redis node becomes the bottleneck, so I'd shard keys across a Redis Cluster and add replicas for read-heavy hot keys. A single very hot key can't be sharded, so for those I'd add a small in-process cache with a short TTL in each app server, accepting a few seconds of staleness. I'd also put more of the read path behind the CDN where responses are the same for every user.
+
+**Why delete the key on write instead of updating it?** Two writers can race: A writes the database, B writes the database, B sets the cache, then A sets the cache with its older value, and that stale value stays until the TTL. Deleting avoids leaving a stale value behind in most orderings, and the next reader loads whatever the database holds then.
+
+**How do you cache per-user data on a CDN?** Mostly you don't. Personalised responses get `Cache-Control: private` or `no-store`, so shared caches never serve one user's data to another. You split the page into a shared, cacheable shell and a small per-user API call.
+
+**Cache or read replica?** A replica serves any query with seconds of lag and needs no invalidation code, but each query still costs database work. A cache is far cheaper per read but only for keys you chose, and you own invalidation. For a few very hot, simple lookups I cache; for broad read load across many queries I add replicas.
+
+## Common wrong answers
+
+- **"Write to the cache, then the database."** If the database write fails, the cache now holds a value that never existed. Write the database first, then invalidate.
+- **"Just cache everything."** Write-heavy or rarely-read data gives a low hit rate, wastes memory and adds invalidation bugs. Cache read-heavy data with a known staleness budget.
+- **"Redis is my database now."** With default persistence a crash can lose recent writes, and eviction can remove keys under memory pressure. Keep the source of truth in a durable store.
+- **"TTL expiry and eviction are the same thing."** Expiry removes a key whose TTL ran out; eviction removes a live key because memory is full.
+
+## Go deeper
+
+- [Caching at scale](/courses/system-design-interviews/caching-at-scale): sharded caches, hot keys and consistency in a system design round.
+- [Caching for LLM apps](/courses/shipping-llm-apps/caching-llm-apps): exact and semantic response caching for model calls.
+- [Prompt caching](/courses/llm-fundamentals/prompt-caching): the provider-side cache that cuts LLM input cost.
+- [Rate limiting](/courses/system-design-interviews/rate-limiting): token bucket and sliding window algorithms built on the counters shown above.
+
 ## Cheat sheet
 
 - A cache is a **copy of a subset** of data in a faster place; the source of truth stays elsewhere.

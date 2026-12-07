@@ -354,7 +354,7 @@ The pricing model is the big draw: you pay **per execution** (requests plus comp
 ### Cold starts and other catches
 
 - **Cold starts.** When no warm instance exists, the platform must start one before running your code: an isolated environment (AWS uses **Firecracker** micro-VMs; Cloudflare uses **V8 isolates**, which start in a few milliseconds or less) plus your language runtime and dependencies. Runtimes that start quickly (JavaScript, Python, Go) suffer less than heavier ones like the JVM. Pinging functions to keep them warm helps, but overdo it and you're paying for always-on capacity again. Cold starts can be reduced, never eliminated.
-- **Execution limits.** Functions have maximum run times; on AWS Lambda it's 15 minutes. A 30-minute export fails partway through.
+- **Execution limits.** Functions have maximum run times; on AWS Lambda it's 30 minutes (15 until late 2026). A one-hour export fails partway through.
 - **No local state.** Instances come and go, so nothing can rely on memory or local disk between invocations. Long-lived things that servers take for granted, like a **database connection pool** or **WebSocket** connections, need rethinking (a pooling proxy, a serverless-friendly database, a separate service for sockets).
 
 ### When serverless fits
@@ -377,6 +377,63 @@ Everything in both parts is a **solution**. These rules are about choosing when 
 3. **Scale for the problems you have.** Build for today's traffic plus reasonable headroom, not for a hypothetical hundred million users. Architecture posts from the largest tech companies solve their problems, which may not be yours.
 4. **Invest in observability from day one.** This is the exception to "keep it simple": good logs, metrics and tracing pay for themselves by turning mysteries into measurements and warning you before users do.
 5. **Treat performance as an ongoing practice.** You won't predict every problem. Build systems that degrade gracefully, and get good at measuring, diagnosing and fixing quickly.
+
+## Interview answer
+
+> To scale a web backend I first make the app tier stateless: sessions in Redis, files in object storage, data in a central database. Then I can run many instances behind a load balancer using least-outstanding-requests routing and health checks, with autoscaling targeting about 60–70% utilization. Static content and cacheable reads go to a CDN, and slow side effects like email go to a queue. The database is the hard part, so I scale it in order: indexes and pooling, then read replicas with read-your-writes for must-be-fresh reads, then a bigger primary, and only then sharding by a key that matches the main access pattern, ideally through a managed database. I keep a modular monolith until team size, not traffic, forces services apart.
+
+## Numbers to know
+
+- **Speed of light in fibre:** ~200 km per ms, so ~1 ms of round trip per 100 km. Tokyo to Virginia is 100–150 ms round trip whatever you do in code.
+- **Read/write mix:** typical SaaS is 70–90% reads, which is why replicas help so much.
+- **Replication lag:** milliseconds within a region on a healthy system; ~100 ms or more across continents, and seconds to minutes under heavy write load.
+- **AWS ALB defaults (as of 2026):** idle timeout 60 s; health checks every 30 s with 2 failures to mark unhealthy, so detection can take about a minute unless you tighten them.
+- **AWS Lambda (as of December 2026):** 30-minute maximum run time (it was 15 minutes until November 2026), 1,000 concurrent executions per region by default (a raisable quota).
+- **Autoscaling reaction:** containers join in seconds to a minute, VMs in minutes, so spikes faster than that need headroom or a queue.
+
+```text
+Instance count for a launch
+  peak 12,000 req/s, one instance does 1,000 req/s at 100% CPU
+  target 70% utilization -> 700 req/s per instance
+  12,000 / 700 = 17.1 -> 18 instances, plus 1-2 spare for a lost zone
+```
+
+## Failure modes
+
+- **Thundering herd after a recovery.** A dependency comes back and every client retries at once, knocking it down again. Retry with exponential backoff and jitter, and cap concurrency with circuit breakers.
+- **Cascading health-check failures.** A deep health check pings the database; the database blips and the load balancer marks every instance unhealthy at once, turning a slow database into a full outage. Keep liveness shallow and let readiness fail open when every instance would be removed.
+- **Hot shard.** One celebrity tenant or a time-based key sends most traffic to one shard while others idle. Per-shard metrics show it. Pick a better key, split hot tenants out, or add a random suffix to spread writes.
+- **Autoscaling that makes it worse.** New instances each open their own database pool and push the database past its connection limit, or scale-out reacts to a symptom (CPU) of a bottleneck elsewhere. Scale on the real constraint and put a pooler in front of the database.
+- **CDN serving private data.** A personalised response was cached because it lacked `Cache-Control: private` and the cache key didn't include the user. One user sees another's page. Default API responses to `private, no-store` and opt in to caching.
+- **Queue backlog nobody watches.** Workers fall behind, emails go out hours late, and users notice before you do. Alert on queue depth and on the age of the oldest message, and send failed jobs to a dead-letter queue.
+
+## Likely follow-ups
+
+**When would you shard, and what goes wrong when you do?**
+Only when one primary can't handle the write volume or the data size even on the largest instance, after replicas and caching. Cross-shard queries, joins and transactions become expensive, uniqueness across shards needs care, and re-sharding is a migration project. Consistent hashing or a directory service keeps re-sharding from moving every row.
+
+**What changes at 100× traffic?**
+The app tier mostly just gets more instances; the problems move to shared pieces. The database needs replicas, a pooler and possibly sharding; caches need protection from stampedes and hot keys; the load balancer and CDN need multi-region routing. Operationally you need per-component capacity numbers and load tests that prove them.
+
+**Sticky sessions or a shared session store?**
+A shared store. Stickiness makes load uneven, breaks when an instance dies (those users are logged out), and complicates draining during deploys. Use stickiness only where state truly can't move, such as an in-progress WebSocket session, and even then plan for reconnects.
+
+**Read-your-writes with replicas: how exactly?**
+After a write, record a timestamp or the primary's log position in the user's session. For the next few seconds, route that user's reads to the primary, or to a replica only once it has replayed past that position. Everyone else keeps reading from replicas.
+
+## Common wrong answers
+
+- **"We'll use microservices so it scales."** A monolith scales horizontally just fine. Microservices solve team and deployment coupling, and add network and consistency costs.
+- **"Add read replicas to fix slow writes."** Replicas only offload reads; every write still hits the primary. Writes need batching, fewer indexes, a bigger primary or sharding.
+- **"Serverless has no scaling limits."** There are concurrency quotas, cold starts and run-time limits, and the database behind it still has a connection limit.
+- **"Round robin is fine for everything."** With uneven request costs it piles slow work on unlucky instances; least connections or least outstanding requests adapts.
+
+## Go deeper
+
+- [Scale from zero to millions](/courses/system-design-interviews/scale-from-zero-to-millions): the same steps as an interview walkthrough.
+- [Load balancing](/courses/system-design-interviews/load-balancing): L4 vs L7, algorithms and health checking in more depth.
+- [Sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing): choosing keys and re-sharding without moving everything.
+- [Replication and high availability](/courses/system-design-interviews/replication-and-high-availability): failover, quorum and the consistency choices behind replicas.
 
 ## Cheat sheet
 

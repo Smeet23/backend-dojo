@@ -241,4 +241,51 @@ export const quiz: Question[] = [
       "Code enters only at build; config joins at release; run just starts processes from a release. Keeping the stages separate is what makes releases immutable and rollbacks instant.",
     lessonAnchor: "v-build-release-run",
   },
+  {
+    id: "backend-twelve-factor-formation-memory",
+    lectures: [27],
+    tags: ["twelve-factor"],
+    type: "number",
+    prompt:
+      "At peak an app needs 12 web processes (400 MB each) and 3 workers (700 MB each). Today web and worker share one process type, so each copy carries both and uses 1,100 MB, and you must run 12 copies to get 12 web processes. How many MB of memory does splitting into separate process types save? Answer as a whole number of MB.",
+    answer: 6300,
+    unit: "MB",
+    explanation:
+      "Combined: 12 × 1,100 = 13,200 MB. Separate: 12 × 400 + 3 × 700 = 4,800 + 2,100 = 6,900 MB. The saving is 6,300 MB, nearly half, because each process type scales to its own load.",
+    lessonAnchor: "viii-concurrency",
+  },
+  {
+    id: "backend-twelve-factor-deploy-502s",
+    lectures: [27],
+    tags: ["twelve-factor"],
+    type: "scenario",
+    prompt:
+      "On Kubernetes, your web pods already handle SIGTERM correctly: they stop accepting new connections, finish in-flight requests and exit. Yet every rollout still shows a 2 to 3 second burst of 502s from the load balancer, starting the moment each old pod begins terminating.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "The load balancer keeps sending new requests to the pod for a few seconds after SIGTERM, and the pod is already refusing them",
+          "The grace period of 30 seconds is too short for in-flight requests",
+          "New pods are receiving traffic before their database pool is ready",
+          "Sessions are stored in process memory",
+        ],
+        answer:
+          "The load balancer keeps sending new requests to the pod for a few seconds after SIGTERM, and the pod is already refusing them",
+      },
+      {
+        label: "Fix",
+        options: [
+          "Add a short preStop sleep so the pod keeps serving while it is removed from endpoints, then drain",
+          "Raise terminationGracePeriodSeconds to 300",
+          "Enable sticky sessions on the load balancer",
+          "Restart pods with SIGKILL instead of SIGTERM",
+        ],
+        answer: "Add a short preStop sleep so the pod keeps serving while it is removed from endpoints, then drain",
+      },
+    ],
+    explanation:
+      "Endpoint removal and SIGTERM happen in parallel, so the load balancer can still route to a pod that has stopped accepting. A few seconds of preStop delay lets routing catch up before the graceful drain starts; a longer grace period doesn't help because the refusals happen at the start.",
+    lessonAnchor: "failure-modes",
+  },
 ];

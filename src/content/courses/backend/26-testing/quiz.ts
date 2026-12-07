@@ -237,4 +237,36 @@ export const quiz: Question[] = [
       "A flat switch inflates the path count while staying easy to read, the classic exception to the 10 guideline. Cognitive complexity penalises nesting, so it flags the second function. Both metrics are prompts for a human look, not verdicts.",
     lessonAnchor: "complexity-metrics",
   },
+  {
+    id: "backend-testing-flaky-build-rate",
+    lectures: [26],
+    tags: ["testing"],
+    type: "number",
+    prompt:
+      "Your CI suite has 300 end-to-end tests. Each one independently fails for no real reason 0.2% of the time. Using P(red build) = 1 - (1 - p)^N, what percentage of builds go red with no real bug? Round to the nearest whole percent.",
+    answer: 45,
+    unit: "%",
+    explanation:
+      "0.998^300 ≈ 0.548, so 1 - 0.548 ≈ 0.452, about 45%. A per-test flake rate that looks negligible reds nearly half the builds, which is why flake rate is tracked per test and flaky tests are quarantined.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-testing-slow-ci",
+    lectures: [26],
+    tags: ["testing"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"Your team's CI now takes 45 minutes, and 80% of that is end-to-end tests that log in through the real auth provider on staging. Developers have started batching changes to avoid waiting. What do you do first?\"",
+    options: [
+      "Move most of those behaviours down to small and medium tests (real Postgres in Testcontainers, faked third parties), keep a handful of end-to-end smoke tests, and shard what remains",
+      "Add automatic retries to the end-to-end tests so fewer builds fail and need a rerun",
+      "Run the whole suite only nightly and let pull requests merge on lint and type checks",
+      "Lower the coverage threshold so fewer tests are required to pass",
+    ],
+    answer:
+      "Move most of those behaviours down to small and medium tests (real Postgres in Testcontainers, faked third parties), keep a handful of end-to-end smoke tests, and shard what remains",
+    explanation:
+      "Cost comes from leaving the process and the machine, so pushing checks down the pyramid keeps the confidence while cutting wall-clock time. Retries hide real failures, and nightly-only runs let regressions merge.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

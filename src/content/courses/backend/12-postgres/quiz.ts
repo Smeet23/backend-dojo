@@ -234,4 +234,35 @@ export const quiz: Question[] = [
       "Schema changes are versioned files that travel with the code through review and deploy. The tracking table is how the tool knows which files are new on each run.",
     lessonAnchor: "migrations",
   },
+  {
+    id: "backend-postgres-connection-budget",
+    lectures: [12],
+    tags: ["postgres"],
+    type: "number",
+    prompt:
+      "Your API runs on 12 pods. Each pod runs 4 worker processes, and each process opens its own connection pool of 10 connections to Postgres. If every pool fills up during a traffic spike, how many connections does Postgres receive in total? Answer as a whole number.",
+    answer: 480,
+    unit: "connections",
+    explanation:
+      "12 × 4 × 10 = 480 connections, nearly five times the default max_connections of 100. Each connection is a server process, so the fix is a pooler such as PgBouncer or smaller pools, not simply raising the limit.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "backend-postgres-100x-reads",
+    lectures: [12],
+    tags: ["postgres"],
+    type: "mcq",
+    prompt:
+      "Interviewer: \"Your product page traffic grows 100×. The Postgres primary sits at 90% CPU, almost all of it from well-indexed SELECTs, and writes are flat. A product page may be a few seconds stale. What do you do first?\"",
+    options: [
+      "Add read replicas and route lag-tolerant reads to them, with a cache in front of the hottest queries",
+      "Shard the products table by product id across several primaries",
+      "Raise max_connections to 2,000 so more queries run in parallel",
+      "Move the products table to a document database",
+    ],
+    answer: "Add read replicas and route lag-tolerant reads to them, with a cache in front of the hottest queries",
+    explanation:
+      "The load is reads that tolerate staleness, so replicas and caching scale it without giving up joins or transactions. Sharding is for write volume or data size, and more connections only add contention on a CPU that is already saturated.",
+    lessonAnchor: "likely-follow-ups",
+  },
 ];

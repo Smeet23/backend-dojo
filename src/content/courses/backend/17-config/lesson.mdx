@@ -191,7 +191,7 @@ import { z } from "zod";
 const Config = z.object({
   PORT: z.coerce.number().int().default(8080),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
-  DATABASE_URL: z.string().url(),                // required
+  DATABASE_URL: z.url(),                         // required
   DB_POOL_SIZE: z.coerce.number().int().min(1).default(10),
   STRIPE_API_KEY: z.string().startsWith("sk_"),  // required
 });
@@ -204,6 +204,62 @@ Go has `go-playground/validator` and struct tags; Python has Pydantic settings; 
 <Callout kind="remember">
 If you take one habit from this lesson: **validate every setting at startup and fail fast.** Code then reads from the validated, typed config object, never from raw environment variables.
 </Callout>
+
+## Interview answer
+
+> "I keep one build artifact for every environment and push everything that differs into configuration, following the twelve-factor idea. Non-secret settings come from defaults in code, a per-environment file and environment variables, merged by a documented precedence. Secrets live in a secret manager such as Vault or AWS Secrets Manager, scoped per service with least privilege, injected at deploy time or fetched at startup with a workload identity, and rotated with an overlap window so two keys are valid during the changeover. At startup I parse everything into a typed config object with a schema and refuse to start if anything is missing or malformed, so a bad setting fails the deploy instead of a customer request. Settings that must change at runtime, like feature flags, come from a flag service, not environment variables."
+
+## Numbers to know
+
+- **Postgres `max_connections`** defaults to **100**. Total pool size across every instance must fit under it, with headroom for migrations, admin sessions and deploy overlap.
+- **Pool size rule of thumb** (HikariCP): about `cores x 2 + effective spindles` connections per database server, which is usually far smaller than people expect. A pooler such as PgBouncer lets many app connections share few database connections.
+- **Kubernetes Secrets** are base64-encoded, not encrypted, unless encryption at rest is configured on etcd, and each one is limited to **1 MiB**.
+- **AWS limits:** a Secrets Manager secret can hold up to 64 KB; a Parameter Store standard parameter 4 KB and an advanced one 8 KB.
+- **Environment variables are read once,** at process start. Changing one needs a restart or redeploy.
+- **Rotation:** many compliance policies ask for rotation at least every 90 days, and immediately after a suspected leak.
+
+```text
+Sizing pools against max_connections
+max_connections            = 400
+reserved for admin/migrate = 40   -> 360 for the app
+autoscaling max 15 pods + 3 surge pods during a rolling deploy = 18
+pool per pod = floor(360 / 18) = 20
+```
+
+## Failure modes
+
+- **Connection exhaustion after scaling out.** Autoscaling adds pods, each opens its full pool, and Postgres rejects new connections with "too many clients". Notice it as connection errors that correlate with pod count. Fix: size pools against the maximum pod count including deploy surge, or put PgBouncer in front.
+- **Secret leaked to git.** Symptom: an alert from a secret scanner or the provider, or unexpected charges. Fix: rotate first (deleting the commit is not enough because history and forks persist), then purge history, then add pre-commit and CI scanning.
+- **Config drift between environments.** Staging passes, production fails, because someone changed production by hand. Notice it with a diff of effective config per environment. Fix: config in version control, applied by the pipeline, with manual changes blocked.
+- **Rotation that logs everyone out.** A new JWT signing key replaces the old one instantly and every existing token fails verification. Fix: publish both keys (for example in a JWKS with key ids), sign with the new one, retire the old one after the token lifetime.
+- **Secrets printed at startup.** A debug "loaded config" log dumps the database password into the log pipeline. Fix: mark secret fields in the schema and redact them in any config dump.
+
+## Likely follow-ups
+
+**Environment variables or a secret manager?**
+Both, in layers. The secret manager is the source of truth with access control, audit and rotation; delivery to the process can still be an environment variable or a mounted file. Mounted files are slightly safer, because env vars are inherited by child processes and often show up in crash dumps and debug endpoints.
+
+**How does a service get its first credential to talk to the secret manager?**
+That's the "secret zero" problem. Use the platform's workload identity instead of a stored key: an IAM role on an EC2 instance or ECS task, IRSA or EKS Pod Identity on Kubernetes, or a managed identity on Azure. The platform proves who the workload is, so no long-lived bootstrap key exists.
+
+**What changes at 100 services?**
+Hand-managed `.env` files stop scaling. You need a central secret manager with per-service policies, config defined as code and applied by CI, a flag service with audit history, and a way to answer "which services use this secret?" before rotating it. Secret fetches get cached per instance to stay under the manager's API rate limits.
+
+**How do feature flags fail?**
+The flag service becomes a dependency, so SDKs cache the last known values locally and fall back to coded defaults if the service is unreachable. Old flags pile up as dead branches, so each flag needs an owner and a removal date.
+
+## Common wrong answers
+
+- **"Put secrets in a `.env` file on the server."** It works locally, but in production there's no access control, audit or rotation. Use a secret manager.
+- **"Kubernetes Secrets are encrypted."** By default they're only base64-encoded in etcd. Enable encryption at rest and restrict who can read them with RBAC.
+- **"Check `NODE_ENV === 'production'` to change behaviour."** That spreads environment logic through code. Make each behaviour its own setting.
+- **"Remove the leaked key from git history and you're done."** Assume it's compromised and rotate it first.
+
+## Go deeper
+
+- [AWS networking and IAM](/courses/devops-cloud/aws-networking-and-iam): roles and least-privilege policies that give services credentials without stored keys.
+- [Kubernetes for app engineers](/courses/devops-cloud/kubernetes-for-app-engineers): ConfigMaps, Secrets, probes and rolling deploys in practice.
+- [Prompt versioning and rollouts](/courses/shipping-llm-apps/prompt-versioning-and-rollouts): treating prompts as configuration with flags and gradual rollouts.
 
 ## Cheat sheet
 
