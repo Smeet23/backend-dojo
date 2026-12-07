@@ -1,40 +1,133 @@
 ## When software needs to read the answer
 
-A human can understand “Looks urgent to me.” Your ticket-routing code needs a value it can reliably compare with **urgent**. If the answer arrives as free-form text, the code has to guess how the model phrased its decision.
+A human can read "Looks urgent to me." Your ticket router needs the exact string `urgent` in a known field. If the answer arrives as free text, your code has to guess how the model phrased it. Structured outputs remove the guessing.
 
 ## What it means
 
-**Structured outputs** use a schema to specify what a successful model response looks like. A schema can require named fields, give them types, and restrict a field to an allowed list. Providers that support schema-constrained output use the schema during generation. Check what types and rules your chosen interface supports.
+**Structured outputs** make the model return data in a shape your code defines, usually a JSON Schema. The schema names the fields, their types, which are required, and which values an enum allows.
 
-There are three useful questions to ask about a result.
+There are three levels of guarantee, and interviewers expect you to separate them:
 
-1. Can my program read it as JSON?
-2. Does it match the schema?
-3. Do its values make sense for this request?
+1. **Prompted JSON.** You ask for JSON in the prompt. Nothing enforces it.
+2. **JSON mode.** The server guarantees syntactically valid JSON. It does not check your schema.
+3. **Strict schema (constrained decoding).** The server only lets the model emit tokens that keep the output valid against your schema.
 
-Each check addresses a different failure.
+**Tool calling** (function calling) uses the same machinery. The model picks a tool and fills its arguments as JSON that matches that tool's schema.
+
+Even a perfect shape says nothing about correctness. A valid `"priority": "urgent"` can still be the wrong classification.
 
 ## Example
 
-A routing service requires a priority of **low**, **normal**, or **urgent**, plus a text summary. This response can go through schema validation.
+A routing service needs a priority of `low`, `normal` or `urgent`, plus a summary.
 
 ```json
 {
+  "reasoning": "Several users report they cannot log in since the deploy.",
   "priority": "urgent",
   "summary": "Multiple users are unable to log in."
 }
 ```
 
-A priority of **high** would be valid JSON and fail the allowed-values check. The response above could also misclassify a ticket about a single password reset. The schema allows the word **urgent**, so the team still needs a policy and an evaluation for classification quality.
+Three checks happen in order:
 
-## Where it shows up
+| Check | Catches | Example failure |
+| --- | --- | --- |
+| JSON parse | Broken syntax, truncated output | Output cut off at `max_tokens` |
+| Schema validation | Wrong type, missing field, value outside the enum | `"priority": "high"` |
+| Business rules | Valid shape, wrong meaning | A refund above the original charge |
 
-Request a schema when a result will fill a form, update a database, or hand work to another service. Make field names and allowed values specific. In code, handle incomplete responses and refusals, then apply your business rules. For example, a numeric refund amount can pass schema validation and still exceed the original payment. The billing service should verify the limit before acting.
+With strict mode, the first two checks should never fail on a completed response. The third check is always yours. Notice that `reasoning` comes before `priority`. The section below explains why that order matters.
+
+## Interview answer
+
+"Structured output means the model returns data that matches a schema. The strong version is constrained decoding. At each step the engine compiles the schema into a grammar or state machine, masks every token that would break it, and samples from what is left. So the shape is guaranteed, but not the content. JSON mode only guarantees valid JSON, and prompting guarantees nothing. I still validate business rules, handle refusals and truncation, and put any reasoning field before the answer field, because the model writes keys in order."
+
+## Under the hood
+
+The model produces logits over the whole vocabulary at every step. Constrained decoding edits those logits before sampling.
+
+```text
+allowed_t = { tokens v : prefix + v can still be completed into a valid document }
+z'_v = z_v        if v ∈ allowed_t
+z'_v = −∞         otherwise
+p = softmax(z' / T)
+```
+
+- `z_v` is the raw logit for token `v` at step `t`.
+- `allowed_t` comes from the grammar state after the tokens generated so far.
+- Setting a logit to −∞ gives that token probability 0 after softmax.
+- `T` is the temperature from the sampling lesson. Masking happens before temperature, top-p and sampling.
+
+How the engine knows `allowed_t`:
+
+- **Regex and simple schemas** compile to a finite-state machine (FSM). Each state maps to a precomputed set of allowed token ids. Outlines works this way.
+- **Nested JSON** needs a context-free grammar, because brackets nest. Engines such as XGrammar, llguidance and llama.cpp (GBNF grammars) track a pushdown stack and cache most masks ahead of time.
+- **Token boundaries** are the hard part. A single token like `"},` spans several grammar characters. The engine must check whole tokens, not characters.
+
+**Field order matters** because decoding is autoregressive. Keys are generated in schema order. If `answer` comes first, the model commits to it before writing any reasoning. Put `reasoning` (or `evidence`) first and the answer last. This is the structured version of chain of thought from lesson 9.
+
+**Retry and repair loops** handle what decoding cannot. If each attempt fails validation with independent probability `p`, and you allow `k` attempts:
+
+```text
+expected calls per request = 1 + p + p² + … + p^(k−1)
+probability all k attempts fail = p^k
+```
+
+A repair retry sends the validator's error message back to the model ("`priority` must be one of low, normal, urgent"). That usually fixes it on the next attempt.
+
+**Refusals** need their own path. A safety refusal cannot match your schema. Some providers return it in a separate field (OpenAI uses a `refusal` field) instead of forcing it into the schema. Your code must check for it before parsing.
+
+## Numbers to know
+
+- **Strict-schema shape errors on completed responses:** effectively zero. Remaining failures are truncation, refusals and wrong content.
+- **Retry math:** with p = 10% and 3 attempts, expected calls are 1.11 per request and only 0.1% of requests fail all three.
+- **Strict-mode schema rules (OpenAI, as of 2025–2026, check the provider docs):** every field must be listed as required, and `additionalProperties` must be false. Model an optional field as a union with `null`. Only a subset of JSON Schema keywords is supported.
+- **First-request latency:** the server compiles a new schema into a grammar. The first call with a new schema can be noticeably slower, and later calls reuse the compiled form.
+- **Masking overhead:** with precompiled grammars it is small per token compared with the forward pass.
+- **Check `finish_reason`:** `length` means the output hit `max_tokens`. The JSON is cut off no matter how strict the schema is.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompted JSON + validator | Works with any model | Parse failures, retries, extra latency | The provider has no schema support |
+| JSON mode | Always parses | Fields and enums are not enforced | Loose extraction where you validate anyway |
+| Strict schema (response format) | Shape guaranteed, fewer retries | Schema subset limits, first-call compile time | Every call must return one fixed shape |
+| Tool calling | Model chooses whether and which action, with typed arguments | More prompt tokens for tool definitions, model may skip the tool | Agents and actions with several possible tools |
+| Self-hosted grammar (Outlines, XGrammar, GBNF) | Full control, regex and custom grammars | You run the serving stack | Open models, unusual formats |
+
+## Failure modes
+
+- **Truncated JSON.** Symptom: parse error, `finish_reason = length`. Fix: raise `max_tokens`, shorten free-text fields, or cap their length in the schema.
+- **Forced wrong enum.** The input fits no category, but the mask forces one. Symptom: confident nonsense in one bucket. Fix: add an `other` or `unknown` value and track how often it appears.
+- **Answer-first ordering.** Accuracy drops after moving to a schema. Fix: put `reasoning` before the answer field and compare on the same eval set.
+- **Format tax on reasoning.** Tight formats can hurt reasoning quality on some tasks. Fix: let the model reason in free text first, then extract into a schema in a second step.
+- **Refusal parsed as data.** Symptom: empty or default fields reach the database. Fix: check the refusal field before validation.
+- **Hallucinated values in valid fields.** An order id or URL that matches the type but does not exist. Fix: validate against your own records (see lesson 14).
+
+## Likely follow-ups
+
+**How does constrained decoding actually guarantee the schema?** The engine converts the schema into a grammar or FSM. At each step it computes which token ids keep the output completable and sets every other logit to −∞. The model can only sample valid continuations, so the final output must parse and validate.
+
+**Can constrained decoding make answers worse?** Yes. The mask can force the model down a path it would not have chosen, especially when the schema has no good option. Field order also matters, since an early answer field removes the reasoning space. Add escape values like `unknown` and keep reasoning fields first.
+
+**When would you use tool calling instead of a response schema?** Use tool calling when the model must decide whether to act and which action to take, such as search or refund. Use a response schema when every call must return the same object, such as a classification. Both can use strict mode.
+
+**What happens on a validation failure in production?** Retry with the validator error appended, usually once or twice. Log the failure with the input. If it still fails, fall back to a safe default or a human queue, never to partial data.
+
+## Common wrong answers
+
+- **"JSON mode guarantees my schema."** It guarantees valid JSON only. Missing fields and unknown enum values still get through.
+- **"Strict mode means the output is correct."** It means the shape is correct. Content still needs business rules and evaluation.
+- **"Constrained decoding is just validating after generation."** It changes the token distribution during generation. Validate-and-retry is a separate, weaker loop.
+- **"Field order doesn't matter in JSON."** It does not matter to a parser. It matters to an autoregressive model, which writes keys in order.
 
 ## Takeaway
 
-Structured output gives software a predictable response shape. Validate business rules and important facts before using the values.
+Constrained decoding masks invalid tokens so the shape is guaranteed. You still own field order, refusals, truncation and whether the values are right.
 
 ## Further reading
 
 - [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+- [Efficient Guided Generation for Large Language Models (Outlines)](https://arxiv.org/abs/2307.09702)
+- [XGrammar: Flexible and Efficient Structured Generation Engine](https://arxiv.org/abs/2411.15100)

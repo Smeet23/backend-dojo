@@ -1,0 +1,132 @@
+## The model that finished your sentence instead of answering it
+
+Your team downloads an open-weight checkpoint and asks it "How do I rotate an API key?" It replies with three more questions in the same style, as if it were writing an FAQ page. A colleague swaps in the `-Instruct` version of the same model and gets a clear, numbered answer. Same architecture, same size. The difference is what happened after pretraining.
+
+## What it means
+
+A modern assistant is built in stages.
+
+1. **Pretraining.** The model reads trillions of tokens of text and learns to predict the next token. The result is a **base model**: it continues text, but it does not know it is supposed to answer you.
+2. **Supervised fine-tuning (SFT).** Also called instruction tuning. The model is trained on a smaller set of (prompt, ideal response) pairs written or checked by people. Now it follows instructions and uses a chat format.
+3. **Preference training.** People (or a model) compare two responses and pick the better one. **RLHF** trains a reward model on those choices and optimizes the policy against it with reinforcement learning. **DPO** uses the same preference pairs but skips the reward model and the RL loop.
+
+A model that has been through stages 2 and 3 is usually published as the **instruct** or **chat** model.
+
+## Example
+
+One preference record from a support dataset might look like this.
+
+| Field | Content |
+| --- | --- |
+| Prompt | "How do I rotate an API key without downtime?" |
+| Chosen | Create a second key, deploy it, confirm traffic uses it, then revoke the old key. |
+| Rejected | "Just delete the old key and create a new one." |
+
+SFT would only teach the model to copy the chosen answer. Preference training also uses the rejected one. It pushes probability toward the chosen response and away from the rejected one, relative to a frozen reference copy of the SFT model. Tens of thousands of such pairs shape tone, helpfulness and refusals.
+
+## Interview answer
+
+"Pretraining is next-token prediction with cross-entropy over trillions of tokens; it gives a base model that has knowledge but just continues text. SFT on a few thousand to a few hundred thousand curated prompt–response pairs teaches the instruction-following format. Then preference training aligns it with what people prefer. Classic RLHF fits a Bradley–Terry reward model on pairwise comparisons and runs PPO against it, with a KL penalty to the SFT model so it does not drift into reward hacking. DPO gets the same objective in closed form as a classification loss on the preference pairs, so there is no reward model and no sampling loop. For math and code, labs now add RL with verifiable rewards, where a checker replaces the learned reward."
+
+## Under the hood
+
+**Pretraining loss.** Average negative log-likelihood of each true next token:
+
+```text
+L = −(1/T) · Σ_t log p_θ(x_t | x_1 … x_(t−1))
+perplexity = exp(L)
+```
+
+`T` is the number of tokens, `p_θ` is the model's probability for the actual next token `x_t`. Perplexity is the effective number of tokens the model is choosing between. SFT uses the same loss, usually computed only on the response tokens, not the prompt.
+
+**Reward model (Bradley–Terry).** Given a prompt `x`, a preferred response `y_w` and a rejected one `y_l`:
+
+```text
+P(y_w ≻ y_l) = σ(r(x, y_w) − r(x, y_l))
+L_RM = −log σ(r(x, y_w) − r(x, y_l))
+```
+
+`r` is a scalar reward head on top of a language model. `σ` is the sigmoid. Only the difference in rewards matters, so the absolute scale is arbitrary.
+
+**RLHF objective (PPO stage).**
+
+```text
+maximize  E[ r(x, y) ]  −  β · KL( π_θ(y|x) ‖ π_ref(y|x) )
+```
+
+`π_θ` is the policy being trained, `π_ref` is the frozen SFT model, and `β` controls how far the policy may drift. PPO samples responses, scores them with the reward model, and takes clipped policy-gradient steps. You hold four models in memory: policy, reference, reward model and a value (critic) model.
+
+**DPO.** The DPO paper shows the optimal policy for the objective above can be written in terms of the policy itself, so the reward model cancels out:
+
+```text
+L_DPO = −log σ( β · [ log π_θ(y_w|x)/π_ref(y_w|x)  −  log π_θ(y_l|x)/π_ref(y_l|x) ] )
+```
+
+It is a binary classification loss on log-probability ratios. Training needs only the policy and the frozen reference, and no sampling during training.
+
+**Reward hacking.** The reward model is an imperfect proxy. Push hard enough and the policy finds what the proxy over-rewards: length, confident tone, flattery, specific phrases. The KL term limits this, and so do fresh preference data and early stopping.
+
+**RLAIF and Constitutional AI.** Replace human labelers with a model that judges responses against a written list of principles. This cuts labeling cost and makes the policy explicit, but inherits the judge model's biases.
+
+**RL with verifiable rewards (RLVR).** For tasks with checkable answers (math, unit tests), the reward is a program, not a learned model, so it is much harder to hack. This is how recent reasoning models are trained, often with GRPO, which drops the critic and compares samples within a group. See the Reasoning models lesson.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Pretraining data, Llama 2 / Llama 3 | about 2T / over 15T tokens |
+| InstructGPT data sizes | about 13k SFT prompts, 33k reward-model prompts, 31k PPO prompts |
+| InstructGPT headline | labelers preferred the 1.3B InstructGPT model over the 175B GPT-3 |
+| LIMA | 1,000 curated SFT examples gave a strong chat model from a 65B base |
+| Typical DPO β | 0.1 is the common starting point (the Hugging Face TRL default) |
+| Untrained model loss | about ln(vocab size); ln(128,000) ≈ 11.8 nats |
+| Bradley–Terry check | reward gap of 2 means σ(2) ≈ 0.88, an 88% preference |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| SFT only | Simple, stable, cheap | Copies demonstrations; no signal about what is worse | You have good examples and need format or style |
+| RLHF (reward model + PPO) | Can exceed demonstrations; reward model reusable for ranking | Four models in memory, unstable, many hyperparameters, reward hacking | Large teams with RL infrastructure and online data collection |
+| DPO and variants | One loss, two models, no sampling, stable | Offline only; can overfit pairs; less exploration | Most open-model preference tuning |
+| RLAIF / constitutional | Cheap, scalable labels, explicit principles | Judge bias, self-reinforcing errors | Harmlessness and style at scale |
+| RL with verifiable rewards | Reward cannot be flattered | Only works where answers can be checked | Math, code, structured tasks |
+
+## Failure modes
+
+- **Reward hacking.** Reward keeps rising but human win rate drops; answers get longer and more hedged. Track response length and a held-out human or judge win rate. Raise β or stop earlier.
+- **Too much drift from the reference.** KL grows fast and the model starts repeating phrases or loses fluency. Lower the learning rate or increase β.
+- **Over-refusal.** Safety-heavy preference data teaches the model to refuse harmless requests. Measure refusal rate on a benign prompt set.
+- **Wrong chat template.** An instruct model prompted without its template behaves like a base model. Use the tokenizer's chat template.
+- **Alignment tax.** Benchmark scores on knowledge tasks dip after preference training. InstructGPT mixed pretraining gradients into PPO to reduce this.
+
+## Likely follow-ups
+
+**Why do you need the KL penalty in RLHF?**
+The reward model is only accurate near the distribution it was trained on. Without the penalty, the policy moves into text the reward model scores badly, which is reward hacking. The KL term keeps outputs close to the fluent SFT model.
+
+**How does DPO avoid a reward model?**
+For the KL-regularized objective, the optimal policy has a closed form in terms of the reward. Inverting it expresses the reward as β times a log ratio of policy to reference. Substituting that into the Bradley–Terry loss gives a loss on the policy alone.
+
+**Base model or instruct model for fine-tuning?**
+Start from instruct when you want a chat assistant and have modest data, since you keep its formatting and safety behavior. Start from base when you have a large dataset with a very different format, such as code completion or classification, and do not want chat habits.
+
+**Where does knowledge come from, SFT or pretraining?**
+Almost all of it comes from pretraining. SFT and preference training mostly change format, style and which existing behaviors are preferred. Teaching new facts through SFT tends to increase hallucination.
+
+## Common wrong answers
+
+- "RLHF teaches the model new knowledge." It mostly reshapes behavior. Facts come from pretraining or from retrieval.
+- "DPO is RLHF without humans." DPO still uses human (or AI) preference pairs. It removes the reward model and the RL loop, not the labels.
+- "The reward model is the final product." It is a training tool. The deployed model is the policy.
+- "Pretraining is unsupervised so there is no loss." It is self-supervised with an ordinary cross-entropy loss on the next token.
+
+## Takeaway
+
+Pretraining gives knowledge, SFT gives the instruction format, and preference training (RLHF or DPO) shapes which answers the model prefers, with a KL anchor to stop reward hacking.
+
+## Further reading
+
+- [Ouyang et al., Training language models to follow instructions with human feedback (InstructGPT)](https://arxiv.org/abs/2203.02155)
+- [Rafailov et al., Direct Preference Optimization](https://arxiv.org/abs/2305.18290)
+- [Bai et al., Constitutional AI: Harmlessness from AI Feedback](https://arxiv.org/abs/2212.08073)

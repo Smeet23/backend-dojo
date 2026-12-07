@@ -2,99 +2,105 @@ import type { Question } from "@/lib/types";
 
 export const quiz: Question[] = [
   {
-    id: "ragf-citations-identify-the-verifiable-claims",
+    id: "ragf-citations-citation-precision",
     lectures: [16],
     tags: ["citations"],
-    type: "multiple",
-    prompt: "A cited section says “Exports finish asynchronously. A link is emailed once the file is ready.” Which claims can that section support?",
-    options: [
-      "The link expires after 24 hours",
-      "Exports always finish within five minutes",
-      "The download link is emailed when the file is ready",
-      "Only workspace admins can start an export",
-      "Exports finish asynchronously",
-    ],
-    answers: [
-      "Exports finish asynchronously",
-      "The download link is emailed when the file is ready",
-    ],
-    explanation: "The linked text supports the processing mode and delivery. Each other claim needs evidence of its own.",
-    lessonAnchor: "example",
+    type: "number",
+    prompt:
+      "An answer has 8 statements and 12 citations in total. Using the ALCE definition, an entailment check marks 3 of the 12 citations as irrelevant. What is the answer's citation precision? Give a whole-number percentage.",
+    answer: 75,
+    unit: "%",
+    explanation:
+      "Citation precision is relevant citations divided by all citations: (12 − 3) ÷ 12 = 9 ÷ 12 = 75%. The statement count matters for citation recall, not precision.",
+    lessonAnchor: "under-the-hood",
   },
   {
-    id: "ragf-citations-spot-an-invented-reference",
+    id: "ragf-citations-choose-a-citation-mechanism",
     lectures: [16],
     tags: ["citations"],
     type: "mcq",
-    prompt: "The answer cites section ID R17. The evidence supplied to the model contained only R12 and R15. What can the app determine without interpreting any sentences?",
+    prompt:
+      "A legal team wants each claim highlighted in the exact contract clause it came from. A wrong highlight is a serious bug. The model can be any provider, and you control the prompt. Which approach fits best?",
     options: [
-      "All the claims are false",
-      "The demand in the customer’s question is impossible",
-      "R17 must be another name for R15",
-      "R17 is outside the set of allowed references for this answer",
+      "Inline [n] markers in the answer, rendered as links to each contract's first page",
+      "Structured output listing claim, source ID and quoted span, with code checking the ID is in the supplied set and the quote is an exact substring",
+      "Post-hoc attribution that links each sentence to the contract with the highest embedding similarity",
+      "Cite the full contract for every claim so no supporting clause is missed",
     ],
-    answer: "R17 is outside the set of allowed references for this answer",
-    explanation: "Validate citation IDs against the evidence actually supplied before interpreting whether the passages support any claims.",
-    lessonAnchor: "what-it-means",
+    answer:
+      "Structured output listing claim, source ID and quoted span, with code checking the ID is in the supplied set and the quote is an exact substring",
+    explanation:
+      "Exact highlighting needs a span you can locate and verify. Structured claims with quotes let code reject invented IDs and mismatched quotes before rendering. Add a per-claim entailment check on top for support.",
+    lessonAnchor: "trade-offs",
+  },
+  {
+    id: "ragf-citations-debug-valid-but-unsupported",
+    lectures: [16],
+    tags: ["citations"],
+    type: "scenario",
+    prompt:
+      "Your dashboard shows 100% of citation IDs are valid. Users still report that the linked page \"doesn't say that\". An NLI audit of 300 answers finds citation recall of 58%. Most failing claims cite a page about the right feature.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "The model cites topically related passages that do not entail the specific claim",
+          "The model is inventing citation IDs that point outside the supplied passages",
+          "Retrieval recall is low, so the relevant pages never reached the prompt",
+        ],
+        answer: "The model cites topically related passages that do not entail the specific claim",
+      },
+      {
+        label: "Best next step",
+        options: [
+          "Add a per-claim entailment check and drop or flag claims that fail it",
+          "Tighten the ID validation so it also checks the document title",
+          "Raise top-k so more pages are available to cite",
+        ],
+        answer: "Add a per-claim entailment check and drop or flag claims that fail it",
+      },
+    ],
+    explanation:
+      "Valid IDs rule out invented citations, and the cited pages are on topic, so the gap is support. Only an entailment check per claim catches a real, relevant source that leaves the claim unstated.",
+    lessonAnchor: "failure-modes",
+  },
+  {
+    id: "ragf-citations-alce-definitions",
+    lectures: [16],
+    tags: ["citations"],
+    type: "multiple",
+    prompt: "Which statements about ALCE-style citation metrics are correct?",
+    options: [
+      "A statement counts toward citation recall when the concatenation of its cited passages entails it",
+      "A citation is irrelevant if it does not support the statement alone and the remaining citations still support it without it",
+      "Citation recall is the fraction of retrieved passages that the answer cites",
+      "If every cited ID exists in the supplied set, citation precision is 100%",
+      "High citation precision and recall guarantee the answer is factually correct",
+    ],
+    answers: [
+      "A statement counts toward citation recall when the concatenation of its cited passages entails it",
+      "A citation is irrelevant if it does not support the statement alone and the remaining citations still support it without it",
+    ],
+    explanation:
+      "Citation recall is per statement and checks entailment, not how many retrieved passages were used. Valid IDs say nothing about support, and citations show traceability, not truth: a wrong source gives a well-cited wrong answer.",
+    lessonAnchor: "under-the-hood",
   },
   {
     id: "ragf-citations-verify-a-citation",
     lectures: [16],
     tags: ["citations"],
     type: "order",
-    prompt: "The model generates an answer with reference IDs. Put the checks in order before displaying a link.",
+    prompt: "Put the steps of a production citation pipeline in order.",
     steps: [
-      "Confirm the ID belongs to evidence supplied for this request",
-      "Open the original location for that reference",
-      "Check that the passage supports the sentence being cited",
-      "Display the verified link alongside the claim",
+      "Send retrieved passages to the model as numbered blocks with stable IDs",
+      "Have the model return claims, each with source IDs and a quoted span",
+      "Reject any ID that is not in the supplied set and any quote that is not in its passage",
+      "Run a per-claim entailment check against the cited passages",
+      "Drop or flag unsupported claims, and abstain if none remain",
+      "Render each kept claim with a link to the source location and version",
     ],
-    explanation: "An allowed ID and a passage that supports the statement are two different requirements.",
-    lessonAnchor: "what-it-means",
-  },
-  {
-    id: "ragf-citations-answer-only-what-is-supported",
-    lectures: [16],
-    tags: ["citations"],
-    type: "scenario",
-    prompt: "The expiry section says a link lasts 24 hours. The separate permissions section is absent. The customer asks how long the link lasts and who can renew it.",
-    fields: [
-      {
-        label: "What can be answered with evidence?",
-        options: [
-          "Every plan can renew links",
-          "The link lasts 24 hours, citing the expiry section",
-          "Members can renew it for 24 hours",
-        ],
-        answer: "The link lasts 24 hours, citing the expiry section",
-      },
-      {
-        label: "How should the missing permission fact be handled?",
-        options: [
-          "Cite the expiry section for the permission claim",
-          "Choose the most common role and present it as policy",
-          "Say that the available source does not establish who can renew",
-        ],
-        answer: "Say that the available source does not establish who can renew",
-      },
-    ],
-    explanation: "Give the supported part and identify the gap. Each claim requires evidence that applies to it.",
-    lessonAnchor: "example",
-  },
-  {
-    id: "ragf-citations-keep-the-location-and-version",
-    lectures: [16],
-    tags: ["citations"],
-    type: "mcq",
-    prompt: "The help center serves two policy versions at once. What should a citation carry so the reader can verify the same passage that the model used?",
-    options: [
-      "Only the site’s home page",
-      "The text of the user’s question as a link title",
-      "A location and version for the original evidence",
-      "Only the ranking score for the passage",
-    ],
-    answer: "A location and version for the original evidence",
-    explanation: "A stable location and version make it possible to check the same source text later.",
-    lessonAnchor: "where-it-shows-up",
+    explanation:
+      "Cheap code checks (ID validity, quote substring) come before the costly entailment check. Unsupported claims are removed before anything is shown, and links carry location and version so the reader can verify them.",
+    lessonAnchor: "interview-answer",
   },
 ];

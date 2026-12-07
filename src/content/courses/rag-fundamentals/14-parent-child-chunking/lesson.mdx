@@ -1,35 +1,120 @@
 ## Match a sentence and read the policy around it
 
-A sentence reads “Create a replacement from the Reports page.” It matches a customer asking how to renew an expired link. The next sentence says only workspace admins can do this. A good answer needs the instruction and the restriction.
+The sentence “Create a replacement from the Reports page” matches a customer asking how to renew an expired link. The next sentence says only workspace admins can do it. A good answer needs both, but a chunk small enough to match precisely is too small to hold both.
 
 ## What it means
 
-**Parent-child chunking** uses two sizes of text for two different jobs. A **child** is a small searchable piece. A **parent** is the section or document that contains it. The index can match a precise child and return its broader parent to the answer model.
+**Parent-child chunking** decouples the unit you **search** from the unit you **return**. Small **child** chunks (a sentence to ~200 tokens) are embedded and indexed, because small chunks give sharp, specific embeddings. Each child stores a `parent_id`. At query time you retrieve children, map them to their **parent** (a section or a ~1,000–2,000-token block), deduplicate, and send the parents to the LLM.
 
-Each child keeps a parent ID. After finding nearby children, the retriever loads those parents and can combine hits that share one parent. This prevents the same section from taking up several copies in the input.
+The same idea goes by other names in interviews and frameworks:
+
+- **Small-to-big retrieval**: the general pattern.
+- **Parent document retriever** (LangChain): children in a vector store, parents in a separate docstore.
+- **Sentence-window retrieval** (LlamaIndex): each child is one sentence; the “parent” is the sentence plus N neighbors on each side, stored as metadata.
+- **Auto-merging retriever** (LlamaIndex): a multi-level hierarchy; if enough siblings of one parent are retrieved, they are replaced by the parent.
 
 ## Example
 
-The parent section is **Expired export links**. It contains these three child passages.
+The parent section **Expired export links** (about 300 tokens) has three children:
 
 1. Existing links expire after 24 hours.
 2. Create a replacement from the Reports page.
 3. Only workspace admins can create a replacement.
 
-A search for “where can I renew an expired export link?” matches child 2. Returning the parent gives the model the location and the permission restriction. If children 1 and 2 both match, fetch the parent once and retain which passages matched for review or citations.
+The query “where can I renew an expired export link?” matches child 2. The retriever looks up `parent_id`, fetches the section once from the parent store, and sends all three facts. If children 1 and 2 both match, the parent is still sent once. Keep the matched child IDs so citations can point at the exact sentence.
 
-Returning the entire guide could bury the key policy under unrelated details. A section makes a useful parent here because it groups the facts a customer might need together.
+Returning the whole 40-page export guide instead would bury the permission rule under unrelated text and burn the context budget.
 
-## Where it shows up
+## Interview answer
 
-Use this pattern if short chunks are easy to find but too thin to answer consistently. Choose parent boundaries that preserve surrounding rules without overwhelming the context window. Verify that an expanded parent is eligible for the requester and keep the child-to-parent reference current when documents change.
+“Parent-child chunking separates the retrieval unit from the generation unit. Small chunks embed precisely but lack context; big chunks have context but blurry embeddings. So I index children of around 100 to 200 tokens, each tagged with a parent ID, and keep parents of one to two thousand tokens in a key-value or document store, not in the vector index. At query time I take the top-k children, dedupe by parent ID, and fetch the parents. The thing to get right is the token budget: top 20 children can expand to ten distinct parents at 2,000 tokens each, so 20,000 tokens of context. I cap the number of parents, rank them by best child score, and keep the matched child spans for citations. Other names for this are small-to-big, sentence-window, and auto-merging retrieval.”
 
-For short articles that already answer one question well, indexing and returning the same section may be sufficient.
+## Under the hood
+
+Indexing writes to two stores:
+
+```text
+vector index:   child_id → (embedding(child_text), parent_id, doc_id, acl)
+parent store:   parent_id → parent_text, source, version
+```
+
+Query time:
+
+1. Retrieve top-k children by vector (or hybrid) search.
+2. Group by `parent_id`; score each parent by its best child score (or the sum).
+3. Keep the top P parents; fetch them by ID from the parent store.
+4. Send parents to the LLM, with the matched child spans marked for citation.
+
+The context budget after expansion:
+
+```text
+context_tokens = Σ_{p ∈ distinct parents} len(p)   ≤   min(k, P_max) × L_parent
+```
+
+- `k` is the number of children retrieved.
+- `P_max` is your cap on parents sent; `L_parent` is the parent size in tokens.
+- Without a cap, the worst case is k distinct parents: k × L_parent.
+
+Worked example: k = 30 children of 128 tokens is 3,840 tokens of child text. If they map to 9 distinct 2,048-token parents, the prompt carries 9 × 2,048 = 18,432 tokens, nearly 5× more. That is why you cap parents, not children.
+
+Why store parents in a key-value store rather than the vector index? Parents are never searched by vector, only fetched by ID. Embedding them wastes compute and index memory, and many vector databases cap payload size per point. A Redis, Postgres, or object-store lookup by ID is a sub-millisecond to few-millisecond point read.
+
+**Sentence window** variant: no separate parents. Each sentence node stores a `window` metadata field with N sentences on either side (LlamaIndex defaults to 3). After retrieval, the sentence is replaced by its window.
+
+**Auto-merging** variant: a hierarchy such as 2,048 → 512 → 128 tokens (LlamaIndex's default chunk sizes). Only leaves are embedded. If more than a threshold share of a parent's children are retrieved (default 0.5), they are merged into the parent. It adapts the returned size to how concentrated the hits are.
+
+## Numbers to know
+
+| Quantity | Typical value |
+| --- | --- |
+| Child size | 1 sentence to ~200 tokens |
+| Parent size | 500–2,000 tokens, or one logical section |
+| Children retrieved (k) | 10–30 before dedupe |
+| Parent cap (P_max) | 3–8 parents |
+| Sentence-window size | 3 sentences each side (LlamaIndex default) |
+| Auto-merging hierarchy | 2,048 / 512 / 128 tokens (LlamaIndex default) |
+| Worked estimate | 30 children → 9 distinct parents × 2,048 = 18,432 tokens |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single chunk size | One store; simple updates | Precision and context fight each other | Short self-contained docs (FAQs, tickets) |
+| Parent document retriever | Precise match, full section to the LLM | Two stores to keep in sync; large prompts | Policies, manuals, contracts with nearby conditions |
+| Sentence window | No second store; tight context | Window ignores section boundaries | Prose where meaning is local |
+| Auto-merging | Context size adapts to hit density | Hierarchy to build; threshold to tune | Long structured docs with nested sections |
+| Rerank the parents | Best parents first; drop noise | Reranker latency on long inputs | Many parents compete for a small budget |
+
+## Failure modes
+
+- **Context blowout.** Large parents and a large k push prompts past budget or into “lost in the middle” territory. Symptom: input tokens per request jump; answers miss facts that are present. Fix: cap parents, shrink parent size, or rerank parents.
+- **Orphaned children.** A document is re-chunked, but old child vectors still point at deleted parent IDs. Symptom: lookups return nothing or the wrong section. Fix: version parents and delete children by `doc_id` on every reindex.
+- **Parent leaks restricted text.** The child is visible to the user, but the parent contains a restricted subsection. Fix: enforce access control on the parent fetch, not just the vector filter.
+- **Duplicate parents.** Several children of one parent each add the full parent. Symptom: the same section appears 3 times in the prompt. Fix: dedupe by `parent_id` before assembly.
+- **Wrong parent boundary.** Parents cut mid-table or mid-list, so the condition still sits in the neighbor. Fix: define parents by document structure (headings), which depends on good parsing (see the Document parsing lesson).
+
+## Likely follow-ups
+
+**How do you pick child and parent sizes?** Children should be small enough that one embedding carries one idea, and within the embedder's max input. Parents should be the smallest unit that answers a typical question: usually a section. Sweep both on a labeled set and track recall@k plus prompt tokens.
+
+**How is this different from chunk overlap?** Overlap duplicates a little text at the boundary of every chunk in the index. Parent-child keeps the index small and precise and adds context only for the chunks that actually matched.
+
+**How does it interact with reranking?** Rerank children for precision, then expand to parents. Or expand first and rerank parents, which is slower because cross-encoders cost more on long inputs. The first is the usual default.
+
+**How does it compare with contextual retrieval?** Contextual retrieval helps a chunk get *found* by adding context to what is indexed. Parent-child helps the model *answer* by adding context to what is returned. They combine well (see the Contextual retrieval lesson).
+
+## Common wrong answers
+
+- “Store the parents as embeddings in the same index.” They are only fetched by ID, so use a key-value or document store.
+- “Return one parent per child.” Without deduplication, the same section repeats and wastes budget.
+- “Bigger parents are always safer.” They raise cost and latency and can hide the key sentence in a long context.
+- “Budget by k children.” The prompt size is set by distinct parents × parent size, not by child count.
 
 ## Takeaway
 
-Search the precise child. Return the useful parent, and include each parent only once.
+Search small, return big: index ~100–200-token children, fetch deduplicated ~1–2k-token parents from a key-value store, and budget by distinct parents × parent size. Know its other names: small-to-big, sentence-window, auto-merging.
 
 ## Further reading
 
 - [LangChain ParentDocumentRetriever reference](https://reference.langchain.com/python/langchain-classic/retrievers/parent_document_retriever/ParentDocumentRetriever)
+- [LlamaIndex AutoMergingRetriever example](https://docs.llamaindex.ai/en/stable/examples/retrievers/auto_merging_retriever/)

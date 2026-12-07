@@ -1,18 +1,20 @@
-import { LgContextBuilder } from "@/components/widgets/LgContextBuilder";
+A context window is the most-quoted number on any model card and the least trustworthy. Interviewers want to know why it is limited, why the usable part is smaller, and when you should retrieve instead of stuffing.
 
 ## Why a support assistant forgets an order number
 
-A customer gives you order 482 in the first turn. Twenty messages later, they ask “What happened to my order?” The app still shows order 482 in the transcript. If that early message was omitted from the current model request, the assistant may have no order ID to work with.
+A customer gives order 482 in the first turn. Twenty messages later they ask "What happened to my order?" The app still shows order 482 on screen. If that early message was trimmed from the current request, the model never sees the order ID. And if it was sent but buried in the middle of 50,000 tokens, the model may still miss it.
 
 ## What it means
 
-A **context window** limits how much token context the model can handle for a request. Many APIs count input and generated output against a total window. They may also have a separate maximum output limit. Check both when sizing a real request.
+The **context window** is the maximum number of tokens the model can process in one request. On most APIs, input and generated output share that window. Many APIs also set a separate, smaller **maximum output** limit.
 
-Input can include application instructions, the current question, prior messages, excerpts from documents, and earlier tool results. A chat interface can keep a full transcript while only supplying selected parts to the model.
+The model is **stateless**. A chat app keeps memory by re-sending prior turns on every call. The transcript in your database is a record. The context is only what you send on this call.
+
+Everything you include counts as input: the system prompt, tool definitions, prior turns, retrieved documents, tool results and the current question.
 
 ## Example
 
-Your support app uses a model with a simplified shared budget of 8,000 tokens. You reserve 1,000 for the answer. That leaves 7,000 for input.
+A simplified support model has an 8,000-token window. You reserve 1,000 tokens for the reply, which leaves 7,000 for input.
 
 | Input | Tokens |
 | --- | ---: |
@@ -22,21 +24,97 @@ Your support app uses a model with a simplified shared budget of 8,000 tokens. Y
 | Help article excerpt | 1,200 |
 | Total input | 7,700 |
 
-The request exceeds the input budget by 700 tokens. You could replace older turns with a shorter summary that keeps the order ID and the decisions already made. You can also keep only the help article section that answers the question. Then count again before sending.
+The request is 700 tokens over. Replace older turns with a summary that keeps the order ID and decisions made, and keep only the help-article section that answers the question. Recount with the model's tokenizer before sending.
 
-In the simulation, step to the question about Asha’s name. Toggle between the latest message and a conversation buffer. Look at which pieces the app sends, then compare the replies.
+Placement matters too. Put the facts the answer depends on near the start or the end of the prompt, not in the middle of a long transcript.
 
-<LgContextBuilder />
+## Interview answer
 
-## Where it shows up
+"The context window is the token limit for input plus output in one call. It is limited for three reasons. Attention compute grows as n² in prefill. The KV cache grows linearly with tokens and eats GPU memory. And the model only generalizes well to lengths and positions it was trained on. The advertised window is also not the effective window: 'Lost in the Middle' showed accuracy is U-shaped, best at the start and end, and benchmarks like RULER show many models degrade well before their advertised limit, even when simple needle-in-a-haystack tests pass. So I treat context as a budget: reserve output, put key facts at the edges, and use RAG when the corpus is large, changing or permissioned. I'd use long context when one document must be reasoned over as a whole."
 
-You budget context when building long chats, asking questions about documents, or allowing tools to return large results. Protect the current question and the facts that later steps depend on. Trimming only by age can remove an earlier detail the user still expects the app to know.
+## Under the hood
+
+**The budget:**
+
+```text
+input_tokens + max_output_tokens ≤ context_window
+max_output_tokens ≤ provider output cap
+```
+
+In a chat that re-sends history, input grows every turn:
+
+```text
+input at turn k ≈ S + k × T
+```
+
+- `S` is the fixed part: system prompt and tool definitions.
+- `T` is the tokens each turn adds (user message plus reply).
+- The request overflows once S + k × T + reserved output exceeds the window. Cumulative billed input grows roughly with k², which the Token pricing lesson covers.
+
+**Why the window is limited.**
+
+1. **Compute.** Prefill attention costs O(n²·d) per layer (see the Self-attention lesson). Going from 32K to 128K tokens is 16x the attention work.
+2. **Memory.** Each token stores keys and values in every layer. Llama-3-8B needs 128 KiB per token in fp16, so one 128K-token sequence needs 16 GiB of KV cache on top of 16 GB of weights (see the KV cache lesson).
+3. **Training length.** Models are pretrained mostly on shorter sequences, then extended with long-context fine-tuning and position scaling such as RoPE scaling or YaRN. Beyond the trained length, quality falls off sharply. Position methods are covered in the Positional encodings and long context lesson.
+
+**Lost in the middle.** Liu et al. (2023) put one relevant document among 10 to 30 retrieved documents and moved it around. Accuracy was highest when the answer was first or last, and lowest in the middle. For GPT-3.5-Turbo, accuracy with the answer mid-context in 20 documents fell below its accuracy with no documents at all. Models attend most to the start (primacy) and the most recent tokens (recency).
+
+**Effective vs advertised context.** Needle-in-a-haystack (find one planted sentence) is easy, and most long-context models pass it. RULER (Hsieh et al., 2024) adds multiple needles, multi-hop tracing and aggregation tasks. Almost all models dropped sharply as length grew, and only about half of the models that claimed 32K or more held satisfactory performance at 32K. The usable window for reasoning is task-dependent and often much smaller than the label.
+
+## Numbers to know
+
+- **Advertised windows (as of 2025–2026, check the provider docs):** 128K is common for open and closed models (Llama 3.1, GPT-4o). Some providers offer 200K to 1M or more. Original GPT-3 had 2,048 and Llama 2 had 4,096.
+- **Output caps** are separate and much smaller than the window on many APIs, often in the low tens of thousands of tokens. Provider-specific.
+- **Rough size:** 128K tokens ≈ 96,000 English words, about a 300-page book at 4 characters per token.
+- **Prefill scaling:** 4x the prompt length means about 16x the attention compute, though projections and FFNs grow only 4x.
+- **KV memory:** Llama-3-8B, 128K tokens ≈ 16 GiB per sequence in fp16.
+- **Effective context:** in RULER, about half of models claiming 32K or more held up at 32K.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Long context (stuff everything) | Simple, no retrieval misses, holistic reasoning over one document | Cost and latency scale with tokens on every call, lost-in-the-middle, no access control | One contract or codebase slice that fits and must be read as a whole |
+| RAG | Scales to millions of documents, cheap per query, fresh data, per-user permissions, citations | Retrieval can miss, chunking loses cross-document context, more moving parts | Large, changing or permissioned corpora |
+| Long context plus prompt caching | Cached prefix cuts repeat cost and time to first token | Prefix must be byte-identical, provider TTLs | Same large document queried many times |
+| Summarize old turns | Keeps chats inside the window | Summaries drop details like IDs | Long multi-turn chats |
+| Sliding window of recent turns | Trivial to build | Silently drops early facts | Short, casual chats only |
+
+## Failure modes
+
+- **Silent truncation.** The app trims the oldest turns by age and drops the order ID. Symptom: the model asks again for facts the user gave. Fix: pin key facts (IDs, decisions) in a structured memory block that always gets sent.
+- **Overflow errors.** Input plus max output exceeds the window. Symptom: 400 errors on long pasted logs or late in long chats. Fix: count tokens with the target tokenizer and reserve output first.
+- **Lost in the middle.** The fact is in the prompt but ignored. Symptom: correct answer only when the relevant chunk is moved to the top or bottom. Fix: order retrieved chunks with the best at the edges, send fewer chunks.
+- **Trusting the label.** A model passes needle tests at 128K but fails multi-step questions at 30K. Fix: evaluate on your own task at your real lengths.
+- **Cost and latency creep.** Every turn re-sends the whole history. Symptom: time to first token and bills grow through long sessions. Fix: summarize, cache the stable prefix (see the Prompt caching lesson), or retrieve.
+
+## Likely follow-ups
+
+**Why can't we just make the window infinite?**
+Prefill compute grows with n², KV cache memory grows with n, and the model must be trained to use positions that far out. FlashAttention fixes the memory of the score matrix but not the n² compute. Training on very long sequences is also expensive and long data is scarce.
+
+**Would you use a 1M-token window instead of RAG?**
+For one large document that needs holistic reasoning, yes, ideally with prompt caching. For a large or changing corpus, no: every query would pay for a million input tokens and seconds of prefill. Long context also can't enforce per-user permissions. Many systems combine both: retrieve, then use a generous window for the retrieved set.
+
+**How would you measure effective context for your use case?**
+Build test cases from your own data with the key fact placed at different depths and total lengths. Include multi-fact and reasoning questions, not just single-needle lookup. Plot accuracy against length and depth and set your budget where it starts to drop.
+
+**Where should the question go in a long prompt?**
+Put the instructions and the question at the end, after the documents, so they sit in the high-recency zone. Keep key evidence near the start or end. Some providers explicitly recommend placing long documents first and the query last.
+
+## Common wrong answers
+
+- **"The model remembers earlier turns."** The model is stateless. The app re-sends history, and anything trimmed is gone.
+- **"If it fits in the window, the model will use it."** Lost-in-the-middle and RULER show accuracy falls with length and with mid-context placement.
+- **"Long context makes RAG obsolete."** It costs more per query, is slower, has no access control and still degrades with length.
+- **"Context length is limited by the tokenizer."** It is limited by attention compute, KV memory and training length.
 
 ## Takeaway
 
-A saved transcript is a record. The context is what the model receives on this call. Reserve space for the answer and carry forward the facts it needs.
+Treat the context window as a budget, not a promise: reserve output, put key facts at the edges and measure effective length on your own task. Retrieve when the corpus is large, changing or permissioned.
 
 ## Further reading
 
+- [Liu et al., Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172)
+- [Hsieh et al., RULER: What's the Real Context Size of Your Long-Context Language Models?](https://arxiv.org/abs/2404.06654)
 - [Anthropic context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
-- [Lost in the Middle paper](https://arxiv.org/abs/2307.03172)

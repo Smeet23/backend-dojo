@@ -2,32 +2,139 @@ import { RagSearchLab } from "@/components/widgets/RagSearchLab";
 
 ## One search box for paraphrases and codes
 
-One customer types “I can’t get back into my account.” Another types “E-14”. The first is expressing a problem in everyday language. The second already has an exact identifier. You want the same help center to handle both.
+One customer types "I can't get back into my account." Another types "E-14". The first describes a problem in everyday words. The second already has an exact identifier. Dense retrieval handles the first and often fumbles the second. BM25 does the opposite. You want one help center that handles both.
 
 ## What it means
 
-**Hybrid search** uses more than one retrieval signal. A common setup runs a keyword search and an embedding search on the same collection, then combines their ranked lists. Keyword matches can preserve exact wording. Embeddings can link paraphrases.
+**Hybrid search** runs more than one retriever on the same query, usually BM25 (lesson 8) and dense embeddings, then merges their ranked lists into one. Keyword matching keeps exact tokens. Embeddings bridge paraphrases.
 
-Raw keyword scores and cosine scores use different scales. One way to combine their results is **reciprocal rank fusion**, or **RRF**. Give each hit a contribution based on where it ranked in each list, then add the contributions for the same document. Early positions contribute more than late positions. A document absent from a list receives no contribution from that list.
+The hard part is merging. A BM25 score of 12.4 and a cosine of 0.81 are on unrelated scales. There are two families of merge:
+
+- **Rank fusion** ignores raw scores and uses each document's position in each list. **Reciprocal rank fusion (RRF)** is the standard.
+- **Score fusion** normalizes each retriever's scores to a common scale, then takes a weighted sum.
+
+The fused list is usually not the final answer. It is the candidate pool for a reranker (lesson 10).
 
 ## Example
 
-For an **E-14** query, suppose the keyword engine finds the expired-link article at rank 1. The vector engine places the failed-export article at rank 1 and the expired-link article at rank 2. The expired-link article has support from both retrieval paths, so a fusion rule can move it above the failed-export article.
+Suppose RRF with k = 60, and "Export link expired" ranks 1st in BM25 and 3rd in dense retrieval:
 
-In the lab, select **Error code** and compare the three rankings. Then select **Forgot password**. A document can gain rank by appearing in both lists, even when its content still needs to be checked against the requested task.
+```text
+RRF = 1/(60 + 1) + 1/(60 + 3) = 0.016393 + 0.015873 = 0.032266 ≈ 0.0323
+```
+
+A document ranked 1st by dense retrieval but absent from the BM25 list scores only 1/61 ≈ 0.0164. Agreement between retrievers beats a single first place.
+
+The lab below uses **RRF with k = 60**. Its keyword leg is a simple count of matched terms rather than full BM25, and its vectors are hand-built 3-dimensional toys. Select **Error code** ("E-14"). Vector similarity puts "Export job failed" first and "Export link expired" second. Keyword search finds only "Export link expired". The fusion score is then 1/61 + 1/62 ≈ 0.0325 for the expired-link article and 1/61 ≈ 0.0164 for the failed-job article, so the right one wins. Then try **Forgot password**.
 
 <RagSearchLab showHybrid />
 
-## Where it shows up
+## Interview answer
 
-Try hybrid search when query logs contain a mix of codes, product names, and paraphrased questions. Compare keyword-only, vector-only, and combined retrieval on the same test queries. Check each query group separately so an average does not hide a regression on identifiers.
+"I run BM25 and a dense retriever in parallel, take the top 50 to 100 from each, and fuse them with reciprocal rank fusion. Each document gets the sum over retrievers of 1 over k plus its rank, with k = 60. Using ranks avoids calibrating BM25 scores against cosines. k = 60 flattens the curve, so being in both lists counts for more than being first in one. If a retriever is stronger for my traffic, I weight it. If I have a labeled set, I compare RRF with a normalized convex combination, alpha times dense plus one minus alpha times sparse, because a tuned score fusion can beat RRF. Then a cross-encoder reranks the fused top 50 down to about 5 for the LLM."
 
-Two retrieval paths require more work than one. For a field with guaranteed exact identifiers, a direct lookup may be a simpler first step. For ambiguous queries, the merged result can feed a reranker in the next stage.
+## Under the hood
+
+**Reciprocal rank fusion** (Cormack, Clarke and Buettcher, 2009):
+
+```text
+RRF(d) = Σ over retrievers i of  1 / (k + rank_i(d))
+```
+
+- `rank_i(d)` is d's 1-based position in retriever i's list. If d is missing from that list, the term is 0.
+- `k` is a smoothing constant. The original paper used k = 60, and Elasticsearch's `rank_constant` defaults to 60.
+
+**Why k = 60 damps top-rank dominance.** Compare rank 1 with rank 10:
+
+```text
+k = 0:   1/1  vs 1/10  → rank 1 is worth 10× rank 10
+k = 60:  1/61 vs 1/70  → rank 1 is worth about 1.15× rank 10
+```
+
+With a small k, one retriever's first place decides the fused order. With k = 60, documents that appear in several lists rise. That is robust when you don't know which retriever is right for a given query.
+
+**Weighted RRF.** Add a weight per retriever.
+
+```text
+wRRF(d) = Σ over i of  w_i / (k + rank_i(d))
+```
+
+Use it when one leg is reliably stronger, or route by query type (for example, boost BM25 when the query contains an identifier).
+
+**Score fusion.** Normalize, then take a convex combination.
+
+```text
+min-max:   s' = (s − min) / (max − min)          over this query's result list
+z-score:   s' = (s − μ) / σ                       μ, σ = mean and std of this list's scores
+hybrid(d) = α × s'_dense(d) + (1 − α) × s'_sparse(d)
+```
+
+- `α` is in [0, 1], tuned on labeled queries.
+- Min-max is sensitive to outliers: one huge BM25 score squashes all the others toward 0.
+- Z-score is steadier when the lists are long.
+- A document missing from one list needs a fill value, usually 0 after min-max normalization.
+
+**When score fusion wins.** Scores carry information that ranks throw away. A dense list whose top result is 0.92 and whose second is 0.41 is "confident", but RRF treats it like any other list. Bruch et al. (2022) found that a tuned convex combination matched or beat RRF, and that α can be tuned with few labeled queries. RRF wins when you have no labels, more than two retrievers, or score distributions that drift.
+
+**Pipeline shape:**
+
+```text
+query ─┬─ BM25 top 100 ──┐
+       └─ dense top 100 ─┴─ fuse (RRF) → top 50 → cross-encoder rerank → top 5 → LLM
+```
+
+## Numbers to know
+
+| Item | Value |
+| --- | --- |
+| RRF constant | k = 60 (paper default; Elasticsearch `rank_constant` default) |
+| Ranks 1 and 3 | 1/61 + 1/63 ≈ 0.0323 |
+| Rank 1 in one list only | 1/61 ≈ 0.0164 |
+| Ranks 3 and 3 | 2/63 ≈ 0.0317, which beats rank 1 in one list |
+| Maximum RRF with two retrievers | 2/61 ≈ 0.0328 |
+| Typical depth per leg | Top 50–100 into fusion; fused top 25–100 into the reranker |
+| Lab used in this lesson | RRF with k = 60 over keyword-count and vector rankings |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Dense only | One index; handles paraphrase | Misses ids, codes, rare names | Purely conversational queries |
+| BM25 only | Exact terms; cheap; explainable | Misses paraphrase | Id-heavy or jargon-heavy search |
+| Hybrid + RRF | No calibration, no labels needed; robust | Two retrievers to run and maintain; ignores score margins | Default first choice for RAG |
+| Hybrid + score fusion (α) | Uses score margins; can beat RRF when tuned | Needs labels; sensitive to normalization and score drift | You have a labeled set and stable retrievers |
+| Weighted RRF / routing | Fixes a known-weak leg | More knobs to tune | One query type consistently suffers |
+
+## Failure modes
+
+- **Exact-id queries regress after adding hybrid.** BM25 has the right doc at rank 1 and dense retrieval doesn't have it at all, so it scores 1/61. Two near-miss docs found by both legs at ranks 3 and 4 score about 0.0315 and pass it. Detect this by slicing eval results by query type. Fix it with a BM25 weight, routing id-like queries to keyword search or exact lookup, or a reranker.
+- **Shallow legs.** Each retriever returns only its top 10, so a document at dense rank 15 never enters fusion. Fuse deeper lists (50–100).
+- **Min-max on tiny lists.** With 2 results, min-max maps them to 1 and 0 regardless of quality. Use z-score, or fall back to RRF.
+- **Score drift.** A new embedding model or BM25 statistics shift the score distributions, and a tuned α stops being right. Re-tune after model changes.
+- **Doubled latency.** Two retrievers run serially. Run them in parallel; the slower leg sets the latency.
+
+## Likely follow-ups
+
+**Why not just add the BM25 score and the cosine?** They are on unrelated, query-dependent scales. BM25 is unbounded and grows with query length and IDF, while cosine sits between −1 and 1. A raw sum is dominated by BM25.
+
+**What does k do in RRF, and why 60?** k flattens the reciprocal curve, so lower ranks still count and one list's first place can't dominate. The 2009 paper found 60 worked well across collections, and it became the common default. Tune it if you have labels, but results are usually not very sensitive to it.
+
+**When would you choose score fusion over RRF?** When you have a few hundred labeled queries and stable retrievers. A tuned α uses the score margins that RRF discards. Without labels, choose RRF.
+
+**What comes after fusion?** A cross-encoder reranker over the fused top 25–100, then the top 3–10 go to the LLM. Fusion maximizes recall; the reranker fixes the order.
+
+## Common wrong answers
+
+- "RRF averages the scores." It ignores scores and uses only ranks.
+- "Hybrid always beats dense." Measure it per query type. It can regress on some query types unless you weight or route.
+- "Larger k gives the top result more weight." Larger k flattens the curve, so the top result counts for less.
+- "Fuse the top 5 from each." Fusion needs depth. A document missing from a leg's list gets nothing from that leg.
 
 ## Takeaway
 
-Hybrid search brings complementary candidates together. The combined ranking still needs evaluation against the questions your product receives.
+Run BM25 and dense retrieval in parallel, fuse with RRF(d) = Σ 1/(60 + rank), and hand the fused top 50 to a reranker. Switch to tuned score fusion only when labeled data shows it wins.
 
 ## Further reading
 
+- [Cormack, Clarke and Buettcher, Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods (SIGIR 2009)](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf)
 - [Elastic hybrid search guide](https://www.elastic.co/docs/solutions/search/hybrid-search)

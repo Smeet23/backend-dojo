@@ -1,35 +1,128 @@
 ## Find the right policy for the right customer
 
-A customer uses version 3 of your app in English. The two most similar passages describe the same feature, but one is an old version 1 policy and the other is a partner-only guide. The result can be close in meaning and still be ineligible for this request.
+A customer uses version 3 of your app in English. The two most similar passages describe the same feature. One is an archived version 1 policy, and the other is a partner-only guide. A passage can be close in meaning and still be ineligible for this request.
 
 ## What it means
 
-**Metadata** is structured information attached to a passage. Common fields include locale, product version, source status, and the organization that owns it. A **metadata filter** restricts which records can appear in search results. Similarity then helps rank the eligible candidates.
+**Metadata** is structured data stored next to each vector: tenant, locale, product version, status, access groups, dates. A **metadata filter** restricts which records may appear in results. Similarity then ranks only the eligible records.
 
-Some engines apply constraints while searching. Others can filter the candidates found by an approximate index and return fewer hits if many candidates get removed. Read the engine’s behavior and measure final result counts and relevance for selective filters.
+There are three ways an engine can combine a filter with an approximate index:
+
+- **Pre-filtering.** Find the eligible records first, then search only those. It is always correct. With an ANN index it either means an exact scan of the subset, or an index that can't use the graph.
+- **Post-filtering.** Run the ANN search for some candidates, then drop the ineligible ones. It is cheap, but it can return fewer than k results, or none.
+- **Filter-aware traversal** (also called in-graph or in-algorithm filtering). The engine checks the filter while it walks the index, so it keeps searching until it has k eligible results. Qdrant and Weaviate filter inside the HNSW walk. pgvector 0.8+ gets a similar effect with iterative scans, which keep scanning the index until enough rows pass the filter.
+
+Eligibility and relevance are separate questions. Filters decide what may be used. Similarity decides the order.
 
 ## Example
 
-A workspace admin asks “How do I replace an expired export link?” The application knows which workspace and version the person is using.
+A workspace admin asks "How do I replace an expired export link?" The application knows the requester's workspace, product version and access groups.
 
-| Candidate | Metadata | What to do |
+| Candidate | Metadata | Decision |
 | --- | --- | --- |
-| Export links for version 3 | Current, English, public | Eligible |
-| Export links for version 1 | Archived, English, public | Exclude from current-policy search |
-| Partner export operations | Current, English, partner-only | Exclude for a requester without access |
+| Export links for version 3 | current, en, public | Eligible |
+| Export links for version 1 | archived, en, public | Excluded by the version filter |
+| Partner export operations | current, en, partner-only | Excluded: requester lacks access |
 
-The first result can rank well among the permitted records. The model should only receive evidence the requester can access. Use the authenticated identity and trusted application rules to establish access before passing any passage to the model.
+Now the same query in pgvector, with an HNSW index and a filter:
 
-## Where it shows up
+```text
+SELECT id FROM chunks
+WHERE workspace_id = $1 AND version = 3
+ORDER BY embedding <=> $2
+LIMIT 10;
+```
 
-Filter by language and version when different answers apply to different products or customers. Use validated document permissions when evidence is private. Keep filter fields consistent during ingestion so a new document is searchable by the same rules.
+By default the HNSW scan produces `hnsw.ef_search` = 40 candidates, and then the `WHERE` clause runs. If 10% of rows match, you get about 40 × 0.10 = 4 rows on average, not 10. That is post-filter under-fill. The fix is pgvector 0.8's `SET hnsw.iterative_scan = relaxed_order` (keep scanning until enough rows match), a higher `ef_search`, or a partial or partitioned index per tenant.
 
-If good results disappear after adding a filter, inspect the stored metadata and rerun the query against an exact, filtered baseline. The issue could be a bad label or the engine’s handling of narrow filters.
+## Interview answer
+
+"Filters decide eligibility and similarity decides order. Engines do it three ways. Pre-filtering searches only matching records; it is correct but turns into an exact scan. Post-filtering takes ANN candidates and drops non-matches; it is cheap but under-fills top-k when the filter is selective. Filter-aware traversal checks the filter during the graph walk. Selectivity drives the choice. For broad filters, filter-aware HNSW works. For very selective filters, the good engines switch to brute force over the matching subset, because scanning 5,000 vectors exactly is faster and more accurate than walking a graph full of ineligible nodes. Access control is a hard filter that comes from the authenticated identity. It must also cover caches and summaries, not only the vector query."
+
+## Under the hood
+
+**Why post-filtering under-fills.** Let `s` be the filter's selectivity (the fraction of rows that match) and `C` the number of ANN candidates.
+
+```text
+expected eligible results ≈ C × s      (if the filter is independent of similarity)
+candidates needed for k results ≈ k / s
+```
+
+- With `C` = 40 and `s` = 0.10, you expect 4 results.
+- To fill k = 10 at `s` = 0.01, you need about 1,000 candidates.
+- If the filter correlates with the query (another tenant's documents are all very similar), it can be far worse.
+
+**Why filter-aware HNSW breaks down at low selectivity.** The graph was built over all vectors. When only 1% of nodes are eligible, the walk spends most of its distance computations on ineligible nodes. The eligible nodes may not even be connected to each other through eligible paths. Recall drops and latency rises together. Engines respond in two ways:
+
+- **Add edges.** Qdrant can build extra links for indexed payload values.
+- **Switch strategy.** Each engine estimates the filter's cardinality. Below a threshold, it uses a payload or B-tree index to fetch the matching ids and scores them exactly.
+
+**Exact search over a small subset is cheap.** Scoring 10,000 vectors of 768 dims takes about 7.7M multiply-adds, which is single-digit milliseconds on one core. So a filter that matches 10k rows should be a brute-force scan, and its recall is 1.0.
+
+**Multi-tenancy designs:**
+
+| Design | Isolation | Cost |
+| --- | --- | --- |
+| Collection (or index) per tenant | Strong; easy per-tenant delete | One index per tenant: memory, file handles and build overhead multiply. Thousands of small indexes is a known pain point |
+| Shared index + `tenant_id` filter | Logical only; one bug leaks data | Noisy neighbors share capacity; small tenants hit the selective-filter problem |
+| Postgres row-level security (RLS) | Enforced by the database on every query | Policies act like a `WHERE` clause, so ANN under-fill still applies. Table owners and `BYPASSRLS` roles skip policies unless `FORCE ROW LEVEL SECURITY` is set |
+
+A common hybrid: one shared index for the long tail of small tenants (with a tenant-aware payload index), and dedicated collections, partitions or partial indexes for the largest tenants.
+
+## Numbers to know
+
+- pgvector `hnsw.ef_search` = 40 by default. A 10%-selective filter leaves about 4 of 40 candidates.
+- Candidates needed ≈ k / selectivity. At 1% selectivity, k = 10 needs about 1,000.
+- Exact scan cost ≈ matching rows × dims multiply-adds. 10k × 768 ≈ 7.7M, which takes milliseconds.
+- pgvector 0.8.0 added iterative index scans: `hnsw.iterative_scan = strict_order | relaxed_order`.
+- Index per tenant: at 10,000 tenants you run 10,000 HNSW graphs, each with its own build and memory overhead.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Pre-filter + exact scan | Recall 1.0, simple | Linear in matching rows | Filter matches up to tens of thousands of rows |
+| Post-filter | Fast, works with any index | Under-fills top-k; silently loses recall | Broad filters (matching more than ~50% of rows) only |
+| Filter-aware traversal | Fills k at moderate selectivity | Degrades at very low selectivity; engine-specific | Most production filters |
+| Partition / index per value | Each search is unfiltered and fast | Index count, rebalancing, cross-partition queries | A few large tenants or hard isolation needs |
+
+## Failure modes
+
+- **Under-filled results.** `LIMIT 10` returns 3 rows, or the right passage never appears for small tenants. Notice it by logging the result count per query. Fix it with iterative scans, a larger candidate pool, or exact search for selective filters.
+- **Recall cliff on rare filter values.** Filtered queries score lower recall@k than unfiltered ones. Compare filtered ANN against a filtered exact baseline.
+- **Missing or inconsistent metadata.** A document without a `version` field vanishes from version-filtered search. Validate metadata at ingestion and alert on nulls.
+- **Access leaks outside the vector query.**
+  - A semantic or answer cache keyed only on the query text serves tenant A's answer to tenant B.
+  - Pre-computed summaries, or GraphRAG community summaries, mix documents from several tenants.
+  - Logs and traces store retrieved private text.
+
+  Include the tenant and permission scope in every cache key. Build summaries per access scope.
+- **Stale permissions.** A user loses access, but the permission copied into the index updates hours later. Re-check permissions at query time against the source of truth for sensitive data.
+- **Trusting client input.** A `workspace_id` taken from the request body lets a user query another workspace. Derive the scope from the authenticated session.
+
+## Likely follow-ups
+
+**A filter matches 0.5% of 20M vectors. What do you do?** That is about 100k vectors, so the graph walk will struggle. Use the engine's filter-aware mode with a payload index, or partition by that field. If it matches a few thousand, scan them exactly.
+
+**Collection per tenant or shared index for 50,000 tenants?** Use a shared index with a tenant filter and a tenant-aware payload index for the long tail. 50,000 separate HNSW graphs waste memory and operations. Move the few largest tenants to their own collections or partitions so they don't dominate the shared graph.
+
+**Is RLS enough for access control in pgvector?** RLS enforces the rows, which is good defense in depth. But it acts like a `WHERE` clause after the index scan, so it can under-fill results, and the table owner bypasses it unless you force it. It also does not protect caches, summaries or logs built outside the database.
+
+**How do you test filtering correctness?** Run each filtered query through ANN and through exact search with the same filter. Compare recall@k and result counts, bucketed by filter selectivity.
+
+## Common wrong answers
+
+- "Filter the LLM's answer afterwards." Once private text reaches the prompt, it has leaked. Filter before retrieval output reaches the model.
+- "Post-filtering is fine, just ask for k." You get k candidates, then lose most of them to the filter.
+- "Filtered HNSW is always faster than a scan." At very low selectivity an exact scan of the subset is faster and has perfect recall.
+- "Let the model decide what the user may see." Access decisions come from authenticated identity and application rules, never from the model.
 
 ## Takeaway
 
-Eligibility and relevance answer different questions. Enforce which passages may be used, then rank the ones that qualify.
+Filters decide eligibility, similarity decides order. Know which filtering strategy your engine uses, size it by selectivity, and enforce access scope in the index, the cache and every derived artifact.
 
 ## Further reading
 
 - [Qdrant filtering](https://qdrant.tech/documentation/search/filtering/)
+- [pgvector: filtering and iterative index scans](https://github.com/pgvector/pgvector#filtering)
+- [PostgreSQL row security policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)

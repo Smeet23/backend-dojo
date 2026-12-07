@@ -1,37 +1,136 @@
 import { LgSupportCheck } from "@/components/widgets/LgSupportCheck";
 
+A citation is only useful if a reader can open it and find the specific claim. This lesson covers how citations are produced, how to check them in code, and how to measure them.
+
 ## Give the reader a way to verify the answer
 
-Your assistant says “Export links expire after 24 hours. Only admins can generate a replacement.” It links to a general exports page. The page mentions the 24-hour limit but says nothing about who can renew. A helpful citation should let the reader check the specific claim.
+Your assistant says "Export links expire after 24 hours. Only admins can generate a replacement." It cites a general exports page. That page states the 24-hour limit but says nothing about who can renew. The citation looks grounded, but it only supports half the answer.
 
 ## What it means
 
-A **citation** connects a claim to a source passage. A RAG system can carry reference IDs with retrieved chunks, ask the answer model to use those IDs, and turn them into links to the original sections. Include enough location information to help a reader find the evidence, such as the heading, page, or stable section anchor.
+A **citation** links one claim in the answer to the source passage that supports it. The model receives retrieved passages with stable IDs. It writes the answer and tags each claim with the IDs it relied on. Application code then resolves those IDs to links with a document, section and version.
 
-Check the reference at two levels. First confirm the ID corresponds to an eligible passage actually supplied to the model. Then check whether that passage supports the claim. A real source about the right topic can leave the decisive detail unstated.
+A citation has to pass two separate checks:
+
+1. **Validity.** The ID refers to a passage that was actually supplied for this request. This is a set-membership test in code.
+2. **Support.** The cited passage entails the claim. A passage about the right topic can still leave the decisive detail unstated.
+
+Citation quality is one slice of **faithfulness**: whether every claim in the answer is backed by the context. Lesson 23, Evaluating RAG answers, covers faithfulness scoring in depth.
 
 ## Example
 
-| Claim | Supporting passage |
-| --- | --- |
-| Export links expire after 24 hours. | Export reports § Expired links |
-| Workspace admins can generate a replacement. | Export reports § Permissions |
-| Members can renew expired links. | No supplied passage supports this claim |
+| Claim | Cited passage | Valid ID? | Entailed? |
+| --- | --- | --- | --- |
+| Export links expire after 24 hours. | [S1] Export reports, Expired links | Yes | Yes |
+| Workspace admins can generate a replacement. | [S2] Export reports, Permissions | Yes | Yes |
+| Members can renew expired links. | [S1] Export reports, Expired links | Yes | No |
+| Links can be extended to 7 days. | [S4] | No, only S1 to S3 were supplied | Not checked |
 
-A grounded reply would cite the expired-links and permissions sections alongside their respective claims. If the permissions section was absent, the assistant could give the expiry time and say it could not verify who can renew.
+Row 3 is the dangerous case: a real ID, a relevant page, and no support. Row 4 is caught by a cheap ID check. The right reply keeps rows 1 and 2 and says the documents do not establish that members can renew.
 
-Try the leave-policy example below. Pick an answer that contains both supported and unsupported statements and inspect which source lines actually support each claim.
+The widget below uses a leave-policy context with three passages, C1 to C3. Pick an answer that mixes supported and unsupported statements and see which claims have a source line behind them.
 
 <LgSupportCheck />
 
-## Where it shows up
+## Interview answer
 
-Use citations in help assistants, policy search, and document Q&A. Pass stable IDs along with the evidence and resolve them in application code against the supplied passages. Preserve document versions where policies change. Sample real answers and check that the cited passages support their statements.
+I number the retrieved passages in the prompt and ask for structured output: a list of claims, each with source IDs and a short quoted span. In code I reject any ID that was not in the supplied set and check that the quote is really in that passage. Then I run a per-claim entailment check with an NLI model or an LLM judge, and I drop or flag claims that are not supported. If nothing supported remains, the assistant abstains. I measure citation recall and precision as in ALCE, and I track faithfulness alongside them.
+
+## Under the hood
+
+**Producing citations.** There are three common mechanisms.
+
+- **Numbered source blocks.** Each passage goes in the prompt as `[S3] title, section, version: text`. The model writes inline markers like `[S3]`. This is simple, but markers are free text and the model can invent IDs.
+- **Structured output.** The model returns JSON such as `claims: [{text, source_ids, quote}]`. Code can validate it field by field. A required quote makes support easier to check: it must be an exact substring of the cited passage.
+- **Provider citation APIs.** Some APIs (for example Anthropic's Citations feature, Cohere's chat with documents, and Gemini grounding metadata) return citations as structured spans tied to supplied documents. The cited text points into a document you supplied. It still does not prove the claim follows from it. Feature details change; check the provider docs as of 2025–2026.
+
+**Post-hoc attribution** is the fourth option. Generate the answer first, then match each sentence to the passage that best entails it. It is useful when you cannot change the generation prompt.
+
+**Checking support.** Split the answer into atomic claims, then test each claim against its cited passages.
+
+```text
+supported(claim) = NLI(premise = concat(cited passages), hypothesis = claim) == "entailment"
+```
+
+- **premise**: the text of every passage cited for that claim, joined.
+- **hypothesis**: the claim.
+- **NLI**: a natural language inference model, or an LLM judge prompted to answer entailed / not entailed.
+
+**ALCE metrics** (Gao et al., 2023) score citations per statement.
+
+```text
+citation recall    = (statements whose cited passages, together, entail them) / (all statements)
+citation precision = (citations that are not irrelevant) / (all citations)
+
+a citation c on statement s is irrelevant if:
+  c alone does not entail s, AND
+  the other citations on s still entail s without c
+```
+
+- A statement with no citation counts as not recalled.
+- Precision penalizes padding: citing five passages when one does the work.
+- Recall penalizes unsupported or uncited statements.
+
+ALCE used a T5-11B NLI model (TRUE) as the judge. Smaller cross-encoder NLI models are cheaper but weaker on long premises and numbers.
+
+**Abstaining.** Decide per claim. Keep supported claims, remove unsupported ones, and say what the sources do not establish. If no claim survives, reply that the documents do not answer the question. Never move an unsupported claim to a different citation to make it pass.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| ALCE finding on ELI5 | Even the best models lacked complete citation support about 50% of the time |
+| Generative search engines audit (Liu et al., 2023) | 51.5% of sentences fully supported by their citations; 74.5% of citations supported their sentence |
+| Cost of an ID validity check | Microseconds: a set lookup in code, run it on every answer |
+| Cost of an LLM-judge entailment check | One extra LLM call per claim, or one call per answer if you batch claims |
+| Claims per typical support answer | 3 to 8, so batch the checks |
+| Worked example | 12 citations, 3 irrelevant: citation precision = 9 / 12 = 75% |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Inline numbered markers | Simplest; works with any model | Invented or misplaced IDs; hard to parse claim boundaries | Prototypes, low-risk FAQ bots |
+| Structured claims with quotes | Code can validate IDs and quote substrings | More output tokens; schema adherence to maintain | Most production RAG |
+| Provider citation API | Spans tie to supplied documents; less parsing code | Provider lock-in; still needs an entailment check | You already use that provider |
+| Post-hoc attribution | No prompt change; works on existing answers | Extra retrieval or NLI pass; may attach a weak source | Retrofitting citations onto a legacy system |
+| Per-claim NLI or judge check | Catches relevant-but-unsupporting citations | Latency and cost per claim; judge errors | Regulated, legal, medical, policy answers |
+
+## Failure modes
+
+- **Invented IDs.** The model cites `[S7]` when only five passages were sent. Symptom: broken or wrong links. Fix: validate against the supplied set and fail closed.
+- **Topical citations.** The cited page is about the right feature but does not state the claim. Symptom: ID validity is 100% but user complaints mention "the link doesn't say that". Fix: per-claim entailment check; sample and audit.
+- **Paragraph-level citations.** One marker at the end of a paragraph covers three claims. Symptom: citation recall looks fine when checked per paragraph and drops when checked per claim. Fix: one claim per sentence, citations per sentence.
+- **Citation padding.** Every sentence cites every passage. Symptom: low citation precision. Fix: penalize irrelevant citations; ask for the minimal set.
+- **Stale versions.** The citation points to a page that has since changed. Symptom: the quote is no longer on the page. Fix: store document version or content hash with each chunk and link to that version.
+- **Chunk-to-source drift.** The chunk was cleaned or prefixed (see lesson 13, Contextual retrieval) so the quote does not match the original. Fix: keep offsets into the original document.
+
+## Likely follow-ups
+
+**How do you stop the model from citing a source that was not retrieved?**
+Pass only stable IDs for the supplied passages and validate every output ID against that set in code. Reject or regenerate on a miss. Structured output or a provider citation API makes this check trivial.
+
+**What is the difference between citation recall and retrieval recall?**
+Retrieval recall (lesson 19) asks whether the relevant passages reached the prompt. Citation recall asks whether each statement in the answer is entailed by the passages it cites. You can have perfect retrieval recall and poor citation recall if the model writes claims the context does not support.
+
+**How do you check support cheaply at scale?**
+Run the ID and quote-substring checks on every answer, since they are free. Run an NLI model or a batched LLM judge on every answer in high-risk domains, or on a sample elsewhere. Calibrate the judge against a few hundred human-labeled claim and passage pairs.
+
+**What should the assistant do when only part of the answer is supported?**
+Return the supported part with its citations and name the gap. For example, "The policy says links expire after 24 hours. It does not say who can renew them." That is better than a full refusal and better than a confident guess.
+
+## Common wrong answers
+
+- "The citation points to a real document, so the claim is grounded." Validity is not support. Check entailment per claim.
+- "Cite the whole document." The reader cannot find the claim. Cite a section, page or span, with a version.
+- "Ask the model to only cite real sources." Prompting reduces invented IDs but does not prevent them. Validate in code.
+- "Citations prove the answer is correct." They prove traceability. If the source itself is wrong or outdated, the cited answer is wrong too.
 
 ## Takeaway
 
-A citation is useful when a reader can open the source and verify the specific claim it belongs to.
+Treat citations as claims that need checking: validate the ID in code, then check that the passage entails the claim. Measure citation recall and precision, and abstain on what the sources do not support.
 
 ## Further reading
 
-- [LlamaIndex CitationQueryEngine notebook](https://developers.llamaindex.ai/python/examples/query_engine/citation_query_engine/)
+- [Gao et al., 2023: Enabling Large Language Models to Generate Text with Citations (ALCE)](https://arxiv.org/abs/2305.14627)
+- [Liu et al., 2023: Evaluating Verifiability in Generative Search Engines](https://arxiv.org/abs/2304.09848)

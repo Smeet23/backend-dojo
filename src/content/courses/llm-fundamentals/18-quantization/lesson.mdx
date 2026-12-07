@@ -1,36 +1,114 @@
 ## Fit a model on a smaller machine
 
-You want a local assistant to run on a machine with limited memory. The model fits on disk, but loading its weights and making a request puts too much pressure on available memory. A quantized copy stores the weights with fewer bits.
+You want a local assistant on a 16 GB GPU. The 7B model needs 14 GB for its weights in fp16, which leaves almost nothing for the KV cache. A 4-bit copy needs about 4 GB and also generates tokens faster. This lesson explains both effects and when the second one disappears.
 
 ## What it means
 
-**Quantization** represents numerical values using a smaller set of possible values. Many original numbers are mapped to nearby representable values. Formats can store additional information, such as scale factors, to approximate the original numbers during computation.
+**Quantization** stores numbers with fewer bits by mapping each value to the nearest point on a coarse grid. A **scale** (and sometimes a **zero point**) maps grid points back to real values. Weight quantization shrinks the model. Activation quantization lets the matmul itself run in low precision. KV cache quantization shrinks per-request memory.
 
-Think of rounding prices to the nearest dollar. The numbers are cheaper to write in a simpler format, and fine differences can disappear. Model quantization uses numerical formats designed for the model, but the same precision trade-off is useful to keep in mind.
+The model keeps the same architecture and the same number of weights. Each weight just uses fewer bits, and some precision is lost.
 
 ## Example
 
-Consider one billion weights. Ignore metadata and all other memory for this calculation.
+Weights only, for a 7B model. Everything else (KV cache, activations, runtime) comes on top.
 
-| Weight format | Raw storage |
-| --- | ---: |
-| 16 bits per weight | About 2 GB |
-| 8 bits per weight | About 1 GB |
-| 4 bits per weight | About 0.5 GB |
+| Format | Bits per weight | 7B weights |
+| --- | ---: | ---: |
+| fp32 | 32 | 28 GB |
+| fp16 / bf16 | 16 | 14 GB |
+| int8 / FP8 | 8 | 7 GB |
+| 4-bit, group size 128 (GPTQ / AWQ) | ≈ 4.1–4.25 | ≈ 3.6–3.7 GB |
+| GGUF Q4_0 (blocks of 32, fp16 scale) | 4.5 | ≈ 3.9 GB |
 
-The 4-bit copy still has one billion weights. Each weight uses a smaller representation. Actual memory will also include format metadata, model execution state, and the KV cache for active requests.
+Real 4-bit files land around 3.5–4 GB for 7B because of scales, zero points and layers kept in higher precision, such as embeddings.
 
-## Where it shows up
+## Interview answer
 
-Try quantization when you want a model to fit on a laptop, use a smaller GPU, or serve more work within a memory budget. Measure accuracy, memory, and latency on the machine you plan to use. A smaller format can speed some deployments when the runtime and hardware support it well. If the system spends time converting low-bit values, the performance result can differ.
+Quantization maps weights, and optionally activations and the KV cache, to low-bit integers or floats with q = round(x / s) + z. The usual production choices are weight-only 4-bit (W4A16) with GPTQ or AWQ, or W8A8 / FP8 on Hopper-class GPUs. Weight-only 4-bit cuts a 7B model from 14 GB to about 4 GB. It also speeds up decode, because batch-1 decode is memory-bandwidth-bound and reads every weight per token. It does not speed up prefill, which is compute-bound, because weights are dequantized back to fp16 before the matmul. For compute-bound workloads you need W8A8 or FP8, where the tensor cores run in low precision. The hard part is outliers: a few activation channels are up to about 20× larger than the rest. Per-group scales, AWQ's salient-channel scaling or LLM.int8's mixed precision handle them.
 
-Keep a few test cases where small differences matter, such as extracting exact product codes or choosing between similar support categories.
+## Under the hood
+
+```text
+Affine (asymmetric) quantization, b bits:
+  s = (x_max − x_min) / (2^b − 1)
+  z = round(−x_min / s)
+  q = clamp(round(x / s) + z, 0, 2^b − 1)
+  x̂ = s · (q − z)
+
+Symmetric quantization (z = 0), signed int8:
+  s = max|x| / 127
+  q = clamp(round(x / s), −127, 127)
+
+Decode time floor at batch 1 (memory-bound):
+  time per token ≈ weight bytes / memory bandwidth
+```
+
+- **s, z.** The scale s is the step size of the grid. The zero point z shifts the grid so a lopsided range (for example, after ReLU) uses all codes. Symmetric quantization drops z, which is simpler and faster. It is the common choice for weights.
+- **Granularity.** One scale per tensor is cheapest but lets one outlier stretch the grid for everything. Per-channel scales (one per output row) are standard for int8 weights. Per-group scales (for example, 128 weights per group) are standard for 4-bit. An fp16 scale per 128 weights adds 16 / 128 = 0.125 bits per weight.
+- **Outliers.** LLM.int8 (Dettmers et al., 2022) found that, from about 6.7B parameters, a few hidden dimensions carry activation values far larger than the rest. Naive int8 activation quantization then breaks. LLM.int8 keeps those dimensions in fp16. SmoothQuant moves the difficulty from activations into weights with per-channel scaling, so W8A8 works. AWQ protects the about 1% of weight channels that see large activations.
+- **PTQ vs QAT.** Post-training quantization (PTQ) quantizes a trained model with a small calibration set, in minutes to hours. GPTQ, AWQ and llama.cpp quants are PTQ. Quantization-aware training (QAT) simulates rounding during training so the model learns to tolerate it. QAT is better at 4 bits and below, but needs a training run.
+- **GPTQ, AWQ, GGUF.** GPTQ quantizes one layer at a time, using approximate second-order information to correct remaining weights for each rounding error. AWQ scales salient channels before rounding and needs no backpropagation. GGUF is llama.cpp's file format with its own block quant types (Q4_0, Q4_K_M, Q8_0), aimed at CPUs and Apple silicon.
+- **Why decode speeds up but prefill does not.** In decode at small batch, each new token multiplies a single vector by every weight matrix. The GPU spends its time reading weights from memory, not doing math. Four times fewer weight bytes means up to about four times less time. Prefill multiplies the whole prompt at once, so it is limited by FLOPs. W4A16 kernels dequantize to fp16 and do the same fp16 FLOPs, so prefill gains nothing and can even slow down. As decode batch size grows, decode also becomes compute-bound and the W4A16 gain shrinks. See lesson 5 (KV cache) for the prefill and decode split.
+- **W4A16 vs W8A8 vs FP8.** W4A16 stores 4-bit weights and computes in fp16: best for memory and small-batch latency. W8A8 (int8) runs int8 tensor-core matmuls: about 2× fp16 peak FLOPs, so good for high-throughput serving. FP8 (E4M3 for weights and activations) on H100-class GPUs gives the same 2× with less accuracy loss than int8 and usually needs little calibration.
+- **KV cache quantization.** Storing K and V in FP8 or int8 halves KV memory versus fp16. That doubles the number of tokens or concurrent sequences that fit. Precision loss shows up first on long-context retrieval tasks.
+
+## Numbers to know
+
+- **7B weights:** 14 GB fp16, 7 GB int8, ≈ 3.5 GB raw 4-bit, ≈ 3.5–4 GB as a real 4-bit file.
+- **Rule of thumb:** weight GB ≈ params in billions × bits / 8. A 70B model is 140 GB fp16 and ≈ 35–40 GB at 4-bit.
+- **Decode floor, 7B fp16 on a GPU with 2 TB/s:** 14 GB / 2,000 GB/s = 7 ms per token, at most about 140 tokens/s at batch 1. At 4-bit: ≈ 1.75 ms, about 570 tokens/s.
+- **Group size:** 128 is the common default for GPTQ and AWQ. Smaller groups improve accuracy and cost more scale bits.
+- **Quality:** 8-bit weights are typically near-lossless. Good 4-bit methods usually lose a little. At 3 bits and below, losses grow sharply, especially on smaller models.
+- **LLM.int8 outliers:** emerge at about 6.7B parameters and above.
+- **FP8 and int8 tensor cores:** about 2× the peak FLOPs of fp16/bf16 on H100.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| W4A16 (GPTQ / AWQ) | ≈ 4× smaller weights; fastest small-batch decode | No prefill speedup; small accuracy loss; gains fade at large batch | Local or low-concurrency serving; memory-limited GPUs |
+| W8A8 int8 (SmoothQuant) | 2× smaller; int8 tensor-core FLOPs speed prefill and big batches | Needs outlier handling and calibration | High-throughput serving on GPUs with int8 tensor cores |
+| FP8 (W8A8) | 2× smaller and ≈ 2× FLOPs with minimal accuracy loss | Needs H100/Ada-class or newer hardware | Production serving on modern GPUs |
+| GGUF k-quants | Runs on CPU and Apple silicon; many size options | Slower than GPU kernels; llama.cpp ecosystem | Laptops, edge, desktop apps |
+| KV cache FP8/int8 | 2× more tokens or sequences in memory | Some long-context accuracy loss | KV memory limits batch size or context length |
+| QAT | Best low-bit quality | Needs a training run | Shipping at 4 bits or below at scale |
+
+## Failure modes
+
+- **Fluent but wrong on exact details.** Perplexity looks fine, but numbers, codes and rare entities drift. Benchmarks on general chat miss it. Notice it with a task eval that includes exact-match cases such as product codes and arithmetic.
+- **4-bit is slower than fp16.** This happens on large-batch or prefill-heavy workloads, or with a kernel that does not support the format well. Notice it by benchmarking TTFT and tokens/s at your real concurrency, not batch 1.
+- **Calibration mismatch.** GPTQ or AWQ calibrated on generic web text degrades on your domain, such as code or another language. Recalibrate on in-domain samples.
+- **Outlier blow-up in naive int8 activations.** Output quality collapses on large models. Use LLM.int8, SmoothQuant or FP8 instead of per-tensor int8.
+- **Long-context degradation with a quantized KV cache.** Needle-style retrieval fails at long lengths while short prompts look fine. Test at your maximum context.
+- **Memory plan ignores the KV cache.** Weights fit, but concurrent long requests run out of memory. Budget weights + KV + activations.
+
+## Likely follow-ups
+
+**Why does weight-only quantization speed up decode but not prefill?**
+Decode at small batch reads every weight for each token and does very little math per byte, so it is memory-bandwidth-bound. Fewer bytes means proportionally less time. Prefill processes many tokens per weight read, so it is compute-bound, and W4A16 still computes in fp16.
+
+**Per-tensor, per-channel or per-group?**
+Per-tensor uses one scale and suffers most from outliers. Per-channel is standard for int8 weights. Per-group, such as 128 weights per scale, is standard for 4-bit, at about 0.125 extra bits per weight for an fp16 scale.
+
+**GPTQ or AWQ?**
+Both are 4-bit, weight-only PTQ methods with similar quality. GPTQ uses second-order error correction layer by layer. AWQ scales salient channels and is simpler and faster to run. Pick based on kernel support in your serving stack, then check quality on your task.
+
+**When would you use QAT?**
+When PTQ loses too much quality, typically at 4 bits or below on smaller models, and you are shipping to many devices. QAT costs a training run but lets the model adapt to rounding.
+
+## Common wrong answers
+
+- "4-bit makes everything 4× faster." Only memory-bound phases speed up. Prefill and large-batch decode stay compute-bound under W4A16.
+- "Quantization removes weights or layers." It keeps every weight and lowers the precision of each. Removing weights is pruning, and training a smaller model is distillation (lesson 19).
+- "Use one scale per tensor for simplicity." A single outlier then wastes most of the grid. Per-channel or per-group scales are standard.
+- "The model fits, so we are done." The KV cache and activations still need memory, and quality must be checked on the actual task.
 
 ## Takeaway
 
-Quantization trades numerical precision for a smaller representation. Check model quality and real resource use together.
+q = round(x / s) + z with fine-grained scales shrinks weights about 4× at 4 bits. That speeds memory-bound decode, while compute-bound prefill needs W8A8 or FP8 to get faster.
 
 ## Further reading
 
-- [DeepLearning.AI quantization short course](https://www.deeplearning.ai/courses/quantization-fundamentals)
-- [Hugging Face bitsandbytes guide](https://huggingface.co/docs/transformers/main/en/quantization/bitsandbytes)
+- [LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale (Dettmers et al., 2022)](https://arxiv.org/abs/2208.07339)
+- [GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers (Frantar et al., 2022)](https://arxiv.org/abs/2210.17323)
+- [AWQ: Activation-aware Weight Quantization (Lin et al., 2023)](https://arxiv.org/abs/2306.00978)

@@ -1,35 +1,143 @@
 import { EvRetrievalMetricsLab } from "@/components/widgets/EvRetrievalMetricsLab";
 
+Retrieval is the first thing to measure in a RAG system, because the generator cannot use evidence it never sees. Recall@k is the standard metric. Most of the work is building the labeled set it runs on.
+
 ## Did the search find the evidence it needed?
 
-You label four passages as useful for “How do I download more than one report?” The search sends its top five passages to the answer model, but only two of the four useful passages appear. You want to measure that coverage consistently.
+You label four passages as useful for "How do I download more than one report?" The search sends its top five passages to the answer model, and only two of the four are there. You want a number that captures that gap, comparable across chunking, embedding and index changes.
 
 ## What it means
 
-**Recall@k** is the fraction of all known relevant results that appear in the first **k** positions. To compute it, divide the number of relevant results in the top k by the total number labeled relevant for the query. Compare systems using the same queries, relevance labels, and cutoff.
+**Recall@k** is the fraction of all relevant passages for a query that appear in the top k results. **Precision@k** is the fraction of the top k that is relevant. **Hit rate@k** is 1 if at least one relevant passage is in the top k, else 0.
 
-**Precision@k** answers a related question. It divides the number of relevant results in the top k by k when the results contain k positions. That tells you how much of the returned list is useful.
+Each is computed per query and then averaged across the query set.
+
+Hit rate and recall are often confused. Many RAG tools and blog posts report hit rate and call it recall. The two are equal only when each query has exactly one relevant passage. For questions that need three passages, a hit rate of 100% can sit next to a recall of 33%.
 
 ## Example
 
-For one question, two of the four labeled relevant passages are in the top five. Recall@5 is **2 ÷ 4 = 50%**. Precision@5 is **2 ÷ 5 = 40%**.
+For one query, two of the four relevant passages are in the top five:
 
-If increasing the cutoff to ten brings a third relevant passage into view, Recall@10 becomes **3 ÷ 4 = 75%**. The answer model now has access to more evidence, and you should also inspect how much extra text the larger list contains.
+- Recall@5 = 2 / 4 = 50%
+- Precision@5 = 2 / 5 = 40%
+- Hit rate@5 = 1, because at least one relevant passage was found
 
-In the lab, change **k** and the count of relevant passages the retriever never finds. Watch the recall numerator and denominator change independently.
+If k = 10 brings in a third relevant passage, Recall@10 = 3 / 4 = 75%. The answer model gets more evidence, along with five more passages of text to read.
+
+Across three queries:
+
+| Query | Relevant | Found in top 5 | Recall@5 | Hit@5 |
+| --- | ---: | ---: | ---: | ---: |
+| Q1 | 2 | 1 | 0.50 | 1 |
+| Q2 | 4 | 3 | 0.75 | 1 |
+| Q3 | 1 | 0 | 0.00 | 0 |
+| Mean | | | 0.42 | 0.67 |
+
+The lab shows one query about bringing a friend to the pool. Grades run from 0 to 3, and grade 2 or higher counts as relevant. Change k, and change how many relevant chunks the retriever missed entirely. Missed chunks raise the recall denominator without appearing in the list.
 
 <EvRetrievalMetricsLab />
 
-## Where it shows up
+## Interview answer
 
-Use Recall@k to test chunking, embedding models, query rewrites, and approximate indexes. Choose k for the stage you care about, such as top 20 candidates for reranking or top 5 passages for answer generation. Label evidence against real user questions and state how you handle cases with no labeled relevant passages.
+Recall@k is the share of a query's relevant passages that land in the top k, averaged over queries. I keep it separate from hit rate, which only asks whether any relevant passage showed up. Many tools label hit rate as recall, and that hides failures on multi-passage questions. I measure recall at each stage's cutoff: recall@50 or @100 for the candidates going into the reranker, because the reranker can't recover a miss. After reranking I measure precision and recall at the context size, say 5. The eval set is a few hundred real or synthetic queries with labeled relevant chunks, stratified by query type. Then I check answer quality separately, because perfect recall doesn't mean a correct answer.
 
-Measure evidence coverage separately from the final answer. A model can miss a fact even when the evidence reaches it.
+## Under the hood
+
+```text
+Recall@k(q)    = |Rel(q) ∩ Top_k(q)| / |Rel(q)|
+Precision@k(q) = |Rel(q) ∩ Top_k(q)| / k
+Hit@k(q)       = 1 if |Rel(q) ∩ Top_k(q)| ≥ 1 else 0
+
+Recall@k = (1 / |Q|) × Σ_q Recall@k(q)        # macro-average over queries
+```
+
+- **Rel(q)**: all passages labeled relevant for query q, including ones the retriever never returned.
+- **Top_k(q)**: the first k results.
+- **Q**: the query set. Decide up front how to treat queries with no relevant passage; usually exclude them from recall and score them separately as "should abstain".
+
+**Building the eval set.**
+
+1. **Collect queries.** Real user queries from logs are best. Fill gaps with **synthetic questions**: give an LLM a chunk and ask for questions it answers. The source chunk becomes the label.
+2. **Label.** Synthetic labels are incomplete: other chunks may also answer the question, and they count as misses. Fix this with **pooling**: take the union of the top results from every system you compare, and have humans or a judge label that pool.
+3. **Size.** A few hundred queries. The 95% interval on a mean recall near 0.8 is about ±5.5 points at 200 queries and ±3.9 at 400.
+
+```text
+95% CI half-width ≈ 1.96 × √( p × (1 − p) / n )
+p = 0.8, n = 200  →  1.96 × √(0.16 / 200) ≈ 0.055
+```
+
+4. **Stratify** by query type: exact identifiers (error codes, SKUs), paraphrases, multi-passage questions, and questions the corpus cannot answer. Report recall per stratum. Averages hide a broken bucket.
+
+**Bias to watch.** Synthetic questions reuse the chunk's wording, which inflates keyword and embedding scores compared with real users. An LLM judge used for labels has its own biases, and if the same model family also generates queries and answers, scores tend to look better than they are. Calibrate the judge against a human-labeled sample.
+
+**RAGAS-style context metrics** score the context passed to the generator:
+
+```text
+Context Precision@K = Σ_{k=1..K} (Precision@k × v_k) / (number of relevant items in the top K)
+Context Recall      = (reference-answer claims supported by the retrieved context) / (all reference-answer claims)
+```
+
+- **v_k**: 1 if the item at rank k is relevant, else 0. This rewards placing relevant chunks early.
+- Context recall needs a reference answer instead of chunk labels, which is handy when chunk boundaries keep changing.
+
+Recall@k here is not the same as ANN recall in lesson 6. ANN recall compares an approximate index with exact nearest-neighbor search. Retrieval recall compares results with human relevance labels.
+
+## Numbers to know
+
+| Item | Typical value |
+| --- | --- |
+| Eval set size | A few hundred queries; 200 gives about ±5.5 points at recall 0.8 |
+| Candidate-stage cutoff | Recall@50 to @100 for the reranker input |
+| Context-stage cutoff | Recall@3 to @10, matching the chunks actually sent to the generator |
+| Hit rate vs recall | Equal only when each query has exactly one relevant passage |
+| Worked average | Per-query recall 0.50, 0.75, 0.00 gives macro recall 0.42; hit rate 0.67 |
+| Strata to report | IDs or keywords, paraphrase, multi-passage, unanswerable |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Hit rate@k | Simple; one label per query is enough | Hides multi-passage misses | Single-fact lookups with one gold chunk |
+| Recall@k with chunk labels | Exact, cheap to compute, stage by stage | Needs complete labels; breaks when chunking changes | Tuning retriever, chunker, index |
+| Context recall (RAGAS) | Label once per query as a reference answer; survives re-chunking | Needs an LLM judge per claim; judge noise | Comparing chunking strategies |
+| Synthetic queries | Fast; scales to any corpus | Wording overlap inflates scores; incomplete labels | Bootstrapping before real traffic |
+| Real queries with pooled labels | Matches production | Labeling cost; privacy review | The eval set you trust for launch decisions |
+
+## Failure modes
+
+- **Hit rate reported as recall.** The dashboard says 95% "recall" while multi-part questions miss half their evidence. Check which formula the tool uses.
+- **Incomplete labels.** One gold chunk per synthetic question means a new retriever that finds a different valid chunk is scored as a miss. Fix with pooling.
+- **Wrong cutoff.** Measuring recall@100 while the generator only sees 5 chunks overstates the evidence it gets. Measure at each stage's real k.
+- **Label drift after re-chunking.** Chunk IDs change, so the old labels point at nothing. Store labels as document spans, or use context recall against a reference answer.
+- **Average hides a stratum.** Overall recall is 0.85, but error-code queries are at 0.40 because embeddings blur identifiers (lesson 9 on hybrid search fixes this).
+- **Perfect recall, wrong answer.** The evidence reached the prompt and the generator ignored or misread it. That is a generation problem; see lesson 23 and lesson 24.
+
+## Likely follow-ups
+
+**What cutoff would you measure, and why?**
+One per stage. Use candidate recall at the reranker's input size, such as 50 or 100, because a reranker can only reorder what it receives. Use precision and recall at the final context size, such as 5, because that is what the generator sees.
+
+**How would you build an eval set with no labeled data?**
+Generate questions from sampled chunks with an LLM, filter out vague or trivial ones, and add a set of real queries as soon as you have logs. Pool the top results from every system you compare and label the pool. Stratify by query type and keep a slice of unanswerable questions.
+
+**Recall@5 is 100% but the answer is wrong. What next?**
+Retrieval did its job, so look at generation. Check that the expected fact actually appears in the prompt after context assembly and truncation. Then check whether the model ignored it, contradicted it, or was distracted by other chunks. Measure faithfulness on that slice.
+
+**How many queries do you need?**
+Enough that the difference you care about exceeds the noise. Around 200 to 400 queries gives a 95% interval of roughly ±4 to ±6 points near recall 0.8. Compare systems on the same queries, and use a paired test, because paired differences are less noisy.
+
+## Common wrong answers
+
+- "Recall is the share of queries where we found something." That is hit rate. Recall counts every relevant passage per query.
+- "Higher k is always better." Recall rises with k, but so does noise and token cost in the prompt. Pick k per stage.
+- "Synthetic questions are as good as real ones." They overlap the chunk's wording and have incomplete labels, so they overstate recall.
+- "If retrieval recall is perfect, the RAG system is fine." The generator can still ignore or misread the evidence.
 
 ## Takeaway
 
-Recall@k tells you how much of the known relevant evidence your cutoff captures.
+Recall@k measures how much of the known relevant evidence each stage passes on. Its value depends on a labeled set that is complete, stratified, and large enough to separate real gains from noise.
 
 ## Further reading
 
-- [BEIR evaluation repository](https://github.com/beir-cellar/beir)
+- [BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models](https://arxiv.org/abs/2104.08663)
+- [Es et al., 2023: RAGAS, Automated Evaluation of Retrieval Augmented Generation](https://arxiv.org/abs/2309.15217)

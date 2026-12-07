@@ -1,0 +1,97 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-positional-encodings-and-long-context-score-matrix",
+    lectures: [23],
+    tags: ["positional-encodings-and-long-context"],
+    type: "number",
+    prompt: "Naive attention materializes the full score matrix. For one sequence of 32,768 tokens, one layer with 32 heads, and FP16 scores (2 bytes each), how much memory does that matrix need? Use 1 GiB = 2^30 bytes and answer in whole GiB.",
+    answer: 64,
+    unit: "GiB",
+    explanation: "32,768² = 2^30 scores per head. At 2 bytes that is 2 GiB per head, and 32 heads give 64 GiB. FlashAttention avoids storing this matrix in HBM.",
+    lessonAnchor: "numbers-to-know",
+  },
+  {
+    id: "llmf-positional-encodings-and-long-context-extend-context",
+    lectures: [23],
+    tags: ["positional-encodings-and-long-context"],
+    type: "mcq",
+    prompt: "You have a RoPE model trained at 8k context and need reliable 32k context for contract review. You can afford a short fine-tune but not retraining. Which plan fits best?",
+    answer: "Rescale RoPE with position interpolation or YaRN, then fine-tune briefly on long documents",
+    options: [
+      "Rescale RoPE with position interpolation or YaRN, then fine-tune briefly on long documents",
+      "Set the max context to 32k and rely on RoPE to extrapolate unchanged",
+      "Replace RoPE with learned absolute position embeddings for 32k positions",
+      "Enable FlashAttention, which removes the training-length limit",
+    ],
+    explanation: "Unscaled RoPE meets rotation angles it never saw past 8k and degrades. Interpolation or YaRN keeps angles in the trained range and a short fine-tune adapts the model. FlashAttention saves memory but does not change position handling.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "llmf-positional-encodings-and-long-context-past-limit",
+    lectures: [23],
+    tags: ["positional-encodings-and-long-context"],
+    type: "scenario",
+    prompt: "A teammate edits a Llama-style model's config to raise max_position_embeddings from 4,096 to 16,384 without other changes. Perplexity on test documents is normal for the first 4k tokens, then rises sharply and outputs turn to repetition.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "RoPE positions past 4k produce rotation angles the model never trained on",
+          "The KV cache is too small and is silently dropping tokens",
+          "The tokenizer cannot encode documents longer than 4k tokens",
+        ],
+        answer: "RoPE positions past 4k produce rotation angles the model never trained on",
+      },
+      {
+        label: "Best next step",
+        options: [
+          "Configure RoPE scaling (linear or YaRN) for a 4× factor and run a short long-context fine-tune",
+          "Lower the temperature to stop the repetition",
+          "Switch the attention kernel to FlashAttention",
+        ],
+        answer: "Configure RoPE scaling (linear or YaRN) for a 4× factor and run a short long-context fine-tune",
+      },
+    ],
+    explanation: "Quality collapsing exactly at the old training length points to position extrapolation. RoPE scaling maps the new range onto trained angles, and fine-tuning adapts the model to the new spacing.",
+    lessonAnchor: "failure-modes",
+  },
+  {
+    id: "llmf-positional-encodings-and-long-context-flashattention",
+    lectures: [23],
+    tags: ["positional-encodings-and-long-context"],
+    type: "mcq",
+    prompt: "What does FlashAttention change about attention?",
+    answer: "It computes exact attention in SRAM tiles with an online softmax, so the n × n matrix is never written to HBM",
+    options: [
+      "It computes exact attention in SRAM tiles with an online softmax, so the n × n matrix is never written to HBM",
+      "It approximates attention with a low-rank projection, making compute linear in sequence length",
+      "It restricts each token to a fixed local window, so far tokens are skipped",
+      "It stores the score matrix in INT8 to cut memory four times",
+    ],
+    explanation: "FlashAttention is IO-aware, not approximate. FLOPs stay quadratic, but memory traffic drops and extra memory becomes linear in n. Low-rank, windowed and quantized attention are different techniques.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "llmf-positional-encodings-and-long-context-rope-facts",
+    lectures: [23],
+    tags: ["positional-encodings-and-long-context"],
+    type: "multiple",
+    prompt: "An interviewer asks you to explain RoPE. Which statements are correct?",
+    answers: [
+      "It rotates query and key vectors by an angle proportional to token position",
+      "The query–key dot product depends only on the relative distance between the two tokens",
+      "Different dimension pairs rotate at different frequencies",
+    ],
+    options: [
+      "It rotates query and key vectors by an angle proportional to token position",
+      "The query–key dot product depends only on the relative distance between the two tokens",
+      "Different dimension pairs rotate at different frequencies",
+      "It adds a learned vector to each token embedding before the first layer",
+      "It also rotates the value vectors so outputs carry position",
+    ],
+    explanation: "RoPE applies position-dependent rotations to Q and K in every layer, with frequencies θ_i = base^(−2i/d). Rotating both makes the score depend on m − n. Values and embeddings are not rotated.",
+    lessonAnchor: "example",
+  },
+];

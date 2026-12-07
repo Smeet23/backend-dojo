@@ -1,35 +1,119 @@
 ## Give every passage enough identity to be found
 
-The original heading says “Analytics exports · Download link expiry.” A stored chunk says only “It expires after 24 hours.” The sentence makes sense to someone reading the page. In a search index, it could describe a login link, an invitation, or anything else with a deadline.
+The page heading says “Analytics exports · Download link expiry.” A stored chunk says only “It expires after 24 hours.” A human reading the page knows what “it” is. In the index, that chunk could describe a login link, an invitation, or a trial.
 
 ## What it means
 
-**Contextual retrieval** adds a short description of how a chunk fits within its source before indexing it. One published approach uses a language model to write a chunk-specific prefix using the complete document. The prefix is added to the chunk’s searchable text, which can then be embedded and indexed for keyword search.
+**Contextual retrieval** prepends a short, chunk-specific explanation to every chunk before indexing it. Anthropic published the technique in 2024. An LLM reads the **whole document** plus one chunk and writes 50–100 tokens that situate the chunk: which document, which section, what “it” refers to.
 
-A descriptive title or section path can achieve a similar basic goal when the source already provides enough structure. A generated prefix is useful when headings are generic and the passage needs a compact explanation of what it refers to.
+The prefix is added to the text that gets embedded (**contextual embeddings**) and to the text that gets keyword-indexed (**contextual BM25**). The original chunk and its source reference stay stored for citation.
+
+It fixes a problem chunking creates (see the Chunking strategies lesson): splitting a document strips each piece of the context that made it meaningful.
 
 ## Example
 
 | Text available for search | Content |
 | --- | --- |
 | Original chunk | It expires after 24 hours. |
-| Added context | The download link from a completed analytics report export. |
-| Indexed text | The download link from a completed analytics report export. It expires after 24 hours. |
+| Generated context | This chunk is from the Analytics exports guide, section on download links. It describes how long the emailed link to a completed report export stays valid. |
+| Indexed text | Context + chunk, embedded and BM25-indexed together |
 
-A question about analytics export link expiry now has more terms and meaning to match. Keep the original text and its source reference, so the answer can point back to the actual guide.
+A query about “analytics export link expiry” now matches on “analytics,” “export,” and “download link” in both indexes. The answer still quotes and cites the original chunk.
 
-The context should come from the document. If the generated prefix adds a plan name or deadline that the source does not contain, it can hurt retrieval or introduce confusion.
+The prefix must come from the document. If it adds a plan name or deadline the source does not contain, it plants a false fact in the index.
 
-## Where it shows up
+## Interview answer
 
-Try contextual retrieval for chunks with pronouns, generic headings, or names defined earlier in a long document. Compare ordinary prefixes made from titles and headings with generated descriptions. Check a sample for accuracy, and compare search quality on a labeled set before paying to regenerate an entire collection.
+“Contextual retrieval fixes chunks that lose meaning when split. For each chunk, an LLM gets the full document and the chunk and writes a 50 to 100-token prefix that situates it. I embed and BM25-index prefix plus chunk. In Anthropic's published evaluation it cut the top-20 retrieval failure rate by 35% with contextual embeddings alone, 49% when contextual BM25 was added, and 67% with a reranker on top. The obvious cost is one LLM call per chunk that reads the whole document. Prompt caching makes that affordable: the document is cached once and each chunk call mostly pays cache-read prices. The ongoing cost is regeneration: when a document changes, every chunk's context in it is potentially stale. Before paying for it, I'd try the cheap baseline of prepending the document title and section path.”
 
-When the source changes, refresh the derived context with the chunk so the index reflects the same source version.
+## Under the hood
+
+The published prompt is roughly: the whole document inside `<document>` tags, the chunk inside `<chunk>` tags, and an instruction to “give a short succinct context to situate this chunk within the overall document for the purposes of improving search retrieval,” answering with the context only.
+
+Without caching, each chunk call re-reads the whole document:
+
+```text
+doc_tokens_read = C × D,     C = ⌈D ÷ S⌉
+```
+
+- `D` is the document length in tokens.
+- `S` is the chunk size in tokens; `C` is the number of chunks in the document.
+
+So cost grows with D² ÷ S per document. A 12,000-token document in 400-token chunks reads 30 × 12,000 = 360,000 tokens.
+
+With prompt caching, the document prefix is written once and read from cache by every later chunk call:
+
+```text
+billed_equiv ≈ w × D + (C − 1) × r × D + Σ chunk_and_output_tokens
+```
+
+- `w` is the cache-write price multiplier (1.25× base input on Anthropic as of 2025–2026, check the provider docs).
+- `r` is the cache-read multiplier (0.1× base input on Anthropic as of 2025–2026, check the provider docs).
+
+For the same document: 1.25 × 12,000 + 29 × 0.1 × 12,000 = 15,000 + 34,800 = 49,800 billed-equivalent tokens, about 7× less than 360,000. Run all chunk calls for one document back to back so the cache stays warm (cache lifetimes are minutes, not hours).
+
+The published evaluation measured retrieval failure as 1 − recall@20: the share of queries where a relevant chunk is missing from the top 20.
+
+```text
+baseline 5.7%  →  contextual embeddings 3.7%  (−35%)
+               →  + contextual BM25     2.9%  (−49%)
+               →  + reranking           1.9%  (−67%)
+```
+
+The reranking step retrieved 150 candidates and reranked down to 20 (see the Reranking and Hybrid search lessons). Those numbers come from Anthropic's own datasets and models; expect a different size of gain on your corpus.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| Context prefix length | 50–100 tokens |
+| Failure-rate reduction (published) | −35% embeddings; −49% with BM25; −67% with rerank |
+| Metric used | top-20 retrieval failure (1 − recall@20) |
+| Published one-time cost with caching | about $1.02 per million document tokens (2024 pricing, check the provider docs) |
+| Cache read multiplier | ≈ 0.1× base input price (as of 2025–2026, check the provider docs) |
+| Index size growth | +50–100 tokens per chunk; about +10–25% for 400–600-token chunks |
+| Skip RAG entirely | Anthropic suggests corpora under ~200,000 tokens can go straight into the prompt |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Raw chunks | Cheapest; simplest updates | Pronouns and generic sections unfindable | Self-contained FAQ-style docs |
+| Title + section-path prefix | Near-free; deterministic; never hallucinates | Doesn't resolve “it” or defined terms | Always, as the baseline |
+| LLM contextual prefix | Largest published gain; resolves references | One LLM call per chunk; regeneration on edits; hallucination risk | Long documents with pronouns, defined terms, generic headings |
+| Parent-child chunking | Answer model sees surrounding text | Doesn't help the chunk get *found* | Chunks are findable but too thin to answer |
+| Late chunking | Context via a long-context embedder; no LLM | Needs a specific embedder; no BM25 benefit | Already using a long-context embedding model |
+
+## Failure modes
+
+- **Hallucinated context.** The prefix names the wrong plan or product. Symptom: a chunk ranks for queries it cannot answer. Fix: sample prefixes and diff named entities against the source document; constrain the prompt to facts in the document.
+- **Stale context.** A document is edited, only changed chunks are re-embedded, and other chunks keep prefixes that describe the old version. Fix: when a document changes, regenerate prefixes for all its chunks and store the source version with each one.
+- **Cost blowout.** Calls run without caching, or chunks of one document are spread across hours so the cache expires. Symptom: indexing cost scales with D² ÷ S. Fix: group calls per document and check the cache-hit counters in the API response.
+- **Prefix outweighs the chunk.** Very short chunks get a long generic prefix, and many chunks from the same document embed almost identically. Fix: keep prefixes short and chunk-specific; avoid boilerplate like “This is from the user guide.”
+- **Citation of the prefix.** The answer quotes generated context as if it were source text. Fix: show only the original chunk to the answer model, or mark the prefix clearly.
+
+## Likely follow-ups
+
+**Why not just prepend the document title?** Do that first; it is free and safe. A title does not resolve “it,” a defined term from three pages earlier, or which quarter a revenue figure belongs to. The generated prefix earns its cost on those chunks.
+
+**How does prompt caching make this affordable?** Every chunk call shares the same long document prefix. Caching it means the document is processed once at a write premium, then each later call reads it at a fraction of base price, cutting document-token cost by close to an order of magnitude for documents with many chunks.
+
+**What happens when a document is edited?** The prefix depends on the whole document, so any edit can invalidate any chunk's context. Track a document version on every chunk and regenerate all of that document's prefixes on change. That is a cost to budget for on fast-changing corpora.
+
+**Why does contextual BM25 add so much on top of embeddings?** The prefix injects exact terms like product names and section titles that the chunk lacked. BM25 then matches them precisely, which is what dense retrieval misses on identifiers (see the BM25 lesson).
+
+## Common wrong answers
+
+- “Contextual retrieval means passing more chunks to the LLM at answer time.” It changes what gets indexed, not what gets returned.
+- “It's too expensive: every chunk re-reads the whole document.” Without caching, yes. With prompt caching, the document is read from cache for all but the first chunk.
+- “Only the embedding changes.” The published gain came from contextualizing both the embedding and the BM25 index, then reranking.
+- “67% better accuracy.” It was a 67% reduction in top-20 retrieval failures on the authors' datasets, not answer accuracy.
 
 ## Takeaway
 
-Index the passage with enough surrounding identity to be found. Keep the source text available for verification and citations.
+Prepend a 50–100-token, document-grounded context to each chunk and index it in both dense and BM25 retrieval; use prompt caching to pay for the per-chunk calls. Budget for regenerating every prefix in a document when that document changes.
 
 ## Further reading
 
-- [Anthropic contextual retrieval](https://www.anthropic.com/research/contextual-retrieval)
+- [Anthropic, Introducing Contextual Retrieval (2024)](https://www.anthropic.com/research/contextual-retrieval)
+- [Anthropic docs, Prompt caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)

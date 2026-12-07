@@ -1,35 +1,108 @@
 ## Train a smaller model for a job you understand
 
-A large model routes support tickets accurately but is expensive to run for every incoming message. Most tickets fit a stable set of categories. The team wants to see whether a smaller model can learn how the larger model handles that narrower job.
+A 70B model routes support tickets accurately, but it costs too much to run on every message. Most tickets fall into a stable set of categories. The team wants an 8B model that behaves like the 70B one on this narrow job. Distillation trains the small model to imitate the big one.
 
 ## What it means
 
-**Distillation** is training a student model with signals from a teacher model. Classical knowledge distillation can use the teacher’s probabilities over answers as training targets. For language models, a related approach trains on teacher-generated outputs. The teacher provides examples of behavior that the student can learn from.
+**Knowledge distillation** trains a smaller **student** model to match a larger **teacher** model. In the classic form (Hinton et al., 2015), the student learns from the teacher's full probability distribution, not just the correct label. For LLMs there are two families. **Token-level** distillation matches the teacher's next-token distribution at every position, so it needs the teacher's logits. **Sequence-level** distillation trains the student on text the teacher generates, so it only needs the teacher's outputs.
 
-The student performs the task after training. It can often be served by itself. Its results still depend on the training examples, the quality of the teacher, and what the smaller model can learn.
+Distillation is different from quantization (lesson 18), which stores the same model in fewer bits. It is also different from pruning, which removes weights from the same model. Distillation trains a new, smaller model.
 
 ## Example
 
-A ticket says “I can’t log in to see my invoice.” The teacher gives these scores.
+A ticket says "I can't log in to see my invoice." The teacher's logits for three labels are Account 3.0, Billing 2.2, Other 0.0.
 
-| Category | Teacher probability |
-| --- | ---: |
-| Account | 65% |
-| Billing | 30% |
-| Other | 5% |
+| Label | Hard label | Teacher, T = 1 | Teacher, T = 4 |
+| --- | ---: | ---: | ---: |
+| Account | 1 | 67% | 44% |
+| Billing | 0 | 30% | 36% |
+| Other | 0 | 3% | 20% |
 
-A single label gives the student **Account**. The probability distribution also signals that **Billing** is a plausible alternative. For a generative use case, the teacher could instead produce example responses for the student’s training set.
+The hard label only says "Account". The soft distribution also says Billing is a close second and Other is unlikely. That extra signal about how wrong answers relate is what Hinton called **dark knowledge**. Raising the temperature makes it easier for the student to see.
 
-## Where it shows up
+## Interview answer
 
-Consider distillation when you have a clear task and can measure the cost or latency benefit of serving a different model. Compare the student and teacher on held-out examples labeled or reviewed independently. Include cases the teacher handles poorly, since the student can reproduce those errors.
+Distillation trains a small student to match a large teacher's output distribution. The classic loss is KL divergence between temperature-softened teacher and student distributions, multiplied by T² to keep gradient size stable, mixed with ordinary cross-entropy on the true labels. The soft targets carry dark knowledge, meaning which wrong answers are nearly right, so the student learns more per example than from hard labels. For LLMs, I would use token-level KD when I have the teacher's logits, such as my own open-weight teacher. Otherwise I would use sequence-level KD, which is just supervised fine-tuning on teacher-generated outputs. That second form is how DeepSeek's R1-distilled Qwen and Llama models were built. Before using a closed API as a teacher, I would check its terms, because most prohibit training competing models on its outputs.
 
-Quantization changes how a model’s numbers are stored. Distillation involves another training process that uses the teacher as a source of learning targets.
+## Under the hood
+
+```text
+Softened distribution at temperature T:
+  p_i(T) = exp(z_i / T) / Σ_j exp(z_j / T)
+
+Classic distillation loss:
+  L = α · T² · KL( p_teacher(T) ‖ p_student(T) ) + (1 − α) · CE( y, p_student(1) )
+
+Token-level KD for an LLM (sum over positions t):
+  L = Σ_t KL( p_teacher(· | x, y<t) ‖ p_student(· | x, y<t) )
+
+Sequence-level KD:
+  ŷ = teacher's generated output for x
+  L = − log p_student(ŷ | x)          (plain SFT on teacher text)
+```
+
+- **z_i** are logits, **T** is temperature, **y** is the true label, and **α** weights soft against hard loss. T = 1 is the normal softmax. Larger T flattens the distribution and exposes the small probabilities.
+- **Why T².** Gradients of the softened KL term scale as 1 / T². Multiplying by T² keeps the soft term's gradient size about the same when you change T, so α keeps its meaning.
+- **Hard labels still help.** The cross-entropy term pulls the student toward ground truth where the teacher is wrong. Only possible when you have true labels.
+- **Token-level vs sequence-level.** Token-level gives a dense signal over the whole vocabulary at every position, but needs teacher logits and a shared tokenizer. Sequence-level works with any black-box teacher and different tokenizers, but gets only one sampled path per prompt. Kim and Rush (2016) introduced sequence-level KD for translation.
+- **Exposure bias and on-policy distillation.** Students trained only on teacher text never see their own mistakes. On-policy methods (for example, GKD) let the student generate and have the teacher score each token. That fixes the mismatch at the cost of running the teacher during training.
+- **Reasoning distillation.** DeepSeek-R1's report fine-tuned Qwen and Llama models from 1.5B to 70B on about 800k samples curated with R1, using SFT only. It found that distilling from the strong model beat running RL directly on the small model.
+
+## Numbers to know
+
+- **Loss scaling:** soft term × T². With T = 4, the multiplier is 16.
+- **Typical temperature:** T between 2 and 5 is common in classic KD. Tune it on validation data.
+- **DistilBERT:** 6 layers instead of BERT-base's 12. 40% fewer parameters, 60% faster, and keeps about 97% of BERT's GLUE language-understanding score.
+- **DeepSeek-R1 distilled models:** 1.5B to 70B students, about 800k SFT samples, no RL stage for the students.
+- **Teacher cost:** sequence-level KD on N prompts costs N teacher generations once. On-policy KD costs teacher scoring on every training step.
+- **Logit access:** closed APIs return text and at most the top few log-probabilities per token, not the full distribution. That limits you to sequence-level KD.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Distillation | Smaller, faster model; can approach teacher quality on a narrow task | Needs a training pipeline, teacher compute, data; student inherits teacher errors | A narrow, high-volume task where serving cost or latency dominates |
+| Quantization | Hours, not a training run; ≈ 2–4× less memory | Same architecture and FLOPs per token; quality loss at low bits | You need the same model to fit or decode faster |
+| Pruning | Removes weights or layers from the existing model | Usually needs retraining or distillation to recover quality | Structured compression of a model you control |
+| Prompting the big model | No training; best quality | Highest cost and latency per call | Low volume, broad tasks, or early product stage |
+
+These stack. A common path is prune or pick a smaller architecture, distill into it, then quantize the student for serving.
+
+## Failure modes
+
+- **Student copies teacher errors.** If the teacher misroutes password tickets, so will the student. Notice it by evaluating against human labels, not teacher labels. Fix by filtering or correcting teacher outputs and keeping the hard-label term.
+- **Narrow data, broad traffic.** The student matches the teacher on the training distribution and fails on everything else. Monitor out-of-distribution rate and route unfamiliar inputs to the teacher.
+- **Capacity gap.** A very small student cannot absorb a very large teacher. Quality plateaus well below the teacher. Try a mid-size student or an intermediate teacher.
+- **Style without substance.** Sequence-level KD on reasoning traces teaches the student to sound like the teacher, with long chains of thought, without the same accuracy. Check final-answer accuracy, not fluency.
+- **License or terms violation.** Training a product model on outputs from a provider whose terms forbid it is a legal risk discovered late. Check terms before generating data.
+
+## Likely follow-ups
+
+**Why multiply the soft loss by T²?**
+Softening by T shrinks the gradients of the KL term by about 1 / T². The T² factor restores their size, so changing T does not silently reweight soft against hard loss.
+
+**You only have API access to the teacher. What can you do?**
+Sequence-level KD: generate outputs for your prompts and fine-tune the student on them, optionally filtering for correctness. You cannot do full token-level KD without logits. First check the provider's terms, since most prohibit using outputs to build competing models.
+
+**Distill or quantize?**
+Quantize first if the existing model's quality is acceptable and you mainly need memory or decode speed. It takes hours and no training. Distill when you need a fundamentally smaller and faster model for a narrow task and can afford a training pipeline. Then quantize the student too.
+
+**What is dark knowledge?**
+It is the information in the teacher's probabilities for wrong answers, such as "Billing is plausible, Other is not." A hard label throws it away. The student uses it to learn how classes relate, which helps it generalize from fewer examples.
+
+## Common wrong answers
+
+- "Distillation compresses the teacher's weights into the student." Nothing is copied. The student is trained on the teacher's outputs and usually has a different architecture.
+- "Distillation and quantization are the same kind of compression." Quantization keeps the model and lowers precision. Distillation trains a different, smaller model.
+- "Any model's outputs are free to use as training data." Closed-model terms of service commonly forbid training competing models on outputs. Open-weight licenses differ, so read the specific license.
+- "The student can exceed the teacher, so skip human evaluation." It sometimes does on narrow tasks, but it inherits the teacher's blind spots. Evaluate against independent labels.
 
 ## Takeaway
 
-The teacher supplies a training signal. The student earns its place by meeting the task’s quality, cost, and latency needs on its own.
+Distillation trains a small student on a teacher's softened distribution (KL × T² plus hard-label CE) or on its generated text. Use it to make a narrow, high-volume task cheap, then quantize the result.
 
 ## Further reading
 
-- [PyTorch distillation tutorial](https://docs.pytorch.org/tutorials/beginner/knowledge_distillation_tutorial.html)
+- [Distilling the Knowledge in a Neural Network (Hinton et al., 2015)](https://arxiv.org/abs/1503.02531)
+- [Sequence-Level Knowledge Distillation (Kim and Rush, 2016)](https://arxiv.org/abs/1606.07947)
+- [DistilBERT (Sanh et al., 2019)](https://arxiv.org/abs/1910.01108)

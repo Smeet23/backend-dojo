@@ -2,42 +2,115 @@ import { EvRecipeBm25Lab } from "@/components/widgets/EvRecipeBm25Lab";
 
 ## When the exact error code is your best clue
 
-A customer searches for **E-14**. One article describes that exact expired-link error. Another explains export failures in general. Both are about exports, but the identifier is the strongest clue to what the customer needs.
+A customer searches for **E-14**. One article describes that exact expired-link error. Another explains export failures in general. Both are about exports, but the identifier is the strongest clue. Embeddings often blur codes like E-14 and E-41 together. Keyword search does not.
 
 ## What it means
 
-**BM25** is a keyword ranking method. It uses the terms present in the query and documents, plus information about the collection. Three ideas explain much of its behavior.
+**BM25** ("Best Matching 25") is the standard keyword ranking function. It is the default similarity in Lucene, Elasticsearch and OpenSearch. It scores a document by the query terms it contains, using three ideas:
 
-- A term found in fewer documents is usually more informative. **E-14** can carry more weight than **export**.
-- Repeating a query term can help a document rank higher, with diminishing returns.
-- Document length affects scoring. A focused paragraph can score well against a long guide that mentions the term incidentally.
+- **Rare terms matter more (IDF).** A term found in few documents is more informative. **E-14** outweighs **export**.
+- **Term frequency in the document, with diminishing returns.** A document that mentions a query term three times beats one that mentions it once. The tenth mention adds very little. This is controlled by `k1`.
+- **Length normalization.** A long guide mentions most terms just by being long. BM25 discounts term counts in documents longer than average. This is controlled by `b`.
 
-The search engine’s analyzer decides which terms are indexed and matched. Case handling, stemming, and punctuation can change how a code is split. For identifiers requiring an exact match, consider an exact field or lookup alongside the BM25 index.
+BM25 only matches the terms its **analyzer** produced. The analyzer lowercases, splits on punctuation, and may stem or drop stop words. If it splits **E-14** into "e" and "14", the code is no longer a single searchable term.
 
 ## Example
 
-Search for “export E-14” in a collection with these three passages.
+Search "export E-14" over three passages:
 
-| Passage | Useful signal |
+| Passage | Signal |
 | --- | --- |
-| E-14 expired export link | Matches the rare code and the feature |
-| Complete export guide | Mentions export several times |
-| E-41 failed export job | Mentions export and a different code |
+| E-14 expired export link | Matches the rare code and "export" |
+| Complete export guide (long) | Mentions "export" many times, no code |
+| E-41 failed export job | Mentions "export" and a different code |
 
-A properly analyzed keyword search can place the first passage high because of its exact code. A search for “my download email got too old” could favor a different result unless the index contains comparable wording.
+The first passage wins on the code's high IDF. The long guide gets saturated, length-normalized credit for "export" and cannot catch up. A query like "my download email got too old" shares no terms with the right passage and scores zero. That vocabulary gap is why lesson 9, Hybrid search, adds embeddings.
 
-In this recipe lab, change a query to include a more specific ingredient or cooking term and inspect the scores. Zero in this lab means the snippet supplied no matched terms.
+The lab below runs BM25 over a small recipe collection: eight short recipes, with `k1 = 1.5`, `b = 0.75`, and the Lucene-style IDF shown below. Pick a query, compare the user's wording with a keyword-style rewrite, and watch which terms match. A score of zero means no query term appears in that recipe.
 
 <EvRecipeBm25Lab />
 
-## Where it shows up
+## Interview answer
 
-Use BM25 for support search, technical documentation, and catalog search where users can name something distinctive. Test spelling variants and unusual identifiers against your own analyzer. Embedding search can help when customers express the same problem in different words.
+"BM25 sums, over the query terms, IDF times a saturated, length-normalized term frequency. IDF rewards rare terms. k1, usually 1.2 to 2.0, controls how fast repeated mentions saturate: the term-frequency part can never exceed k1 + 1. b, usually 0.75, controls how much long documents are penalized. b = 0 turns length normalization off, and k1 = 0 makes it binary match-or-not. It wins on exact identifiers, names and rare jargon, and it loses on paraphrase, because 'reset password' shares no terms with 'regain account access'. So in RAG I run it next to dense retrieval and fuse the two. I also check the analyzer, because tokenization decides whether a code like E-14 is even searchable."
+
+## Under the hood
+
+```text
+score(D, Q) = Σ over q in Q of  IDF(q) × f(q,D) × (k1 + 1) / ( f(q,D) + k1 × (1 − b + b × |D| / avgdl) )
+
+IDF(q) = ln( 1 + (N − n(q) + 0.5) / (n(q) + 0.5) )
+```
+
+- `f(q,D)` is how many times term q occurs in document D (term frequency).
+- `|D|` is D's length in tokens. `avgdl` is the average document length in the collection.
+- `N` is the number of documents, and `n(q)` is how many contain q.
+- `k1` sets term-frequency saturation, and `b` sets the strength of length normalization (0 to 1).
+- The `1 +` inside the log is Lucene's variant. It keeps IDF positive. The classic Robertson form omits it and goes negative for terms in more than half the documents.
+
+**What the parameters do:**
+
+- **Saturation.** As f grows, the term-frequency factor approaches `k1 + 1`. With k1 = 1.2 at average length: f = 1 → 1.0, f = 2 → 1.375, f = 5 → 1.77, f = 10 → 1.96, with a ceiling of 2.2.
+- **k1 = 0.** The factor becomes 1 for any f ≥ 1. Each matched term contributes only its IDF.
+- **Large k1.** Term frequency becomes nearly linear, as in raw TF-IDF.
+- **b = 0.** Document length is ignored entirely.
+- **b = 1.** Term frequency is fully scaled by `|D| / avgdl`.
+- **Long documents.** A document twice the average length with b = 0.75 has its k1 term multiplied by 1.75, so it needs more mentions for the same score.
+
+**Analyzers and identifiers.** For codes, SKUs and error ids, index a second field with a keyword (non-analyzed) or a custom tokenizer that keeps "E-14" whole. Query both fields. For exact-id queries, a direct lookup beats any ranking.
+
+**Learned sparse retrieval.** SPLADE uses a BERT-style masked-language-model head to give every vocabulary term a weight for each document and query. That includes **expansion terms** that never appear in the text, such as "password" for a passage about "sign-in link". The output is still a sparse vector, so it runs on an inverted index like BM25. It narrows the vocabulary gap but needs model inference at indexing time (and, for most variants, at query time).
+
+## Numbers to know
+
+| Item | Value |
+| --- | --- |
+| Elasticsearch / Lucene defaults | k1 = 1.2, b = 0.75 |
+| Typical k1 range | 1.2–2.0 |
+| Term-frequency ceiling | k1 + 1 (2.2 at k1 = 1.2) |
+| Worked score | IDF 2.0, f = 2, k1 = 1.2, b = 0.75, \|D\| = avgdl → 2.0 × 4.4 / 3.2 = 2.75 |
+| Doc at 2 × avgdl, b = 0.75 | Length factor 1.75 instead of 1.0 |
+| This lesson's lab | Eight recipes, k1 = 1.5, b = 0.75 |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| BM25 | Exact terms, ids, names; no training; cheap; explainable | Misses paraphrase and synonyms; depends on the analyzer | Technical docs, codes, catalogs; always as one leg of hybrid |
+| Dense embeddings | Paraphrase and semantic matches | Blurs rare ids and numbers; needs a model; vectors take memory | Natural-language questions |
+| SPLADE (learned sparse) | Term expansion on an inverted index; still interpretable | Model inference at indexing (and usually query) time; larger postings | You must stay on inverted-index infrastructure but need synonym coverage |
+| Exact keyword field / lookup | Perfect precision on ids | No ranking, no fuzziness | Query is an id, SKU or error code |
+
+## Failure modes
+
+- **Tokenization splits identifiers.** "PX-47" becomes "px" and "47", so PX-91 ranks next to it. Inspect the tokens with the engine's analyze API. Add a keyword field for exact codes.
+- **Vocabulary mismatch.** The user says "ink" and the manual says "toner". BM25 scores zero. Add dense or learned-sparse retrieval, synonyms, or query rewriting (lesson 11).
+- **Stop words and stemming surprises.** An aggressive stemmer merges "organization" and "organ". Removing stop words breaks queries like "to be or not to be". Test the analyzer on real queries.
+- **Stale statistics.** IDF and avgdl come from the index. After a large ingest of one document type, scores shift. In sharded engines, per-shard statistics can make the same document score differently across shards with small data.
+- **Long documents chunked unevenly.** Uneven chunk sizes make length normalization behave unpredictably. Chunk to similar sizes (lesson 3).
+
+## Likely follow-ups
+
+**What happens if you set b = 0? And k1 = 0?** With b = 0, length normalization is off, so long documents gain from mentioning terms more often. With k1 = 0, term frequency is ignored and each matched term adds only its IDF.
+
+**Why does BM25 still matter if we have embeddings?** Embeddings compress meaning and blur exact tokens such as ids, version numbers and rare names. BM25 nails those. Hybrid retrieval with both usually beats either one alone.
+
+**How would you tune k1 and b?** Grid-search them on a labeled query set with recall@k or nDCG. For short, uniform fields such as titles, b matters little. For collections with very mixed lengths, b matters a lot.
+
+**What is SPLADE and why use it?** It is a learned sparse model that assigns weights to vocabulary terms, including expansion terms. It runs on an inverted index. It closes part of BM25's synonym gap without a vector database.
+
+## Common wrong answers
+
+- "Repeating a query term makes a document rank higher." Repeating it in the query barely matters. Term frequency in the document helps, with saturation.
+- "BM25 is TF-IDF." It is TF-IDF with saturation and length normalization. Those two changes are the point.
+- "b = 0 disables term frequency." That is k1 = 0. b = 0 disables length normalization.
+- "Keyword search is obsolete." It is one leg of nearly every production hybrid retriever.
 
 ## Takeaway
 
-BM25 rewards informative matching terms. Check exactly which terms your analyzer makes searchable.
+BM25 is IDF times a saturated, length-normalized term frequency, with k1 ≈ 1.2 and b = 0.75 by default. It wins on exact terms and loses on paraphrase, and the analyzer decides what counts as a term.
 
 ## Further reading
 
-- [Elastic's BM25 explanation](https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables)
+- [Elastic: the BM25 algorithm and its variables](https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables)
+- [Formal et al., SPLADE: Sparse Lexical and Expansion Model for First Stage Ranking](https://arxiv.org/abs/2107.05720)

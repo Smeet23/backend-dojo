@@ -2,95 +2,105 @@ import type { Question } from "@/lib/types";
 
 export const quiz: Question[] = [
   {
-    id: "llmf-context-windows-apply-both-limits",
+    id: "llmf-context-windows-turn-overflow",
     lectures: [4],
     tags: ["context-windows"],
     type: "number",
-    prompt: "An API has a 12,000-token shared context window and a separate 1,500-token output limit. The full input uses 9,000 tokens. What is the largest reply you could request within both limits?",
-    answer: 1500,
-    unit: "tokens",
-    explanation: "The shared window leaves 3,000 tokens, but the separate output limit caps the reply at 1,500.",
-    lessonAnchor: "what-it-means",
+    prompt:
+      "A chat app re-sends full history on every call. The system prompt and tool definitions use 1,000 tokens, and each turn adds 500 tokens, so turn k sends 1,000 + 500 × k input tokens. The app reserves 2,000 tokens for each reply, and the shared window is 32,000 tokens. What is the last turn number that still fits? Answer as a whole number.",
+    answer: 58,
+    unit: "turn",
+    explanation:
+      "The request fits while 1,000 + 500k + 2,000 ≤ 32,000, so 500k ≤ 29,000 and k ≤ 58. Turn 58 uses exactly 32,000 tokens; turn 59 overflows unless older turns are summarized or dropped.",
+    lessonAnchor: "under-the-hood",
   },
   {
-    id: "llmf-context-windows-what-takes-up-space",
-    lectures: [4],
-    tags: ["context-windows"],
-    type: "multiple",
-    prompt: "A chat app assembles one model request. Which listed items count toward its input if included as text?",
-    answers: [
-      "The standing instruction for the support assistant",
-      "A tool result containing the order status",
-      "The current customer question",
-    ],
-    options: [
-      "A tool result containing the order status",
-      "The answer yet to be generated",
-      "A message saved in the database and omitted from this request",
-      "The standing instruction for the support assistant",
-      "The current customer question",
-    ],
-    explanation: "Instructions, tool text, and the current question are input. An unsent record consumes no input space, and the future answer must be budgeted as output.",
-    lessonAnchor: "where-it-shows-up",
-  },
-  {
-    id: "llmf-context-windows-4",
-    lectures: [4],
-    tags: ["context-windows"],
-    type: "scenario",
-    prompt: "A support bot with a shared 16,000-token window receives a 14,500-token input. The app needs space for a 2,000-token reply, and the oldest turns include the customer’s order ID.",
-    fields: [
-      {
-        label: "How much input must the app free at minimum?",
-        options: [
-          "1,500 tokens",
-          "2,000 tokens",
-          "500 tokens",
-        ],
-        answer: "500 tokens",
-      },
-      {
-        label: "Which edit protects the task?",
-        options: [
-          "Drop the current question to preserve the transcript",
-          "Summarize older turns while keeping the order ID and current question",
-          "Drop the earliest 500 tokens without inspecting them",
-        ],
-        answer: "Summarize older turns while keeping the order ID and current question",
-      },
-    ],
-    explanation: "The input budget is 14,000 tokens after reserving 2,000 for the reply. Shorten the input by at least 500 tokens while keeping the identifiers and the current question.",
-    lessonAnchor: "example",
-  },
-  {
-    id: "llmf-context-windows-missing-id-in-trace",
+    id: "llmf-context-windows-contract-choice",
     lectures: [4],
     tags: ["context-windows"],
     type: "mcq",
-    prompt: "The full transcript shows that a customer gave an order ID, but the model trace for the current turn contains only the latest question. Which diagnosis fits the trace?",
-    answer: "This request omits the fact the model needs",
+    prompt:
+      "A legal team uploads one 50,000-token contract and asks about 20 questions per session. Many questions need cross-references between distant clauses. The model has a 200K window and supports prompt caching. Which approach fits best?",
+    answer: "Send the full contract as a cached prefix, with each question after it",
     options: [
-      "The app must switch tokenizers before it can send earlier text",
-      "This request omits the fact the model needs",
-      "The order ID exhausted the model’s output limit",
-      "The model saw the order ID and deliberately forgot it during training",
+      "Send the full contract as a cached prefix, with each question after it",
+      "Chunk the contract and send the top 5 retrieved chunks per question",
+      "Summarize the contract once and send only the summary with each question",
+      "Fine-tune the model on the contract so it no longer needs it in context",
     ],
-    explanation: "The visible transcript can be larger than the input the app sends. Include the relevant order ID in the current request.",
-    lessonAnchor: "what-it-means",
+    explanation:
+      "One document that fits comfortably and needs cross-clause reasoning suits long context. Caching the identical prefix cuts repeat cost and time to first token. Top-k chunks and summaries tend to drop the distant clauses the questions depend on.",
+    lessonAnchor: "trade-offs",
   },
   {
-    id: "llmf-context-windows-fit-a-request",
+    id: "llmf-context-windows-middle-debug",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "scenario",
+    prompt:
+      "Your RAG system sends 12 chunks in retrieval order. Logs show the chunk with the answer is usually included, around position 6 of 12, yet the model often says the answer is not in the documents. When you manually move that chunk to the top, the model answers correctly.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "Lost in the middle: the model uses mid-context information less reliably than the start and end",
+          "The request exceeds the context window, so the middle chunks are silently dropped",
+          "The tokenizer splits the chunk's key terms, so the model cannot read them",
+        ],
+        answer: "Lost in the middle: the model uses mid-context information less reliably than the start and end",
+      },
+      {
+        label: "Next step",
+        options: [
+          "Rerank, send fewer chunks, and place the strongest chunks at the start and end",
+          "Increase the number of chunks to 30 so the answer appears more than once",
+          "Switch to a model with a larger advertised context window",
+        ],
+        answer: "Rerank, send fewer chunks, and place the strongest chunks at the start and end",
+      },
+    ],
+    explanation:
+      "The fact is present but ignored, and moving it changes the outcome, which is the lost-in-the-middle pattern. Fewer, better-ordered chunks help. A bigger window or more chunks make the middle longer.",
+    lessonAnchor: "failure-modes",
+  },
+  {
+    id: "llmf-context-windows-why-limited",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "multiple",
+    prompt: "Which are real reasons a decoder-only LLM's context window is limited?",
+    answers: [
+      "Prefill attention compute grows with the square of the sequence length",
+      "The KV cache grows linearly with tokens and must fit in GPU memory",
+      "Quality falls off beyond the sequence lengths and positions the model was trained on",
+    ],
+    options: [
+      "Prefill attention compute grows with the square of the sequence length",
+      "The KV cache grows linearly with tokens and must fit in GPU memory",
+      "Quality falls off beyond the sequence lengths and positions the model was trained on",
+      "W_Q, W_K and W_V need more parameters for every extra token of context",
+      "Softmax can only normalize over a fixed number of positions",
+    ],
+    explanation:
+      "Compute, KV memory and trained length are the real limits. Projection weights are applied per token and do not depend on sequence length, and softmax works over any number of scores.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "llmf-context-windows-build-request",
     lectures: [4],
     tags: ["context-windows"],
     type: "order",
-    prompt: "You know the provider’s limits and must set aside the reply space before deciding whether your document question fits. Put the steps in order.",
+    prompt:
+      "An interviewer asks how you would assemble a request for a long-running support chat with retrieved help articles. Put the steps in order.",
     steps: [
-      "Reserve room for the intended answer",
-      "Measure the planned input against the remaining budget",
-      "Shorten the input while keeping evidence needed for the question",
-      "Recount the revised request and send it if it fits",
+      "Reserve the output budget from the context window",
+      "Add the system prompt and a pinned block of key facts such as order IDs",
+      "Fill the remaining budget with a summary of older turns, recent turns and the top retrieved chunks",
+      "Place the strongest evidence at the edges and the current question at the end",
+      "Recount the full request with the target tokenizer before sending",
     ],
-    explanation: "The budget determines whether the draft fits. After trimming you need to verify the revised input against the same limit.",
-    lessonAnchor: "example",
+    explanation:
+      "Output comes off the top, must-keep facts go in next, and flexible content fills what is left. Ordering for primacy and recency fights lost-in-the-middle, and a final count with the real tokenizer avoids overflow errors.",
+    lessonAnchor: "failure-modes",
   },
 ];

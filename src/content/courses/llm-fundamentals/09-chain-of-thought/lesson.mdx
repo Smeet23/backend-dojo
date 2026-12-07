@@ -1,31 +1,119 @@
-## Make a calculation easy to check
+Asking a model to show its work often makes it more accurate. The reason is not that it reveals what the model was thinking. It is that writing the steps gives the model more computation before it commits to an answer.
 
-A shop assistant needs to quote a total for three replacement parts plus shipping. A bare answer gives the customer a number. An answer with the item subtotal and the shipping charge gives the customer a way to check where the number came from.
+## Give the model room to compute
+
+A shop assistant must quote a total: three brackets at $12, a 10% member discount, then $5 shipping. Asked for the number directly, a model sometimes gets it wrong. Asked to write the steps first, it gets it right more often. And sometimes it writes correct-looking steps and still lands on the wrong total.
 
 ## What it means
 
-**Chain of thought** refers to intermediate reasoning steps used to reach an answer. Early studies prompted models with examples that included those steps and found improvements on some tasks. The size of the benefit varies with the model and problem.
+**Chain of thought** (CoT) is prompting the model to generate intermediate reasoning steps before the final answer. Wei et al. (2022) did it with few-shot demonstrations that included worked steps. Kojima et al. (2022) showed a single phrase, "Let's think step by step", works zero-shot.
 
-There are two things you may want from an assistant. You want it to solve the problem correctly, and you may want a short explanation you can verify. A visible calculation can help with the second goal. Some reasoning models perform internal steps and return a final answer or a summary, depending on the interface.
+**Self-consistency** samples several chains at non-zero temperature and takes a majority vote over the final answers.
+
+Two properties matter for interviews. CoT improves accuracy because it adds serial computation. And the visible reasoning is not guaranteed to be the real cause of the answer. It can be **unfaithful**.
 
 ## Example
 
-A customer wants three brackets at **$12** each, with **$5** shipping. A useful response can show these figures.
+The classic example from Wei et al.: "The cafeteria had 23 apples. They used 20 to make lunch and bought 6 more. How many apples do they have?"
 
-1. Parts cost **3 × $12 = $36**.
-2. Shipping adds **$5**.
-3. The order total is **$41**.
+A direct answer must produce "9" in one step. With CoT the model writes:
 
-Now imagine the explanation is fluent but uses **$15** per bracket. The arithmetic may be correct for the wrong input. A reviewer checks both the quantities that went into the calculation and the arithmetic that followed.
+1. They started with 23 apples.
+2. They used 20, so 23 − 20 = 3.
+3. They bought 6 more, so 3 + 6 = 9.
+4. The answer is 9.
 
-## Where it shows up
+Each written number becomes context the next step can attend to. The model never has to hold "3" internally while computing "+ 6".
 
-Ask for concise, checkable work when evaluating estimates, tracing how a dependency was chosen, or explaining a recommendation. Request the specific evidence the user can verify, such as a calculation, a test result, or a cited passage. Use code or a calculator when the system needs a reliable exact total. The model can explain the result using the values the application computed.
+For the shop total, the reliable design is different. Compute 3 × 12 × 0.9 + 5 = $37.40 in code and ask the model to explain it. CoT reduces errors. It does not remove them.
+
+## Interview answer
+
+Chain of thought makes the model generate intermediate steps before answering. It works because a transformer does a fixed amount of computation per token, a fixed number of layers. Every reasoning token is another full forward pass, and its output becomes context, so the model gets more serial compute and a scratchpad. Gains are largest on multi-step math, logic and symbolic tasks, and appeared mainly in large models. Zero-shot "think step by step" works, and self-consistency (sample several chains, majority-vote the answers) adds more accuracy at k times the cost. The trade-off is output tokens: more cost and much more latency, since decode is serial. And the written reasoning is not a faithful audit trail. Studies show models change answers due to biases they never mention. So I verify outputs, not the explanation.
+
+## Under the hood
+
+Why extra tokens help:
+
+```text
+compute per generated token ≈ 2 × N FLOPs   (N = parameter count)
+serial depth per token      = L layers       (fixed by the architecture)
+CoT with m reasoning tokens → m extra forward passes before the answer
+```
+
+With L layers, a direct answer must fit the whole computation into one pass through L layers. A chain of m tokens allows roughly m × L sequential steps, because each token's result is written down and read back by attention. Theory work shows that transformers with a polynomial-length chain can solve problems that a fixed-depth, single-pass transformer cannot.
+
+Self-consistency (Wang et al., 2022):
+
+```text
+for i in 1..k:  chain_i ~ model(prompt, T > 0)     # e.g. T = 0.7, k = 5 to 40
+                answer_i = parse_final(chain_i)
+final = most frequent answer_i
+```
+
+It needs a parseable final answer (a number, a choice), because the vote is on answers, not on chains. Agreement rate also gives a rough confidence signal.
+
+Faithfulness: Turpin et al. (2023) biased few-shot prompts, for example by making the correct option always "(A)". Models shifted toward A and wrote plausible chains that never mentioned the pattern. Lanham et al. (2023) truncated or corrupted chains and found that on some tasks the final answer barely depended on the chain. The chain is generated text that correlates with the answer. It is not a readout of the computation that produced it.
+
+Cost and latency:
+
+```text
+latency ≈ TTFT + (reasoning_tokens + answer_tokens) / decode_rate
+cost    ≈ input × price_in + (reasoning + answer) × price_out    (× k for self-consistency)
+```
+
+Output tokens are serial and usually priced several times higher than input, because decode is memory-bound (see the "KV cache" and "Token pricing" lessons). Reasoning models train this behavior in with RL and hide the chain. See the "Reasoning models" lesson.
+
+## Numbers to know
+
+- **Zero-shot CoT (Kojima et al.).** With InstructGPT (text-davinci-002), "Let's think step by step" raised MultiArith accuracy from 17.7% to 78.7% and GSM8K from 10.4% to 40.7%.
+- **Scale.** Wei et al. found CoT helped mainly in models around 100B parameters and up. Smaller models of that era wrote fluent but wrong chains.
+- **Typical chain length.** A few hundred output tokens for a grade-school math problem, versus a handful for a direct answer.
+- **Latency estimate.** 450 reasoning tokens + 30 answer tokens at 50 tokens/s, plus 0.4 s TTFT ≈ 10 s, versus about 1 s direct.
+- **Self-consistency.** k = 5 to 40 samples. Cost scales linearly with k; latency stays near one chain if samples run in parallel.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Direct answer | Fastest, cheapest | Fails on multi-step problems | Lookup, extraction, classification, chat |
+| Zero-shot CoT | One-line change, large gains on multi-step tasks | Many more output tokens and seconds | Math, logic, multi-hop questions on a non-reasoning model |
+| Few-shot CoT | Controls the format and depth of steps | Long prompts; demos can bias answers | You need a specific step format |
+| Self-consistency | Higher accuracy, built-in agreement signal | k× output cost | Offline or high-stakes answers with a parseable result |
+| Reasoning model | Trained reasoning, usually beats prompted CoT on hard tasks | Hidden tokens billed, higher latency | Hard math, code, planning (see "Reasoning models") |
+| Compute in code | Exact | Engineering per task | Prices, totals, dates, anything with one right number |
+
+## Failure modes
+
+- **Plausible but wrong chain.** Steps read well and contain one arithmetic slip. Fix: move exact arithmetic to code or a tool.
+- **Unfaithful explanation.** The answer is driven by an unstated bias, such as answer position or a hint in the prompt. Notice it with counterfactual tests: change the cited fact and see if the answer moves.
+- **Parse failures.** The final answer is buried in prose. Ask for a fixed final line or use structured output with a reasoning field before the answer field.
+- **Latency blowup.** p95 jumps after adding "think step by step" to every call. Route only multi-step requests to CoT.
+- **Double reasoning.** Adding "think step by step" to a reasoning model adds cost and can hurt. Provider guides for reasoning models advise against it.
+
+## Likely follow-ups
+
+**Why does writing steps help a model that already "knows" the answer?** It may not compute it in one pass. Each token gets a fixed number of layers. Writing intermediate results turns one deep computation into many shallow ones linked through attention.
+
+**Can you use the chain of thought as an explanation for regulators or users?** Not as proof. Studies show models change answers due to factors they never mention. Log the inputs, retrieved evidence and deterministic computations instead, and test faithfulness with counterfactual edits.
+
+**When would you use self-consistency?** When the answer is short and comparable (a number or choice), accuracy matters more than cost, and you can afford k calls. It does not help free-form text, where there is nothing to vote on.
+
+**Should you put reasoning before or after the answer in a JSON schema?** Before. Tokens are generated left to right, so reasoning after the answer cannot influence it.
+
+## Common wrong answers
+
+- "CoT shows the model's actual reasoning." It is generated text that can be unfaithful.
+- "CoT works because the model double-checks itself." The gain comes from extra serial compute and a scratchpad, not a verification step.
+- "Always add 'think step by step'." It costs tokens and seconds, gives little on simple tasks, and can hurt reasoning models.
+- "A correct chain guarantees a correct answer." Models sometimes write a correct chain and then state a different final answer.
 
 ## Takeaway
 
-A clear explanation makes verification easier. Check whether the explanation uses the right inputs and whether each important step holds up.
+CoT buys accuracy with output tokens, because each token is another serial forward pass. Trust the verified answer, not the narrative that came with it.
 
 ## Further reading
 
-- [Wei et al. paper](https://arxiv.org/abs/2201.11903)
+- [Wei et al., Chain-of-Thought Prompting Elicits Reasoning](https://arxiv.org/abs/2201.11903)
+- [Wang et al., Self-Consistency Improves Chain of Thought Reasoning](https://arxiv.org/abs/2203.11171)
+- [Turpin et al., Language Models Don't Always Say What They Think](https://arxiv.org/abs/2305.04388)

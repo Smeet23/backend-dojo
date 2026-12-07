@@ -2,98 +2,99 @@ import type { Question } from "@/lib/types";
 
 export const quiz: Question[] = [
   {
-    id: "ragf-embeddings-match-the-intent",
+    id: "ragf-embeddings-storage-estimate",
+    lectures: [1],
+    tags: ["embeddings"],
+    type: "number",
+    prompt:
+      "You will index 30 million chunks with a 1,024-dimension model, stored as float32. Estimate the raw vector storage, ignoring index and metadata overhead. Use 1 GB = 10^9 bytes and round to the nearest whole GB.",
+    answer: 123,
+    unit: "GB",
+    explanation: "Bytes = N × d × 4 = 30,000,000 × 1,024 × 4 = 122,880,000,000 bytes, which is 122.88 GB and rounds to 123 GB.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "ragf-embeddings-shrink-vectors",
     lectures: [1],
     tags: ["embeddings"],
     type: "mcq",
-    prompt: "A shopper searches “where is my package?” Which article is the best semantic candidate for their problem?",
+    prompt:
+      "Your 1,024-dim index no longer fits in memory and must shrink 4×. The vector store only accepts float32. Your current model was trained with Matryoshka representation learning. Which option keeps the most retrieval quality for the least work?",
     options: [
-      "Packaging sizes for warehouse staff",
-      "Track a shipment",
-      "Request packaging materials",
-      "Edit a saved shipping address",
+      "Keep the first 256 dims of each vector, re-normalize, and re-index",
+      "Keep the first 256 dims and skip re-normalizing, since cosine handles length",
+      "Switch to an unrelated 256-dim model and keep querying the old index",
+      "Keep 1,024 dims and drop three of every four chunks from the index",
     ],
-    answer: "Track a shipment",
-    explanation: "The question is about the location of a shipment. “Track” is a useful match in meaning even though the wording differs.",
-    lessonAnchor: "example",
+    answer: "Keep the first 256 dims of each vector, re-normalize, and re-index",
+    explanation:
+      "Matryoshka training packs most of the meaning into the leading dims, so a 256-dim prefix loses little. Re-normalizing keeps dot-product and cosine scores consistent for indexes that assume unit vectors.",
+    lessonAnchor: "under-the-hood",
   },
   {
-    id: "ragf-embeddings-retrieve-before-answering",
+    id: "ragf-embeddings-tail-never-retrieved",
     lectures: [1],
     tags: ["embeddings"],
-    type: "order",
-    prompt: "Trace a search from an already-indexed corpus to an answer with evidence.",
-    steps: [
-      "Encode the customer question as a vector",
-      "Rank the stored passage vectors against the question",
-      "Fetch the original text behind the best candidates",
-      "Give the evidence and original question to the answer model",
+    type: "scenario",
+    prompt:
+      "You index 1,500-token help sections with an open model whose max input is 512 tokens. No errors appear in the ingestion logs. Questions answered in the first paragraph retrieve well, but questions answered near the end of a section almost never retrieve it.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "Text past 512 tokens was silently truncated, so it was never embedded",
+          "Cosine similarity penalizes long documents with a length term",
+          "The ANN index only stores the first third of each vector",
+        ],
+        answer: "Text past 512 tokens was silently truncated, so it was never embedded",
+      },
+      {
+        label: "Next step",
+        options: [
+          "Re-chunk so every chunk fits under the model's max input, then re-embed",
+          "Raise the top-k from 5 to 50 and keep the same chunks",
+          "Switch the similarity metric from cosine to dot product",
+        ],
+        answer: "Re-chunk so every chunk fits under the model's max input, then re-embed",
+      },
     ],
-    explanation: "The vectors help select passages. The original text is what the answer model reads.",
-    lessonAnchor: "example",
+    explanation:
+      "Libraries such as Sentence Transformers truncate at max_seq_length without warning. Only chunking to fit the limit puts the tail text into some vector.",
+    lessonAnchor: "failure-modes",
   },
   {
-    id: "ragf-embeddings-choose-the-retrieval-signal",
+    id: "ragf-embeddings-why-bi-encoder-scales",
     lectures: [1],
     tags: ["embeddings"],
-    type: "multiple",
-    prompt: "Which searches are strong candidates for testing embedding retrieval?",
+    type: "mcq",
+    prompt: "Why can a bi-encoder search 10 million documents in milliseconds when a cross-encoder cannot?",
     options: [
-      "Check whether a user has an administrator role in a database",
-      "Find help articles that describe the same issue in different wording",
-      "Look up a single ticket by its exact unique ID",
-      "Match “I can’t get in” with a guide titled “Recover your account”",
+      "Documents are encoded once offline, independent of the query, so a query needs one forward pass plus a nearest-neighbor lookup",
+      "Bi-encoders use much smaller transformers, so each query-document pair is cheaper to score",
+      "Bi-encoders produce more accurate scores, so fewer documents need to be checked",
+      "Cross-encoders cannot process documents longer than a sentence",
     ],
-    answers: [
-      "Match “I can’t get in” with a guide titled “Recover your account”",
-      "Find help articles that describe the same issue in different wording",
-    ],
-    explanation: "Semantic search helps when wording varies. Unique IDs and authoritative account fields are usually better handled by exact lookup.",
-    lessonAnchor: "where-it-shows-up",
+    answer:
+      "Documents are encoded once offline, independent of the query, so a query needs one forward pass plus a nearest-neighbor lookup",
+    explanation:
+      "The speed comes from independence, not model size: document vectors are precomputed and indexed. A cross-encoder reads query and document together, so it needs a forward pass per pair and is usually more accurate, not less.",
+    lessonAnchor: "under-the-hood",
   },
   {
     id: "ragf-embeddings-replace-an-embedding-model",
     lectures: [1],
     tags: ["embeddings"],
-    type: "scenario",
-    prompt: "You replace the question encoder with a new embedding model. Its vectors have the same dimension as the old vectors, but search quality collapses.",
-    fields: [
-      {
-        label: "What should you verify first?",
-        options: [
-          "The query and indexed vectors come from compatible encoders",
-          "The answer model can write markdown",
-          "The vector index still returns exactly five titles",
-        ],
-        answer: "The query and indexed vectors come from compatible encoders",
-      },
-      {
-        label: "What is a safe recovery?",
-        options: [
-          "Re-embed with the new model or query the old index with a compatible encoder",
-          "Change the answer prompt and keep comparing incompatible vectors",
-          "Attach both models’ vectors to each query without a matching index",
-        ],
-        answer: "Re-embed with the new model or query the old index with a compatible encoder",
-      },
+    type: "order",
+    prompt: "An interviewer asks how you would move a live 10M-chunk index to a new embedding model without downtime. Put the steps in order.",
+    steps: [
+      "Re-embed the full corpus with the new model into a second index while the old one serves",
+      "Dual-write new and updated documents to both indexes",
+      "Compare Recall@10 of the two indexes on the same labeled queries",
+      "Switch the query encoder and the index together",
+      "Delete the old index once the new one is stable",
     ],
-    explanation: "Same dimension does not establish a common vector space. Search relies on comparable representations.",
-    lessonAnchor: "what-it-means",
-  },
-  {
-    id: "ragf-embeddings-open-the-evidence",
-    lectures: [1],
-    tags: ["embeddings"],
-    type: "mcq",
-    prompt: "The search result for a refund question is top-ranked. Its passage explains payment methods and gives no refund rule. Which next action makes sense?",
-    options: [
-      "Use the top result as proof that the policy is present",
-      "Inspect other results or look for the refund policy before answering",
-      "Cite the payment-method passage for any refund answer",
-      "Convert the similarity score into a refund amount",
-    ],
-    answer: "Inspect other results or look for the refund policy before answering",
-    explanation: "Ranking finds candidates. The evidence needs to contain the requested fact.",
-    lessonAnchor: "takeaway",
+    explanation:
+      "Query and document vectors must come from the same model, so the encoder and index switch as one unit. Building in parallel and dual-writing keep the new index complete when traffic moves.",
+    lessonAnchor: "likely-follow-ups",
   },
 ];

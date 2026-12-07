@@ -1,33 +1,129 @@
+Chain-of-thought prompting asks a model to think. Reasoning models are trained to think, with reinforcement learning, and they decide for themselves how long to do it. You pay for every one of those thinking tokens, usually without seeing them.
+
 ## Give the hard questions more time
 
-Your incident assistant handles two requests. One asks it to format a known timestamp. Another asks why invoices are duplicated only when a webhook times out after a successful database write. The first is a straightforward transformation. The second requires comparing several events and considering how they interact.
+Your incident assistant handles two requests. One asks it to format a timestamp. The other asks why invoices are duplicated only when a webhook times out after a successful database write. A reasoning model will solve the second far more reliably. It will also bill you for thousands of hidden tokens on the first unless you route it elsewhere.
 
 ## What it means
 
-A **reasoning model** is designed to spend computation working through a problem before producing the final answer. Some providers let you choose how much effort it spends. The amount of work and how that work appears in usage depend on the model and interface.
+A **reasoning model** generates a long internal chain of thought before its visible answer. OpenAI's o1 (2024) and DeepSeek-R1 (2025) are the reference examples. The behavior comes from **reinforcement learning with verifiable rewards** (RLVR): the model is rewarded when its final answer is checkably correct, such as a math answer that matches or code that passes tests. Long, self-correcting reasoning emerges because it earns more reward.
 
-Think of effort as something you can budget per request. A task that needs comparison or planning may benefit from more work. Extra reasoning can also add latency and cost. You still need to evaluate the result with evidence.
+**Test-time compute** is computation spent at inference rather than training. Reasoning models spend it by thinking longer. Accuracy on hard tasks rises with that budget, and many APIs expose a control for it, such as a reasoning effort level or a thinking token budget.
+
+**Reasoning tokens** are the thinking tokens. Most hosted APIs hide them or return only a summary. They are still billed as output tokens and still count against your max output limit.
 
 ## Example
 
-Here are the facts you give the incident assistant.
+Facts given to the incident assistant:
 
 1. The database creates the invoice successfully.
-2. The server times out before the provider receives an acknowledgment.
-3. The provider retries the webhook using the same event ID.
-4. The duplicate invoice appears after the retry.
+2. The server times out before acknowledging the webhook.
+3. The provider retries with the same event ID.
+4. A duplicate invoice appears after the retry.
 
-A plausible diagnosis is that the handler treats the retry as a new event. Ask the assistant to identify the evidence for that hypothesis and the next thing it would verify, such as whether the two invoice writes share an event ID. Use logs to check the hypothesis before changing the handler.
+A reasoning model might spend 3,000 hidden tokens testing hypotheses, such as clock skew, a race in the handler, or a missing idempotency check. It returns 200 visible tokens: "The handler is not idempotent on event ID; the retry creates a second invoice. Verify both rows share the event ID, then add a unique constraint." Your usage shows about 3,200 output tokens, not 200.
 
-## Where it shows up
+The timestamp request needs no reasoning. Sent to the same model at default effort, it may still spend hundreds of hidden tokens and several seconds.
 
-Use the simplest reliable path for tasks such as formatting timestamps or looking up known IDs. Consider testing a reasoning model for cases that need diagnosis, planning, or multi-step comparisons. Build a small set of representative cases and compare correct diagnoses, response time, and cost at different effort levels. Check whether the gain is consistent enough to justify routing similar requests there.
+## Interview answer
+
+Reasoning models like o1 and DeepSeek-R1 are LLMs trained with reinforcement learning on tasks with verifiable rewards, such as math with known answers and code with tests. The policy learns to produce long chains of thought that explore, check and backtrack, because that earns reward. DeepSeek used GRPO, which samples a group of answers per prompt and uses each answer's reward relative to the group mean as its advantage, so no separate value model is needed. At inference they scale test-time compute: more thinking tokens, more accuracy on hard problems. The production catch is that hidden reasoning tokens are billed as output and count against max output tokens. They add seconds of latency, and if the budget is too small you can get an empty answer and still pay. I route only hard multi-step tasks to them, cap effort, and keep extraction, classification and latency-critical chat on standard models.
+
+## Under the hood
+
+GRPO (Group Relative Policy Optimization, from DeepSeekMath, used for R1):
+
+```text
+for each prompt q:
+  sample G outputs o_1 .. o_G from the current policy
+  r_i  = verifiable reward for o_i   (answer correct? format correct?)
+  A_i  = (r_i − mean(r_1..r_G)) / std(r_1..r_G)
+
+ρ_i,t = π_θ(token_t of o_i | prefix) / π_old(token_t of o_i | prefix)
+
+J(θ) = mean over i, t of  min( ρ_i,t × A_i ,  clip(ρ_i,t, 1−ε, 1+ε) × A_i )
+       − β × KL(π_θ ‖ π_ref)
+```
+
+- **G** is the group size. DeepSeekMath sampled 64 outputs per question.
+- **A_i** is the group-relative advantage. It replaces PPO's learned value model, which saves a second network as large as the policy.
+- **ρ** is the probability ratio between the new and old policy for each token. Clipping with **ε** keeps updates small, as in PPO.
+- **β × KL** keeps the policy close to a reference model so it does not drift into degenerate text.
+
+If all G answers get the same reward, every A_i is 0 and that prompt teaches nothing. Training data must be hard enough to fail sometimes and easy enough to succeed sometimes.
+
+DeepSeek-R1-Zero applied this directly to the base model with only rule-based rewards: answer accuracy, plus a format reward for putting reasoning inside think tags. No supervised fine-tuning and no neural reward model, which the team avoided because of reward hacking. Response length grew on its own during training. The released R1 added a small cold-start SFT set for readability, then RL, then rejection-sampled SFT, then a final RL stage. The team reported that process reward models and Monte Carlo tree search did not work well for them.
+
+Two ways to spend test-time compute:
+
+```text
+sequential:  one longer chain (more reasoning tokens)       → latency grows
+parallel:    N chains, then majority vote or a verifier     → cost grows N×, latency stays ~1 chain
+```
+
+Snell et al. (2024) showed the best split depends on difficulty, and that extra test-time compute on a smaller model can beat a larger model at matched FLOPs on easy and medium problems.
+
+Token accounting for one call:
+
+```text
+billed output = reasoning_tokens + visible_tokens
+max_output    ≥ reasoning_tokens + visible_tokens   (or the response is cut off)
+latency       ≈ TTFT + (reasoning_tokens + visible_tokens) / decode_rate
+```
+
+Reasoning tokens also occupy context and KV cache while generating (see the "KV cache" lesson). In multi-turn use, most APIs drop earlier turns' reasoning from the context. Check your provider's rules.
+
+## Numbers to know
+
+- **R1-Zero on AIME 2024.** Pass@1 rose from 15.6% to 71.0% during RL, and to 86.7% with majority voting over 64 samples (DeepSeek-R1 paper).
+- **Billing.** Reasoning tokens are billed at the output rate. OpenAI recommends reserving at least 25,000 tokens for reasoning plus output when starting out. As of 2025–2026, check the provider docs.
+- **Token budget controls.** OpenAI exposes reasoning effort levels such as low, medium and high. Anthropic's extended thinking takes a budget of at least 1,024 tokens that must be below max_tokens. As of 2025–2026, check the provider docs.
+- **Worked estimate.** 3,000 reasoning + 500 visible tokens means you pay for 7× the output you see.
+- **Latency.** At 60 tokens/s, 3,000 reasoning tokens add about 50 seconds before the answer finishes.
+- **Distillation.** DeepSeek distilled R1 into Qwen and Llama models from 1.5B to 70B parameters via SFT on about 800k R1-generated samples. See the "Distillation" lesson.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Standard model, direct answer | Fast, cheap, predictable | Weak on multi-step problems | Extraction, classification, formatting, live chat |
+| Standard model + CoT prompt | Cheap boost on multi-step tasks | Less reliable than trained reasoning | Moderate reasoning, tight budget |
+| Reasoning model, low effort | Most of the gain on medium tasks | Some hidden tokens and latency | Default for tasks that need reasoning |
+| Reasoning model, high effort | Best on hard math, code, planning | Many hidden tokens, tens of seconds | Offline, high-stakes, verifiable tasks |
+| Parallel sampling + vote | Accuracy gain without longer latency | N× cost | Short, comparable answers |
+
+## Failure modes
+
+- **Empty answer, full bill.** Max output tokens is too low, and reasoning consumes it all. Symptom: finish reason "length" or status "incomplete", reasoning tokens equal to the limit, no visible text. Fix: raise the limit or lower effort.
+- **Cost spike after a model swap.** Output token usage jumps 5 to 10× while visible length is flat. Check the reasoning-token field in usage. Route simple requests to a standard model.
+- **Timeouts.** Gateway or client timeouts tuned for 5 s chat kill 60 s reasoning calls. Stream, or raise timeouts for that route.
+- **Overthinking.** Long chains on trivial inputs, sometimes talking itself out of the right answer. Lower effort for simple routes.
+- **Prompting out of habit.** "Think step by step" and few-shot examples add little or hurt. The R1 paper reports few-shot prompting degraded R1. Use a clear zero-shot problem statement.
+- **Knowledge gaps.** Reasoning cannot invent facts the model lacks. Missing data needs retrieval, not more thinking.
+
+## Likely follow-ups
+
+**How is a reasoning model different from CoT prompting?** CoT prompting asks an unchanged model to write steps. A reasoning model was trained with RL so that long, self-checking chains are its default behavior, and it allocates more thinking to harder problems. It usually beats prompted CoT on hard math and code.
+
+**Why GRPO instead of PPO?** PPO needs a value model, roughly the size of the policy, to estimate advantages. GRPO estimates the baseline from the mean reward of a group of samples for the same prompt. That cuts memory and complexity, and binary verifiable rewards work well with group comparison.
+
+**Why are rewards "verifiable" and not from a reward model?** A learned reward model can be gamed: the policy finds outputs the model scores highly but that are wrong. Rule-based checks, such as an exact answer match or passing unit tests, are much harder to hack. This is also why the gains are largest in math and code.
+
+**When would you not use a reasoning model?** Latency-critical chat, simple extraction or classification, high-volume cheap tasks, and questions limited by missing knowledge rather than reasoning. Measure on your task. Often a standard model at a fraction of the cost matches it.
+
+## Common wrong answers
+
+- "Hidden reasoning is free because I don't see it." It is billed as output and counts against max output tokens.
+- "Reasoning models are trained on human-written step-by-step solutions." R1-Zero used only outcome-checking rewards, with no human-written chains.
+- "They run a search tree at inference." R1 generates one long chain token by token, and OpenAI describes o1 the same way. DeepSeek reported MCTS did not work well.
+- "Use the reasoning model everywhere for better quality." For simple tasks it adds cost and latency with no accuracy gain.
 
 ## Takeaway
 
-Choose reasoning effort based on the task and measured results. A better diagnosis earns its cost when it actually improves the outcome you care about.
+Reasoning models are RL-trained to spend test-time compute on long hidden chains. Budget for those tokens in cost, latency and max output, and route only the hard problems to them.
 
 ## Further reading
 
-- [Raschka's reasoning-model notebooks](https://github.com/rasbt/reasoning-from-scratch)
+- [DeepSeek-AI, DeepSeek-R1](https://arxiv.org/abs/2501.12948)
+- [Shao et al., DeepSeekMath (introduces GRPO)](https://arxiv.org/abs/2402.03300)
 - [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)

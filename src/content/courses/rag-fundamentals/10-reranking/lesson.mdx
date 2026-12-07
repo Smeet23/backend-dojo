@@ -1,34 +1,133 @@
 ## Pick the passage that actually answers the question
 
-Your retriever returns ten export articles for “Can members regenerate expired links?” Many mention expired links. The only passage that states who can regenerate them is fourth. You have room for just two passages in the answer prompt.
+Your retriever returns 50 export articles for "Can members regenerate expired links?" Many mention expired links. The only passage that says who can regenerate them is 14th. You have room for five passages in the prompt. The right passage is retrieved but ranked too low to be used.
 
 ## What it means
 
-A **reranker** takes a list of candidates from a first search stage and puts them in a better order for the specific query. Some rerankers use a model that reads the question and passage together. That can help it distinguish a passage containing the answer from one simply about the same topic.
+A **reranker** takes the candidate list from first-stage retrieval and reorders it with a more accurate, more expensive model that reads the query and each passage together.
 
-The first stage searches the full corpus cheaply and tries to retrieve a broad enough candidate list. The second stage can spend more work on each candidate because it sees only a small list. A reranker can improve order. A passage missing from that list needs to be found by retrieval first.
+Retrieval systems split the work into two stages because of a cost-accuracy wall:
+
+- **Stage 1 (recall).** Search millions of passages in milliseconds with BM25, dense embeddings or hybrid (lesson 9). The goal is "the right passage is somewhere in the top 50–200".
+- **Stage 2 (precision).** Score only those candidates with a cross-encoder, a late-interaction model or an LLM. The goal is "the right passage is in the top 3–10 that reach the prompt".
+
+A reranker can only reorder what stage 1 returned. If the right passage is not among the candidates, no reranker can find it.
 
 ## Example
 
-| First-stage rank | Passage | What it tells you |
+| First-stage rank | Passage | Content |
 | ---: | --- | --- |
 | 1 | Expired export links | Links expire after 24 hours |
-| 2 | Export troubleshooting | How to identify the error code |
+| 2 | Export troubleshooting | How to read the error code |
 | 3 | Export delivery | Which email receives the link |
-| 4 | Export permissions | Only workspace admins can generate a replacement link |
+| 14 | Export permissions | Only workspace admins can generate a replacement link |
 
-The query asks about permissions. A reranker can put **Export permissions** first and **Expired export links** second. If permissions never appeared in the ten candidates, improve candidate retrieval before tuning the reranker.
+The bi-encoder ranked passages 1–3 high because they are about expired export links. A cross-encoder reads "Can members regenerate…" together with each passage. It sees that only passage 14 answers *who can*, and moves it to rank 1. If the permissions passage had been at rank 300 and you rerank only the top 100, nothing changes. That is a retrieval problem: fix recall with hybrid search, query rewriting or chunking first.
 
-## Where it shows up
+## Interview answer
 
-Use reranking when correct passages often appear in the candidate list but below the cutoff you show to users or send to the language model. Record the candidates before reranking and the final evidence after reranking. That shows which stage is responsible for a miss.
+"Retrieval is two stages because of a cost-accuracy trade-off. A bi-encoder embeds the query and documents separately, so documents are pre-computed and searched with ANN in milliseconds. But the query and document never interact, so it can't tell 'about the topic' from 'answers the question'. A cross-encoder feeds the query and passage through one transformer with full attention between them. It's much more accurate, but nothing can be pre-computed, and cost is linear in candidates. So I retrieve 50 to 200 with hybrid search, rerank with a cross-encoder down to 3 to 10, and send those to the LLM. ColBERT sits in between: per-token embeddings pre-computed with a cheap MaxSim interaction. LLM rerankers are strongest but slowest. I log candidates before and after reranking so I can tell a recall miss from an ordering miss."
 
-Compare relevance at the final cutoff and end-to-end latency. Increase the candidate count only when the additional work helps recover useful passages.
+## Under the hood
+
+**Bi-encoder** (first stage):
+
+```text
+score(q, d) = E(q) · E(d)
+```
+
+- `E` is the embedding model, applied separately to query and document.
+- `E(d)` is computed once at indexing, and an ANN index searches all documents.
+- Query cost: one encoder pass plus an ANN lookup.
+
+**Cross-encoder** (reranker):
+
+```text
+score(q, d) = head( Transformer([CLS] q [SEP] d [SEP]) )
+```
+
+- Every query token attends to every passage token in every layer, which is where the accuracy comes from.
+- There is no reusable document representation, so each query needs N forward passes over (query + passage) tokens.
+- BERT-style cross-encoders have a 512-token limit. Long passages get truncated.
+
+**Late interaction (ColBERT):**
+
+```text
+score(q, d) = Σ over query tokens i of  max over doc tokens j of  (q_i · d_j)      ("MaxSim")
+```
+
+- `q_i` and `d_j` are per-token embeddings (128 dimensions in ColBERT). The document token vectors are pre-computed.
+- It is more expressive than one vector per document and far cheaper than a cross-encoder. It can rerank or even retrieve directly.
+- The cost is storage: one vector per token instead of one per passage. ColBERTv2 compresses them.
+
+**LLM rerankers:**
+
+- **Pointwise.** Prompt "Is this passage relevant to the query?" for each candidate and score by the probability of "yes". Calls run in parallel, but there is one call per candidate.
+- **Listwise** (for example RankGPT). Give the LLM a window of passages and ask for a permutation. Long lists are handled with a sliding window. It is sensitive to the order passages are presented in, and it costs a lot of input tokens.
+- **Pairwise.** Compare two passages at a time. It is accurate but needs many comparisons.
+
+**Latency grows linearly with the candidate count:**
+
+```text
+rerank latency ≈ ceil(N / B) × t_batch       (batches run one after another)
+tokens processed ≈ N × (query_tokens + passage_tokens)
+```
+
+- `N` is the number of candidates, `B` the batch size, and `t_batch` the time per batch on your hardware.
+- Doubling the candidates roughly doubles reranker time. So the candidate count is a latency knob, not a free recall knob.
+
+## Numbers to know
+
+| Item | Value |
+| --- | --- |
+| Typical funnel | Retrieve 50–200 → rerank → keep 3–10 |
+| Cross-encoder input limit | 512 tokens for BERT-based models (query + passage) |
+| Cost scaling | Linear in candidates and in passage length |
+| Worked latency | 200 candidates, batch 32 at 40 ms → 7 batches → 280 ms |
+| ColBERT token vector | 128 dimensions; one per document token |
+| Hosted rerank APIs | Billed per search or per document, as of 2025–2026; check the provider docs |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| No reranker | Lowest latency and cost | Topic-similar but non-answering passages fill the prompt | Retrieval quality already high, or latency is tight |
+| Cross-encoder | Large precision gains; small models run on CPU or a modest GPU | Linear in candidates; 512-token limit; no pre-computation | Default second stage, rescoring 25–200 candidates |
+| ColBERT (late interaction) | Pre-computed docs; reranks 1,000+ candidates cheaply; can serve as the retriever | Large token-level index; more complex serving | Big candidate pools under tight latency |
+| LLM reranker (pointwise/listwise) | Best on reasoning-heavy relevance; follows instructions | Slowest and most expensive; order bias; nondeterministic | Small pools, high-value queries, offline labeling |
+
+## Failure modes
+
+- **Recall miss blamed on the reranker.** The right passage never reached the candidate list. Log the candidate ids before reranking and compute recall@N at the candidate depth. If it's low, fix stage 1.
+- **p99 latency spike.** Candidate counts vary per query (for example 20 to 400 after fusion), so tail latency follows the largest pools. Cap N, use a smaller model, or run batches in parallel.
+- **Truncation.** Passages longer than the model's limit lose the answer sentence at the end. Chunk to fit, or score the best window of the passage.
+- **Domain shift.** A reranker trained on MS MARCO web queries misjudges legal or code passages. Evaluate on your own labeled queries and fine-tune if needed.
+- **Thresholding raw scores.** Cross-encoder scores aren't calibrated across queries, so a fixed cutoff drops good passages for some queries. Keep a top-k, or calibrate on labeled data.
+- **Lost diversity.** Several near-duplicate chunks all rerank high and crowd out a second needed fact. Deduplicate, or apply a diversity step after reranking.
+
+## Likely follow-ups
+
+**Why not use the cross-encoder for retrieval directly?** Its score depends on the query and passage together, so nothing can be pre-computed or indexed. Searching 10M passages would mean 10M forward passes per query.
+
+**How do you choose how many candidates to rerank?** Plot recall@N of the first stage against N and the reranker latency against N. Pick the knee where recall flattens, within the latency budget. 50–200 is typical.
+
+**When would you pick ColBERT over a cross-encoder?** When you must rerank large pools (1,000+) within tens of milliseconds and can afford a token-level index. Document representations are pre-computed, and only the cheap MaxSim runs per query.
+
+**Can an LLM be your reranker?** Yes, pointwise or listwise. It is often the most accurate on nuanced relevance, but it adds seconds and real cost per query and has position bias. Use it on small pools or to generate labels for training a cheaper cross-encoder.
+
+## Common wrong answers
+
+- "The reranker will find the missing passage." It only reorders candidates. Recall is set by stage 1.
+- "Rerank more candidates; it only helps." Latency and cost grow linearly. Past the recall knee, you pay for nothing.
+- "Bi-encoders and cross-encoders are the same model used differently." They are trained and served differently. One produces vectors, the other produces a score for a pair.
+- "Use the reranker score as a relevance probability with a fixed threshold." Scores are not calibrated across queries.
 
 ## Takeaway
 
-First retrieve enough promising candidates. Then use a query-aware reranker when the order of those candidates is the problem.
+Retrieve broadly with cheap bi-encoder or hybrid search, then spend expensive cross-attention on 50–200 candidates to choose the 3–10 that reach the prompt. Reranking fixes order, never recall.
 
 ## Further reading
 
+- [Nogueira and Cho, Passage Re-ranking with BERT](https://arxiv.org/abs/1901.04085)
+- [Khattab and Zaharia, ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT](https://arxiv.org/abs/2004.12832)
 - [Cohere reranking tutorial](https://docs.cohere.com/v2/docs/reranking-with-cohere)

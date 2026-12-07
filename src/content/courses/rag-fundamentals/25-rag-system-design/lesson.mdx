@@ -1,0 +1,145 @@
+## "Design a RAG system over 10 million documents"
+
+The interviewer slides one sentence across the table. A global engineering firm wants an assistant over 10 million documents: specs, contracts, emails and scanned drawings in four languages, with project-level permissions. You have 45 minutes. Strong candidates spend the first five asking questions and the next five doing arithmetic. Then they draw the pipeline.
+
+## What it means
+
+The question tests whether you can turn the RAG pieces from this course into one system with numbers attached. A complete answer covers, in order:
+
+1. **Requirements:** users, QPS, latency SLO, freshness, tenancy and ACLs, languages, document types, accuracy bar.
+2. **Sizing:** chunks, vectors, bytes, shards, replicas, ingestion cost.
+3. **Ingestion:** parse, chunk, embed, index, change data capture, deletes.
+4. **Retrieval:** hybrid BM25 plus ANN, fused with RRF, filtered by ACL and metadata, reranked.
+5. **Generation:** a grounded prompt with citations, and refusal when evidence is missing.
+6. **Latency and cost budget** per stage.
+7. **Evaluation and monitoring.**
+8. **Failure modes and scaling.**
+
+## Example
+
+**Clarify.** Assume the answers come back as: 5,000 employees, peak 50 QPS, p95 time to first token under 2 seconds, new documents searchable within 15 minutes, project-level ACLs, four languages, PDFs including scans.
+
+**Size it.**
+
+- 10M documents × about 5 chunks of about 500 tokens = **50M chunks**.
+- 50M vectors × 1,024 dims × 4 bytes ≈ **205 GB** raw float32.
+- int8: ≈ 51 GB. PQ at 128 bytes per vector: ≈ 6.4 GB, with full vectors on SSD for rescoring.
+- HNSW links at M = 16: about 2M × 4 = 128 bytes per vector, ≈ 6.4 GB.
+- Chunk text at about 2 KB each: ≈ 100 GB in a document store, plus a BM25 index of similar order.
+- Embedding the corpus once: 50M × 500 = 25 billion tokens. At an illustrative $0.02 per million tokens, that is about $500 (check current prices).
+
+**Choose the layout.** HNSW over int8 vectors: about 58 GB per full copy. Split it into 4 shards of about 15 GB by document ID hash, so a shard rebuild is quick and each node has headroom. Use 3 replicas for availability and read throughput. Each query fans out to all 4 shards and merges their top results.
+
+**Draw the pipeline.** Query → embed → parallel ANN (top 100) and BM25 (top 100) with an ACL filter → RRF fusion → cross-encoder rerank top 100 → top 8 → LLM with citations.
+
+## Interview answer
+
+"First I'd pin down QPS, latency SLO, freshness, ACLs, languages and document types. Then I'd size it. 10M docs at about five chunks each is 50M vectors; at 1,024 dims in float32 that's about 205 GB, so I'd use int8 to get to about 51 GB, or PQ if memory is tight, and rescore from full vectors. Ingestion is event-driven: parse with OCR and table handling, structure-aware chunks of 400–800 tokens, embed, and upsert into a sharded index. Deletes and ACL changes propagate within minutes. Retrieval runs BM25 and ANN in parallel with the ACL filter inside the search, fuses them with RRF at k = 60, reranks the top 100 with a cross-encoder and sends the top 5–10 to the LLM, which must cite chunk IDs. I'd budget about 300 ms before the LLM and keep TTFT under 2 seconds. Quality is gated by a golden set in CI, with faithfulness sampling and per-stage traces in production."
+
+## Under the hood
+
+**Sizing formulas.**
+
+```text
+vectors         = documents × chunks per document
+raw bytes       = vectors × dims × bytes per dim        (float32 = 4, int8 = 1)
+PQ bytes        = vectors × m                           (m subvectors, 8-bit codes)
+HNSW link bytes ≈ vectors × 2M × 4                      (bottom layer dominates)
+total RAM       ≈ (index bytes per copy) × replicas × headroom (≈ 1.3–1.5)
+embed tokens    = vectors × tokens per chunk
+```
+
+**Ingestion pipeline.**
+
+- **Change data capture:** subscribe to source-system events (or poll modified timestamps). Put changed document IDs on a queue.
+- **Parse:** a parser per type; OCR for scans; keep tables as rows with headers; detect the language.
+- **Chunk:** follow headings and sections; add the document title and section path to each chunk (contextual prefix).
+- **Embed:** batch calls; cache by hash of model version and text, so unchanged chunks are never re-embedded.
+- **Index:** upsert by chunk ID with metadata (project ID, ACL groups, language, date, doc type).
+- **Deletes:** delete by document ID across vector, BM25 and document stores. Graph indexes keep tombstones until compaction.
+- **Re-embedding:** a model upgrade means a full rebuild. Build a new index alongside the old one, then switch an alias.
+
+**Retrieval.** Reciprocal rank fusion merges the BM25 and ANN lists without calibrating their scores:
+
+```text
+RRF(d) = Σ over lists r of 1 ÷ (k + rank_r(d)),   k = 60
+```
+
+`rank_r(d)` is document d's rank in list r. BM25 catches part numbers, clause IDs and exact names. ANN catches paraphrases and cross-language matches with a multilingual embedder. Apply ACL filters inside each search (see the metadata filtering lesson). A cross-encoder reranks the top 50–100 fused candidates, and the best 5–10 go to the model.
+
+**Generation.** The system prompt says to answer only from the provided chunks, cite chunk IDs per claim, and say so when the evidence is missing. Post-check that every cited ID was in the context.
+
+**Latency budget** (illustrative p95, measure your own):
+
+| Stage | Budget |
+| --- | --- |
+| Query embedding | 20 ms |
+| ANN and BM25 in parallel, across shards | 40 ms |
+| RRF, metadata fetch | 10 ms |
+| Cross-encoder rerank of 100 candidates (GPU) | 100–150 ms |
+| Prompt assembly | 10 ms |
+| LLM time to first token on about 6K input tokens | 500–1,000 ms |
+| **Total to first token** | **about 0.7–1.2 s** |
+
+**Cost per query** (illustrative prices, check provider docs): 6,000 input tokens at $3 per million is $0.018, and 400 output tokens at $15 per million is $0.006. The LLM costs about $0.024 per query. Retrieval, reranking and infrastructure usually add less than the LLM. At 1 million queries a month, that is about $24,000 in LLM cost, so a semantic cache for common questions and a smaller model for easy ones are the main levers.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| 10M docs × 5 chunks | 50M vectors |
+| 50M × 1,024 dims float32 | ≈ 205 GB; int8 ≈ 51 GB; PQ 128 B ≈ 6.4 GB |
+| Chunk size | 400–800 tokens, structure-aware |
+| Candidates per retriever | top 50–100 each |
+| Rerank depth → final context | 50–100 → 5–10 chunks |
+| RRF constant | k = 60 |
+| Retrieval budget before the LLM | about 200–300 ms p95 |
+| Replicas | at least 2–3 for availability; more for QPS |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| HNSW, float32 | Best recall and latency | ≈ 205 GB plus links per copy | RAM is cheap relative to engineering time |
+| HNSW, int8 + rescoring | 4× less memory, small recall loss | Rescoring step | Default at this scale |
+| IVF-PQ or DiskANN | 30× or more less RAM | Lower raw recall; SSD reads; retraining | Growing toward a billion vectors |
+| Shared index with ACL filters | One index; simple ops | Filter selectivity hurts recall for small scopes | Many small tenants or projects |
+| Index per tenant | Isolation; no leakage risk | Many indexes to operate | Few large tenants or strict compliance |
+| Managed vector DB | Fast to ship; built-in replication | Cost at scale; less control | Small team, uncertain load |
+| Self-hosted (OpenSearch, Qdrant, pgvector) | Control; cost at scale | On-call burden | Team with infra experience |
+
+## Failure modes
+
+- **Index lag.** CDC falls behind, and new documents are not searchable for hours. Alert on queue age and on time from document update to searchable.
+- **ACL drift.** A user loses project access, but chunk metadata still lists them. Propagate permission changes as events, and re-check ACLs at answer time for high-risk data.
+- **Hot shard.** One shard holds a giant project and drives p99. Hash on document ID, not project, and watch per-shard latency.
+- **Reranker saturation.** At peak QPS, the GPU reranker queues and p95 doubles. Autoscale it, cap the rerank depth under load, and degrade to RRF order.
+- **Embedding model upgrade.** Mixed old and new vectors in one index silently break similarity. Rebuild in parallel and switch with an alias.
+- **Scanned documents.** OCR garbage produces chunks that never match. Track the share of empty or low-confidence pages per source.
+
+## Likely follow-ups
+
+**How does it scale to 100M documents?** Vectors grow to about 500M. int8 HNSW at about 580 GB per copy is now expensive, so move to IVF-PQ or DiskANN with full vectors on SSD, and add shards. The rest of the pipeline only grows horizontally.
+
+**How do you handle a 10× traffic spike?** Retrieval scales with replicas. The LLM is the bottleneck in both cost and rate limits. Use a semantic cache for repeated questions, route simple questions to a smaller model, and shed load by trimming rerank depth before failing requests.
+
+**How would you evaluate it before launch?** Build a golden set of 300–500 real questions per language with gold chunks and reference answers. Measure Recall@50 before reranking, nDCG@10 after it, and faithfulness and correctness with a validated judge (see the evaluating RAG answers lesson). Gate every change on it.
+
+**What do you monitor in production?** Per-stage latency, index freshness lag, empty-result rate, the share of answers that refuse, and faithfulness on a sampled stream. Also watch thumbs-down and escalation rates sliced by language and document type.
+
+## Common wrong answers
+
+- "Put everything in a vector DB and call the LLM." That skips sizing, BM25 for exact identifiers, reranking, ACLs and deletes, which are the parts the interviewer is grading.
+- "Use long context instead." Even at 1M tokens, 10M documents are billions of tokens. See the long context vs RAG lesson.
+- "Filter by permissions after retrieval." Post-filtering a global top-k returns almost nothing for small projects and risks leaks through caches and logs.
+- "Pick a vector DB first." The requirements and sizing decide the index type and layout. The product choice comes last.
+
+## Takeaway
+
+Clarify, size it, then draw ingestion, hybrid retrieval with ACL filters and reranking, cited generation, and a per-stage latency and cost budget. Close with evaluation, monitoring and how the design scales.
+
+## Further reading
+
+- [FAISS: Guidelines to choose an index](https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index)
+- [Elasticsearch reciprocal rank fusion](https://www.elastic.co/guide/en/elasticsearch/reference/current/rrf.html)
+- [Seven Failure Points When Engineering a Retrieval Augmented Generation System](https://arxiv.org/abs/2401.05856)

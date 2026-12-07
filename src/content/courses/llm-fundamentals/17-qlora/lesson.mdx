@@ -1,30 +1,108 @@
 ## When the model you want to adapt will barely fit
 
-Your team has a pretrained model and enough ticket labels to train a LoRA adapter. The training run runs out of GPU memory while loading the model and processing its first batches. Shrinking the storage used by the base weights can help.
+Your team wants a LoRA adapter on a 33B model, and the only machine available has one 48 GB GPU. In bf16 the frozen weights alone take about 66 GB, so the run fails before the first batch. QLoRA stores the frozen base in 4 bits and trains the adapter on top of it.
 
 ## What it means
 
-**QLoRA** combines LoRA adapter training with a frozen, quantized base model. In the original method, the base weights are stored using a 4-bit representation. The training system computes using higher precision where appropriate and updates the adapters. The low-bit base weights stay frozen.
+**QLoRA** (Dettmers et al., 2023) is LoRA training on a frozen base model quantized to 4 bits. The base weights are stored in a 4-bit format called **NF4**. During each forward and backward pass, the needed weights are dequantized to bf16 just for the matmul. Gradients flow through the frozen weights into the LoRA matrices, which are the only parameters updated.
 
-Picture two jobs. The base model supplies the existing capabilities, and the adapter learns changes for your task. QLoRA reduces the weight memory needed for the first job while still training the second.
+Two more tricks complete the method. **Double quantization** compresses the quantization constants themselves. **Paged optimizers** move optimizer state to CPU memory during memory spikes instead of crashing.
+
+Loading a 4-bit model only to answer questions is quantized inference (lesson 18). The adapter training is what makes it QLoRA.
 
 ## Example
 
-Suppose a support classifier’s training setup needs to fit on one GPU. Dropping the batch size saves some training memory, but the higher-precision base weights still occupy most of the device. The team tests a compatible 4-bit base and trains the adapter on the same examples.
+A 7B model with bf16 weights needs about 14 GB just to hold the base. Full fine-tuning would need about 112 GB (lesson 16). QLoRA brings the base down to about 3.5–4 GB.
 
-It then compares two things separately. First, did the new setup fit and run? Second, did the adapted model still handle the difficult support cases? A successful training run answers the first question. A held-out task evaluation answers the second.
+| Memory item (7B, QLoRA, all-linear r = 16) | Rough size |
+| --- | ---: |
+| NF4 base weights: 7B × 4 bits | ≈ 3.5 GB |
+| Quantization constants after double quantization | ≈ 0.1 GB |
+| LoRA params (≈ 40M) with bf16 weights, grads and Adam state | ≈ 0.5 GB |
+| Activations (batch, sequence length, gradient checkpointing) | 1 GB to 10+ GB |
+| CUDA context and framework overhead | ≈ 0.5–1 GB |
 
-## Where it shows up
+Weights are now the small part. Activations decide whether a 4,096-token batch fits. A run that loads fine can still run out of memory on the longest sequence.
 
-Consider QLoRA when you have chosen to adapt a model and base weight memory limits the training setup. Confirm that the framework and hardware support the quantized format. Model weights are only part of total memory. Adapter training also needs memory for intermediate computations and other training state, and long inputs or large batches can still exceed the limit.
+## Interview answer
 
-Loading a 4-bit model just to answer questions is quantized inference. The adapter training step is what makes the workflow QLoRA.
+QLoRA freezes the base model in 4-bit NF4 and trains bf16 LoRA adapters on top. Each matmul dequantizes the needed block of weights to bf16, computes, and discards the bf16 copy, so only the adapters get gradients and optimizer state. Double quantization shrinks the per-block scale constants from about 0.5 to about 0.127 bits per parameter, and paged optimizers spill optimizer state to CPU RAM during spikes. The paper fine-tuned a 65B model on a single 48 GB GPU and matched 16-bit LoRA quality on its benchmarks. The cost is slower training steps because of the dequantization work.
+
+## Under the hood
+
+```text
+Blockwise absmax quantization (block of 64 weights):
+  c     = max |w| over the block            (one fp32 constant per block)
+  q_i   = NF4 index nearest to w_i / c      (4 bits each)
+  ŵ_i   = c · NF4[q_i]                      (dequantize)
+
+Forward pass of one adapted layer:
+  h = dequant_bf16(W_nf4) · x + (α / r) · B·A·x
+
+Constant overhead per parameter:
+  no double quant:  32 / 64                 = 0.5 bits
+  double quant:     8 / 64 + 32 / (64·256)  ≈ 0.127 bits
+```
+
+- **NF4 (4-bit NormalFloat).** Pretrained weights are roughly zero-centered and normally distributed. NF4 places its 16 levels at quantiles of a normal distribution, so each level is used about equally often. The paper shows this beats both int4 and FP4 at the same size. It includes an exact zero.
+- **Blockwise scaling.** Each block of 64 weights gets its own absmax constant c. One outlier then only hurts the precision of its own block, not the whole tensor.
+- **Double quantization.** The fp32 constants cost 32 bits per 64 weights, which is 0.5 bits per parameter. QLoRA quantizes those constants to 8 bits in blocks of 256, with one fp32 constant per block. Overhead drops to about 0.127 bits per parameter. That is about 0.37 bits per parameter, or roughly 3 GB on a 65B model.
+- **Compute dtype.** NF4 is a storage format only. GPUs do not multiply in NF4. Weights are dequantized to bf16 per layer, used, and freed. This extra work makes steps slower than bf16 LoRA.
+- **Paged optimizers.** Using NVIDIA unified memory, optimizer state pages to CPU RAM when the GPU runs out, for example on a long sequence with gradient checkpointing. Training survives the spike at the cost of a slow step.
+- **Target modules.** The paper found LoRA on all linear layers was needed to match 16-bit full fine-tuning. Adapting only q and v lost quality.
+
+## Numbers to know
+
+- **Paper headline:** 65B model fine-tuned on one 48 GB GPU, down from more than 780 GB for 16-bit full fine-tuning.
+- **Guanaco 65B:** reached 99.3% of ChatGPT's score on the Vicuna benchmark after 24 hours on one GPU (as reported in the paper, judged by GPT-4).
+- **NF4 storage:** 4 bits per weight plus ≈ 0.127 bits of constants with double quantization, so 7B ≈ 3.6 GB, 65B ≈ 33.5 GB.
+- **Block sizes:** 64 weights per first-level constant, 256 constants per second-level constant.
+- **Rough GPU fit for QLoRA with modest sequence lengths:** 7–8B on a 16–24 GB GPU, 33B on 24–48 GB, 65–70B on 48 GB+ (activations decide the edge).
+- **Speed:** slower per step than bf16 LoRA because of dequantization. Measure on your hardware rather than quoting a fixed percentage.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| bf16 LoRA | Fastest LoRA steps; no quantization error in the base | Needs 2 bytes/param for the base | The base fits comfortably |
+| QLoRA (NF4) | Base at ≈ 0.5 bytes/param; one GPU for 33–70B | Slower steps; small quantization error; bitsandbytes/CUDA dependency | GPU memory is the binding constraint |
+| Full fine-tuning | Highest capacity | ≈ 16 bytes/param, multi-GPU sharding | Large data, large domain shift, big budget |
+| Smaller base with bf16 LoRA | Simpler stack, faster | Lower ceiling on quality | A smaller model already meets the bar |
+
+## Failure modes
+
+- **OOM after a successful load.** Activations grow with batch × sequence length. Fix with gradient checkpointing, smaller micro-batches with gradient accumulation, or sequence-length caps. Paged optimizers help with spikes, not with steady overuse.
+- **Merge into the 4-bit base.** Adding BA to dequantized NF4 weights and re-quantizing changes the result the adapter was trained against. Merge into the original bf16 weights instead, then quantize the merged model for serving if needed, and re-check quality.
+- **Serving mismatch.** The adapter was trained against NF4-rounded weights. Serving it on the bf16 base is usually fine, but verify. Small quality shifts are possible in either direction.
+- **Unsupported hardware or kernels.** bitsandbytes 4-bit needs supported GPUs and CUDA versions. Symptom: import errors or a silent fallback to slow paths.
+- **Slow throughput.** Steps are slower than bf16 LoRA. If the base already fits in bf16, QLoRA buys nothing but slower training.
+
+## Likely follow-ups
+
+**Why NF4 instead of plain int4?**
+Int4 spaces its 16 levels evenly, but weights cluster near zero and follow a bell curve. NF4 puts more levels where weights actually are, so it wastes fewer codes on rare large values. The paper reports better perplexity and task accuracy than int4 and FP4.
+
+**Are gradients computed through 4-bit weights?**
+Gradients flow through the frozen layer to reach earlier LoRA matrices, using the dequantized bf16 weights in the backward matmul. The base weights themselves get no gradient and no optimizer state. Only A and B are updated.
+
+**What does double quantization actually save?**
+It shrinks the per-block scale constants from 0.5 to about 0.127 bits per parameter. That is roughly 3 GB on a 65B model. It matters at the edge of a GPU's memory.
+
+**Why is QLoRA slower than LoRA?**
+Every forward and backward matmul first dequantizes the NF4 block to bf16. That is extra memory traffic and kernel work on every step. You trade time for memory.
+
+## Common wrong answers
+
+- "QLoRA trains the model in 4-bit." Only storage is 4-bit. Compute is bf16, and the trainable adapters are bf16.
+- "QLoRA updates the quantized weights." The base is frozen. Only the LoRA matrices change.
+- "Once the 4-bit model loads, training will fit." Activations and adapter optimizer state still grow with batch and sequence length.
+- "QLoRA is just LoRA plus bitsandbytes 8-bit." The paper's contributions are NF4, double quantization and paged optimizers, together with all-linear LoRA.
 
 ## Takeaway
 
-QLoRA combines a lower-precision frozen base with trainable adapters. Check both whether training fits and whether the result works on the target task.
+QLoRA stores the frozen base in NF4, dequantizes it to bf16 per matmul, and trains only LoRA adapters. It trades slower steps for fitting 33–70B fine-tuning on one GPU.
 
 ## Further reading
 
-- [QLoRA paper](https://arxiv.org/abs/2305.14314)
-- [Hugging Face PEFT quantization](https://huggingface.co/docs/peft/main/en/developer_guides/quantization)
+- [QLoRA: Efficient Finetuning of Quantized LLMs (Dettmers et al., 2023)](https://arxiv.org/abs/2305.14314)
+- [Hugging Face PEFT quantization guide](https://huggingface.co/docs/peft/main/en/developer_guides/quantization)

@@ -1,12 +1,17 @@
 ## A PDF table looks right until you extract the words
 
-The source PDF lists export limits for Free and Pro plans. The pages look fine. Your parser reads columns in the wrong order, and the indexed text puts Pro limits next to the Free label. A search result can be relevant and the answer can quote it faithfully while still giving the wrong limit.
+The source PDF lists export limits for Free and Pro plans. The page looks fine. Your parser reads the columns in the wrong order, and the indexed text puts the Pro limit next to the Free label. Retrieval finds the passage, the model quotes it faithfully, and the answer is still wrong.
 
 ## What it means
 
-**Document parsing** converts a source format such as PDF, HTML, or Word into text and structure the retrieval pipeline can use. A parser may preserve headings, list items, tables, and anchors. Scanned documents may need optical character recognition, or **OCR**, to turn visible page images into text.
+**Document parsing** converts PDF, HTML, Word, slides or scans into text plus structure that chunking and indexing can use: headings, reading order, lists, tables, captions, and page numbers. It is the first stage of the RAG pipeline, and every later stage inherits its errors. No reranker can recover a number that was attached to the wrong label at extraction.
 
-Parsing determines what facts reach chunking and search. Errors in reading order, table layout, or OCR can change what a passage means before the embedding model ever sees it.
+There are four families of tools:
+
+- **Plain text extraction** (e.g. PyMuPDF, pdfminer). Reads the PDF's text layer. Fast and cheap, but a PDF stores positioned glyphs, not paragraphs, so multi-column order, tables and headers come out scrambled.
+- **Layout-aware parsers** (e.g. Docling, Unstructured, Marker, cloud document-AI services). Run layout detection and table-structure models, then emit Markdown or JSON with headings, tables and reading order.
+- **OCR** (e.g. Tesseract, cloud OCR). Needed when there is no text layer: scans, faxes, photos. Usually combined with layout analysis.
+- **Vision-language approaches.** Either a VLM transcribes each page image into Markdown, or you skip text entirely and retrieve page images directly (ColPali).
 
 ## Example
 
@@ -17,20 +22,105 @@ The PDF has a two-column table.
 | Free | 3 |
 | Pro | 20 |
 
-The extracted output should preserve “Free → 3” and “Pro → 20.” A flat string such as “Free Pro 3 20” leaves those relationships implicit. Keep rows or another structured representation, and record the page or section so a reviewer can check the original.
+Plain extraction yields `Plan Daily exports Free Pro 3 20`. The relationship between plan and number is gone; a model must guess the pairing. A layout-aware parser emits the table as Markdown rows, and each row keeps `Free | 3` together.
 
-If a customer receives the wrong limit, inspect the original PDF and extracted passage side by side. If the passage already attaches 20 to Free, re-extract or correct the parsed source before tuning search.
+For a 40-row table, a common pattern is to index two things: an LLM-written summary (“Daily export limits per plan, Free through Enterprise”) for retrieval, and the raw Markdown or HTML table to hand the answer model. Record the page number and section path on both, so a citation can open page 12 of the source.
 
-## Where it shows up
+## Interview answer
 
-Parsing matters when importing tables, multi-column manuals, scanned receipts, or policy PDFs with headers and footnotes. Sample pages from each source format. Check whether headings, numbers, reading order, and key table relationships survive.
+“Parsing is where most RAG quality bugs actually start, so I treat it as its own stage with its own checks. For digital PDFs I use a layout-aware parser, not raw text extraction, because I need reading order, headings and table structure. Scans go through OCR. Tables get serialized to Markdown or HTML so rows stay intact, and big tables also get a short summary for retrieval. I strip repeated headers and footers, because they pollute every chunk and every embedding. Every chunk keeps page number, section path and document version for citations. For visually rich documents like slides, charts, or forms, I'd consider a VLM to transcribe pages, or ColPali-style page-image retrieval. At scale the parser is a batch job with real cost: I estimate pages × seconds per page ÷ workers, and route only hard pages to the expensive OCR or VLM path.”
 
-Keep source locations and versions with extracted content. This helps with citations and makes it easier to identify which extraction produced a surprising answer.
+## Under the hood
+
+A layout-aware pipeline typically runs:
+
+1. **Detect the type.** Is there a usable text layer? If not, or if it is garbage, send the page to OCR.
+2. **Layout analysis.** A detection model labels regions: title, paragraph, table, figure, header, footer, caption.
+3. **Reading order.** Order regions by columns and position, not by the order glyphs appear in the file.
+4. **Table structure.** Recover rows, columns, and merged cells; serialize to Markdown (simple tables) or HTML (merged cells, multi-row headers).
+5. **Clean-up.** Remove running headers, footers and page numbers: lines that repeat on most pages at the same position. Fix hyphenation across line breaks.
+6. **Emit structure.** Markdown or JSON with heading levels, so chunking can split on sections (see the Chunking strategies and Parent-child chunking lessons).
+
+Header and footer removal is usually a frequency rule:
+
+```text
+remove line ℓ   if   pages_containing(ℓ) ÷ total_pages ≥ θ   and ℓ sits in the top or bottom band
+```
+
+- `θ` is a threshold, commonly around 0.5 or higher; normalize digits so “Page 3 of 40” matches across pages.
+
+**ColPali** skips text extraction. A vision-language model (PaliGemma-based) embeds each page image into many patch vectors, and the query into token vectors. Scoring is ColBERT-style late interaction (see the Reranking lesson):
+
+```text
+score(q, page) = Σ_{i ∈ query tokens}  max_{j ∈ page patches}  q_i · p_j
+```
+
+- `q_i` is the i-th query token embedding; `p_j` is the j-th page patch embedding (128 dims).
+- Each query token finds its best-matching patch; the scores are summed (MaxSim).
+
+The cost is storage: about 1,030 vectors per page. At 128 dims × 2 bytes (bf16), that is 1,030 × 128 × 2 ≈ 264 KB per page, versus 4 KB for one 1,024-dim float32 vector. Pooling or quantization reduce this.
+
+Throughput planning:
+
+```text
+wall_time = pages × seconds_per_page ÷ workers
+```
+
+Example: 2,000,000 pages at 0.5 s per page on 40 workers is 25,000 s, about 7 hours.
+
+## Numbers to know
+
+| Quantity | Typical value |
+| --- | --- |
+| Plain text extraction | many pages per second per CPU core |
+| Layout-aware parsing | ≈ 0.5–several seconds per page on CPU; faster on GPU |
+| Cloud OCR, text only | on the order of $1–2 per 1,000 pages (as of 2025–2026, check the provider docs) |
+| Cloud table/form extraction | roughly 10× text-only OCR (as of 2025–2026, check the provider docs) |
+| ColPali storage | ≈ 1,030 × 128-dim vectors per page, ≈ 264 KB in bf16 |
+| Header/footer rule | repeats on ≥ ~50% of pages in the top or bottom band |
+| Worked estimate | 2M pages × 0.5 s ÷ 40 workers ≈ 7 hours |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Plain text extraction | Fastest, cheapest | Scrambled columns and tables; no headings | Simple single-column digital text |
+| Layout-aware parser | Reading order, headings, tables as Markdown | Slower; models to run; occasional table errors | Default for PDFs in production |
+| OCR | Text from scans and images | Recognition errors on numbers; cost per page | No text layer, or a broken one |
+| VLM page transcription | Handles charts, forms, odd layouts | Expensive per page; can hallucinate values | Visually rich pages, low volume |
+| ColPali page retrieval | No parsing pipeline; uses visual cues | ~1,000 vectors per page; answer model must read images | Slides, infographics, scanned reports |
+
+## Failure modes
+
+- **Scrambled reading order.** Two columns are interleaved line by line. Symptom: chunks read as nonsense; retrieval misses obvious answers. Fix: layout-aware parsing; spot-check multi-column pages.
+- **Broken tables.** Values attach to the wrong row or header. Symptom: correct page cited, wrong number answered. Fix: Markdown/HTML serialization; validate a sample of tables against the source.
+- **Empty or garbage text layer.** Scans return blank text, or a bad embedded OCR layer returns noise. Symptom: documents never retrieved. Fix: detect low characters-per-page or low dictionary-word ratio and route to OCR.
+- **Header/footer pollution.** “Confidential, Acme Corp, Page 3” appears in every chunk. Symptom: unrelated chunks look similar; BM25 matches boilerplate. Fix: strip repeated top/bottom lines before chunking.
+- **Lost provenance.** No page or section metadata survives. Symptom: citations cannot be checked. Fix: carry page number, section path and document version through chunking.
+- **OCR digit errors.** “8” read as “3” or a dropped decimal point. Fix: confidence thresholds, and human review for high-stakes numeric tables.
+
+## Likely follow-ups
+
+**How do you know parsing is the problem and not retrieval?** Look at the retrieved chunk text next to the source page. If the fact is wrong or missing in the chunk, no downstream fix helps. Keep a small regression set of tricky pages (tables, two-column, scans) and diff parser output on every parser change.
+
+**How do you handle large tables?** Serialize to Markdown or HTML so rows stay intact, and repeat header rows when splitting a long table across chunks. Index an LLM summary of the table for retrieval, and return the raw table for answering.
+
+**When would you use ColPali instead of parsing?** When meaning lives in the layout: slides, charts, forms, infographics. It avoids a fragile parse pipeline, but storage per page is hundreds of times larger, and the answer model must be multimodal to read the retrieved pages.
+
+**How do you parse 10 million pages affordably?** Use a cheap path for pages with a good text layer and simple layout, and route only scans and table-heavy pages to OCR or VLMs. Run it as a parallel batch job, make it idempotent per document hash, and only re-parse changed documents.
+
+## Common wrong answers
+
+- “Just use a PDF-to-text library.” Text extraction loses tables, columns and headings, which are where facts live.
+- “The LLM will figure out a flattened table.” It guesses the pairing, and wrong guesses look confident.
+- “Run OCR on everything.” It is slower, costs more, and adds recognition errors to pages that already had perfect text.
+- “Tune the reranker when answers cite the right page but give the wrong number.” Check the parsed chunk first; the number is probably already wrong there.
 
 ## Takeaway
 
-Inspect the extracted representation before indexing it. Retrieval can only find facts in the form it was given.
+Parse for structure, not just text: layout-aware extraction, OCR only where needed, tables as Markdown or HTML, headers and footers stripped, and page and section metadata kept for citations. Every later stage inherits parsing errors, so check them first.
 
 ## Further reading
 
-- [Docling project and examples](https://github.com/docling-project/docling)
+- [Docling project](https://github.com/docling-project/docling)
+- [Faysse et al., ColPali: Efficient Document Retrieval with Vision Language Models (2024)](https://arxiv.org/abs/2407.01449)

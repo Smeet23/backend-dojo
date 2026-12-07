@@ -1,0 +1,119 @@
+## The index no longer fits on the box
+
+A legal-research startup embeds 120 million case-law passages with a 1,536-dimension model. The raw float32 vectors alone take about 737 GB, and their HNSW cluster needs several large-memory machines per replica. Finance asks whether the same recall can be served for a tenth of the RAM. The answer depends on which index family you pick.
+
+## What it means
+
+An **approximate nearest-neighbor (ANN) index** returns most of the true nearest vectors without comparing the query to every vector. Each family takes a different shortcut:
+
+- **Flat (exact):** compare the query with every vector. Perfect recall, cost grows linearly with N.
+- **IVF (inverted file):** cluster vectors with k-means into `nlist` cells. At query time, scan only the `nprobe` cells whose centroids are closest.
+- **Product quantization (PQ):** compress each vector into a few bytes by splitting it into subvectors and storing a codebook index for each.
+- **Scalar quantization:** store each dimension in fewer bits: int8 (4× smaller) or 1 bit (binary, 32× smaller).
+- **HNSW:** a layered proximity graph you walk greedily (see the HNSW indexes lesson).
+- **DiskANN (Vamana graph):** a graph built so that a search needs few hops, laid out on SSD with compressed vectors in RAM.
+
+Families combine. IVF-PQ means IVF cells holding PQ codes. HNSW can index int8 vectors. DiskANN uses PQ codes in RAM to steer its walk.
+
+## Example
+
+Take the 120M passages at 1,536 dims.
+
+- Flat float32: 120M × 1,536 × 4 bytes ≈ 737 GB, and every query reads all of it.
+- int8 scalar quantization: ≈ 184 GB. Recall drops slightly. Rescoring the top candidates with full vectors recovers most of it.
+- Binary quantization: 1,536 bits = 192 bytes per vector, ≈ 23 GB. Use it only as a first pass, then rescore a larger candidate set.
+- PQ with 96 subvectors of 8 bits: 96 bytes per vector, ≈ 11.5 GB. That is 64× smaller than float32.
+- IVF-PQ with nlist = 65,536 and nprobe = 64: each query scans about 0.1% of the codes (64 ÷ 65,536), then rescores the top few hundred with full vectors kept on SSD.
+
+The startup moves to IVF-PQ or DiskANN for the bulk index. It keeps full vectors on disk for rescoring and checks Recall@10 against a flat baseline on 1,000 sampled queries.
+
+## Interview answer
+
+"Flat search is exact but scans everything, so I use it under about a million vectors or as the ground truth for measuring recall. HNSW is the default for in-memory indexes up to tens of millions: high recall, fast queries, but it stores full vectors plus graph links, so it is memory-heavy. IVF clusters with k-means and probes nprobe of nlist cells, and pairs well with product quantization, which turns a 6 KB vector into about 100 bytes. That is how you serve a billion vectors. int8 gives 4× and binary gives 32× compression; both need rescoring with full vectors. When RAM is the constraint, DiskANN keeps the graph and full vectors on SSD and only compressed codes in memory. I always report recall@k against flat search next to p99 latency and memory."
+
+## Under the hood
+
+**IVF.** Train `nlist` centroids with k-means on a sample, then assign each vector to its nearest centroid.
+
+```text
+cost per query ≈ nlist × d  +  (nprobe ÷ nlist) × N × d
+```
+
+`d` is the dimension and `N` the number of vectors. The first term finds the closest centroids. The second scans the vectors in the probed cells. Raising `nprobe` increases recall and latency together. FAISS guidance is nlist between 4√N and 16√N, trained on at least about 30 × nlist sample vectors.
+
+**Product quantization.** Split each d-dim vector into `m` subvectors of d/m dims. Run k-means on each subspace with 256 centroids, so each subvector becomes a 1-byte code.
+
+```text
+bytes per vector = m × (bits per code ÷ 8)          e.g. m = 96, 8 bits → 96 bytes
+float32 bytes    = d × 4                            e.g. 1,536 × 4 = 6,144 bytes
+distance(q, x)   ≈ Σ over j of  T_j[code_j(x)]
+```
+
+`T_j` is a lookup table of distances from the query's j-th subvector to the 256 centroids of subspace j. It is computed once per query. Distance to any stored vector is then m table lookups and adds, with no decompression. This is asymmetric distance computation: the query stays exact and only stored vectors are quantized.
+
+**Scalar quantization.** int8 maps each dimension's range onto 256 levels: 4 bytes become 1. Binary keeps only the sign of each dimension and compares vectors with Hamming distance, which is very fast. Both lose precision, so you **rescore**: fetch k × an oversampling factor (often 2–10×) candidates with the compressed index, then re-rank them with full-precision vectors.
+
+**HNSW recap.** Each vector links to about M neighbors per layer, and 2M on the bottom layer. Memory is full vectors plus roughly 2M × 4 bytes of links per vector. A search keeps a candidate list of size `ef_search`.
+
+**DiskANN / Vamana.** Vamana builds a single-layer graph with long-range edges, so a search needs few hops, and each hop is one SSD read. PQ codes in RAM decide which neighbor to visit next. Full vectors live on SSD next to their adjacency lists and are read for the final rescoring. The paper serves a billion-point index from one machine with 64 GB of RAM.
+
+**IVF-PQ at billion scale.** One billion vectors at 64 bytes of PQ code is 64 GB, which fits on one server or a few GPUs. The FAISS paper showed billion-scale search on GPUs with this design.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| 1,536-dim float32 vector | 6,144 bytes |
+| Same vector, PQ m = 96 at 8 bits | 96 bytes (64× smaller) |
+| int8 / binary compression vs float32 | 4× / 32× |
+| IVF nlist rule of thumb | 4√N to 16√N (1M vectors → 4,096 to 16,384) |
+| IVF training sample | at least about 30 × nlist vectors |
+| HNSW defaults | M = 16; pgvector ef_construction = 64, ef_search = 40 |
+| Flat search is fine up to | roughly 1M vectors, or any size as the recall ground truth |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Flat | Exact; no training; trivial updates | Linear scan; latency grows with N | Under ~1M vectors, heavy filters, recall ground truth |
+| IVF-Flat | Simple; fast build; cheap inserts | Needs k-means training; recall drops at cell edges; full vectors in RAM | Mid-size corpora, GPU search, batch workloads |
+| IVF-PQ | 30–100× less memory; billion scale | Lower raw recall; needs rescoring; retrain when data drifts | 100M+ vectors, RAM-bound |
+| HNSW | Best recall-latency curve in RAM; incremental inserts | Highest memory; slow build; deletes leave tombstones | Up to tens of millions of vectors with RAM to spare |
+| HNSW + int8 | 4× less vector memory, small recall loss | Rescoring step; graph links still cost RAM | HNSW quality on a tighter RAM budget |
+| DiskANN | Billion scale on one node; RAM holds only PQ codes | SSD reads per hop; slower build; SSD IOPS limit QPS | Corpus far larger than RAM, NVMe available |
+
+## Failure modes
+
+- **Stale IVF centroids.** The corpus shifts (a new product line, a new language) but centroids were trained on old data. Cells become unbalanced and recall drops. Watch cell-size skew and recall against flat. Retrain and rebuild.
+- **nprobe too low.** p50 latency looks great, but Recall@10 against flat is 0.7. Sweep nprobe and plot recall against latency.
+- **No rescoring after binary or PQ.** Relevant documents fall outside the top 10. Fetch 4–10× candidates and rescore with full vectors.
+- **HNSW out of memory.** The index silently spills to disk or is evicted, and p99 jumps from milliseconds to hundreds of milliseconds. Budget vectors plus links plus headroom, or move to int8 or DiskANN.
+- **Delete-heavy graphs.** Tombstoned nodes still sit in the graph. Recall and latency degrade until compaction or rebuild.
+- **Filters on top of ANN.** A narrow filter (one tenant) leaves too few matches in the probed cells or the visited graph. See the metadata filtering lesson.
+
+## Likely follow-ups
+
+**How do you choose nprobe?** Sweep it on a sample of real queries and plot Recall@10 against flat search versus p99 latency. Pick the knee of the curve that meets the recall target, often 0.95. Re-check after large data changes.
+
+**Why not PQ everything?** PQ distance is an approximation, so ranking among close candidates gets noisy. You almost always need a rescoring pass with full vectors. That means storing them somewhere, usually SSD, and paying for those reads.
+
+**How do updates differ across families?** Flat and IVF accept inserts cheaply: assign the vector to a cell and append it. HNSW inserts are fine, but deletes become tombstones that need periodic rebuilds. PQ and IVF codebooks are trained once and drift as data changes.
+
+**When does DiskANN beat HNSW?** When the corpus is several times larger than affordable RAM. HNSW is faster if everything fits in memory. DiskANN wins on cost per vector at hundreds of millions to billions.
+
+## Common wrong answers
+
+- "HNSW is always the best index." It is the best in RAM. At a billion vectors, its memory cost makes IVF-PQ or DiskANN the practical choice.
+- "PQ compresses each dimension to one byte." That is int8 scalar quantization. PQ encodes a whole subvector of several dimensions in one byte.
+- "Approximate search loses a fixed percentage of results." Recall depends on nprobe or ef_search, the data and the filters. You measure it against flat search; you don't assume it.
+- "Binary quantization is lossless with good embeddings." It throws away magnitude. It works only as a first pass with oversampling and rescoring.
+
+## Takeaway
+
+Pick the index by memory budget and scale: flat for small or ground truth, HNSW in RAM, IVF-PQ or DiskANN when vectors outgrow RAM. Always rescore compressed candidates and report recall against flat search.
+
+## Further reading
+
+- [FAISS: Guidelines to choose an index](https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index)
+- [Billion-scale similarity search with GPUs (FAISS paper)](https://arxiv.org/abs/1702.08734)
+- [HNSW paper](https://arxiv.org/abs/1603.09320)

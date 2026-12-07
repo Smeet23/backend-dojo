@@ -1,33 +1,121 @@
 ## Estimate the cost of a daily support workload
 
-Your assistant costs less than a cent per request in a test. The team expects 10,000 requests a day. Before rolling it out, you want to know what that workload might cost and why longer replies can change the estimate.
+Your assistant costs less than a cent per request in a test. The team expects 10,000 requests a day, long conversations, and maybe a reasoning model. Before launch you need a cost estimate you can defend, and you need to know which lever moves it most.
 
 ## What it means
 
-Hosted language models often charge by the amount of text processed and generated. Prices are commonly quoted per million tokens. **Input**, **cached input**, and **output** can carry different rates. A provider may also charge separately for other features. Use the rates and usage categories for the model you actually call.
+Hosted models bill per token, usually quoted per million tokens. A request has separate meters:
+
+- **Input tokens**: everything you send, including the system prompt, history, retrieved documents and tool definitions.
+- **Cached input**: input served from a prompt cache, at a discount (lesson 12).
+- **Output tokens**: everything the model generates, including hidden reasoning tokens.
+
+Output is priced several times higher than input. The cost of one request is each count times its own rate, added up. The cost of a product is that times traffic, plus the effects that make requests grow: conversation history, retries and reasoning.
 
 ## Example
 
-Suppose a model charges **$2 per million input tokens** and **$8 per million output tokens**. Use these hypothetical rates to estimate a typical request.
+Suppose a model charges **$2 per million input tokens** and **$8 per million output tokens**. These are hypothetical rates.
 
-| Usage | Count | Rate per million | Cost |
+| Usage | Tokens | Rate per million | Cost |
 | --- | ---: | ---: | ---: |
 | Input | 2,000 | $2 | $0.004 |
 | Output | 500 | $8 | $0.004 |
 | Total | 2,500 | | $0.008 |
 
-Output uses one quarter as many tokens as input and costs the same in this example. At 10,000 similar requests per day, the estimate is **$80 per day**. If the typical reply grows to 1,000 output tokens, the estimate rises to **$120 per day** at the same traffic.
+Output is a quarter of the tokens and half the cost. At 10,000 requests per day, the bill is **$80 per day**. If replies grow to 1,000 tokens, it rises to **$120 per day**.
 
-Now suppose the API reports 2,000 input tokens and says 1,500 of them were cached. If those 1,500 are included in the total, apply the uncached rate to 500 tokens and the cached rate to 1,500.
+Now add caching. The API reports 2,000 input tokens, of which 1,500 were cached at $0.50 per million. Bill 500 at $2 and 1,500 at $0.50: $0.001 + $0.00075, plus $0.004 output, for **$0.00575**.
 
-## Where it shows up
+## Interview answer
 
-Before adding a model to a product, sample usage from short, ordinary, and unusually long requests. Track the token categories separately and use the provider’s usage fields to check your estimate. When costs rise, look for a cause you can change, such as unnecessarily long responses, a growing conversation transcript, or repeated retries.
+"Cost is input tokens times the input rate plus output tokens times the output rate, and output is usually four to five times more expensive. That is because decode is memory-bound. Every output token needs its own forward pass that reads all the weights and the KV cache, while the prompt is processed in one parallel pass. Three things make bills surprise people. Chat history is resent every turn, so conversation cost grows roughly with the square of the number of turns. Reasoning tokens are billed as output even though you never see them. And retries multiply everything. To cut cost, I cache the static prefix, route easy traffic to a smaller model, cap output length, and move offline work to the batch API at about half price."
+
+## Under the hood
+
+**Why output costs more.** Lesson 5 covered prefill and decode. Prefill runs all prompt tokens through the model at once, so the GPU does many operations per byte it loads, and it is compute-bound. Decode produces one token per sequence per step. Each step reads every weight and the whole KV cache from GPU memory to do a small amount of math, so it is memory-bandwidth-bound.
+
+```text
+decode time per step ≳ (weight bytes + KV cache bytes) ÷ memory bandwidth
+example: 8B model in fp16 ≈ 16 GB of weights
+         16 GB ÷ 3.35 TB/s (H100 SXM HBM) ≈ 4.8 ms per step  →  ≤ ~200 tokens/s for one sequence
+```
+
+Batching spreads the weight reads across many sequences. But each sequence's KV cache still has to be read, and long outputs keep that cache in memory for longer. So one output token uses far more GPU-time than one input token, and prices reflect that.
+
+**Multi-turn growth.** A chat API is stateless, so each turn resends the whole history.
+
+```text
+input on turn i ≈ S + i × t
+total input over N turns ≈ N × S + t × N(N + 1) / 2
+```
+
+- `S` is the fixed prefix: system prompt and tool definitions.
+- `t` is the tokens each turn adds to history (user message plus reply).
+- The second term grows with N², so doubling the conversation length roughly quadruples its input cost.
+
+With S = 1,000, t = 500 and N = 20, total input is 20,000 + 500 × 210 = 125,000 tokens. One turn alone is 1,500 tokens. Prompt caching (lesson 12) bills the repeated history at the cached rate, and summarizing old turns caps `t × N`.
+
+**Reasoning tokens.** Reasoning models (lesson 10) generate a hidden chain of thought before the answer. Those tokens are billed at the output rate and count against the output-token limit. Usage reports them separately, for example `reasoning_tokens`. A 200-token answer can carry thousands of reasoning tokens.
+
+**Self-hosted cost.** You pay for GPU hours whether or not they are busy.
+
+```text
+$ per million tokens = GPU $ per hour ÷ (tokens per second × 3,600) × 1,000,000
+```
+
+Example: a $2 per hour GPU serving 1,500 tokens per second in aggregate makes 5.4M tokens per hour. That is about $0.37 per million at full load. At 25% average utilization, the effective price is four times higher, about $1.48 per million. Utilization is usually the deciding variable.
+
+## Numbers to know
+
+- **Output to input price ratio:** about 4–5× on major hosted models (as of 2025–2026, check the provider docs).
+- **Batch APIs:** about 50% off, with results within 24 hours (OpenAI Batch API, Anthropic Message Batches; check the provider docs).
+- **Cached input:** about 50–90% off the input rate, depending on the provider.
+- **Tokens per English word:** about 1.3, or about 4 characters per token (lesson 1).
+- **Multi-turn:** S = 1,000, t = 500, 20 turns gives 125,000 input tokens, about 80× a single turn.
+- **Retries:** a 10% failure rate with one retry multiplies calls by 1.1 (lesson 11).
+- **Self-hosted:** $2 per hour at 1,500 tokens per second is about $0.37 per million at 100% utilization, and four times that at 25%.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Frontier model for everything | Best quality, one code path | Highest price per token | Low volume or hard tasks |
+| Router or cascade to a small model | Often a large cut on easy traffic | Routing errors, two models to evaluate | High volume with mixed difficulty |
+| Batch API | About 50% off | Hours of latency | Offline jobs: evals, backfills, nightly summaries |
+| Prompt caching | Cheaper repeated input, lower TTFT | Layout constraints, write premium at some providers | Long static prefixes, multi-turn chat |
+| Self-hosting | Cheapest per token at high, steady utilization | Ops work, idle GPUs cost money | Large steady volume, privacy needs |
+
+## Failure modes
+
+- **Quadratic chat cost.** Symptom: cost per conversation rises much faster than turns. Notice it by plotting input tokens per turn index. Fix: cache, summarize or window the history.
+- **Hidden reasoning spend.** Symptom: output tokens jump while visible answers stay short. Fix: lower the reasoning effort, or route simple requests to a non-reasoning model.
+- **Retry storms.** Validation failures or timeouts trigger retries that multiply cost. Track calls per user request, not just requests.
+- **Runaway outputs.** A missing `max_tokens` lets a loop generate thousands of tokens. Set limits and alert on the p99 of output tokens.
+- **Context stuffing.** Retrieval sends 20 chunks when 5 would do. Measure answer quality against the number of chunks and trim.
+- **Idle self-hosted GPUs.** The cost per token looks cheap on a benchmark and expensive on the invoice. Track utilization.
+
+## Likely follow-ups
+
+**Why are output tokens more expensive than input tokens?** Input is processed in one parallel prefill pass, which keeps the GPU's compute busy. Each output token needs its own decode step, which reads all the weights and the KV cache for little math. So output uses much more GPU-time per token.
+
+**How would you cut this bill by 5×?** First measure where tokens go: input versus output, by feature, by turn. Then stack levers. Cache the static prefix, route easy requests to a smaller model, cap and tighten output, trim retrieved context and history, and move offline work to batch. Each lever must be checked on the eval set so quality does not drop.
+
+**When does self-hosting beat the API?** When volume is high and steady enough to keep GPUs busy, so the price per token at real utilization falls below the API price. Add the engineering and on-call cost. Low or spiky traffic usually favors the API.
+
+**How do you estimate cost before launch?** Sample real or realistic requests, including long and unusual ones. Measure the input, cached and output tokens for each. Multiply by traffic, then add margins for retries and conversation growth.
+
+## Common wrong answers
+
+- **"Output costs more because providers charge for the value of the answer."** The main reason is compute: decode is memory-bound and serial.
+- **"Cost grows linearly with conversation length."** History is resent every turn, so total input grows roughly quadratically.
+- **"Reasoning is free because I never see it."** Reasoning tokens are billed as output.
+- **"Self-hosting is cheaper because there is no per-token fee."** The GPU bills by the hour, so cost per token depends on utilization.
 
 ## Takeaway
 
-Multiply each token count by its own rate and add the results. Estimate the typical request and inspect unusually expensive ones separately.
+Bill each token type at its own rate, then watch the multipliers: history, reasoning, retries and idle GPUs. Output is expensive because decode is memory-bound.
 
 ## Further reading
 
 - [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+- [OpenAI Batch API](https://developers.openai.com/api/docs/guides/batch)

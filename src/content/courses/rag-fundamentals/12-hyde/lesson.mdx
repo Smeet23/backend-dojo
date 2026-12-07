@@ -1,32 +1,106 @@
 ## Search with what a relevant passage might sound like
 
-A customer asks “How can I get my export email again?” Your help center uses language such as “regenerate an expired download link” and “request a replacement export.” The user’s short question gives the encoder little context. HyDE tries another way to create a search vector.
+A customer asks “How can I get my export email again?” Your help center says “regenerate an expired download link” and “request a replacement export.” The short question shares almost no words, and little meaning, with the passage that answers it. HyDE builds the search vector from a different input.
 
 ## What it means
 
-**HyDE** is short for **Hypothetical Document Embeddings**. Given a question, a language model drafts a short passage that resembles a possible answer. The system embeds that draft and uses the vector to retrieve real documents from the corpus. The draft can contain useful search language and may contain guesses.
+**HyDE** stands for **Hypothetical Document Embeddings** (Gao et al., 2022). Given a question, an instruction-following LLM writes a short passage that *would* answer it. The system embeds that fake passage and uses the vector to search the real corpus. The draft is never shown to the user and never used as evidence.
 
-This changes how the system forms the search input. You compare the draft vector with real passage embeddings, then read the actual passages. The final response should be supported by sources you retrieved.
+The idea rests on an asymmetry. Questions and answers look different, so a question vector sits far from its answer vectors. A draft answer, even with wrong details, looks like an answer: same register, same vocabulary, same length. Its vector lands in the neighborhood of real answers.
+
+The paper's goal was **zero-shot dense retrieval**: good retrieval with no relevance labels and no fine-tuning. It paired an off-the-shelf instruction model (InstructGPT) with an unsupervised encoder (Contriever).
 
 ## Example
 
 1. The user asks “How can I get my export email again?”
-2. The model drafts “A user can request a replacement download link when the previous email link expires.”
-3. Embed that draft and search the export help corpus for related passages.
-4. The real guide says only workspace admins can generate a replacement. Use that rule in the answer.
+2. The LLM drafts: “If your export download link has expired, open Reports and choose Regenerate link. A new email is sent. Links are valid for 7 days.”
+3. Embed the draft (and the query) and search the export help corpus.
+4. The real guide says links last 24 hours and only workspace admins can regenerate them. The answer uses that, not the draft.
 
-The draft used the words “replacement” and “expires,” which may help retrieve the right article. The actual guide supplies the role restriction. If the draft guessed “all members can renew,” that guess would still be a poor basis for the answer.
+The draft supplied “expired,” “download link” and “regenerate,” which pull the right article into the top results. It also invented “7 days.” That hallucination is harmless for retrieval, because the embedding mostly captures topic and style. It would be harmful if the draft ever leaked into the answer.
 
-## Where it shows up
+## Interview answer
 
-Try HyDE when short or vague questions consistently miss passages that use substantially different vocabulary, and you can afford the extra model call. Compare it with embedding the original query or rewriting it directly. Evaluate relevant hits, latency, and failures caused by incorrect guesses in the generated passage.
+“HyDE fixes the query-document asymmetry in dense retrieval. Instead of embedding the short question, I have an LLM write a hypothetical answer passage, embed that, and search with it. In the paper they sample several drafts and average their embeddings together with the query embedding, which smooths out any one draft's hallucinations. It was designed for zero-shot retrieval: no relevance labels, no fine-tuning. The draft is only a search key; the answer comes from the real retrieved passages. The costs are a full LLM generation on the critical path, often one to three seconds, and a failure mode when the LLM doesn't know the domain: the drafts then point at the wrong region of the space. If I have labeled query-passage pairs, fine-tuning the embedder is usually the better long-term fix.”
 
-A precise error code has search value of its own. Carry it through the request or try an exact lookup before reaching for a generated passage.
+## Under the hood
+
+The paper generates N hypothetical documents and averages their embeddings together with the original query's embedding:
+
+```text
+v_q = 1/(N + 1) × [ f(q) + Σ_{k=1..N} f(d̂_k) ]
+```
+
+- `f` is the document encoder (the same one used to index the corpus).
+- `q` is the user's query; `f(q)` keeps the query's own signal in the vector.
+- `d̂_k` is the k-th hypothetical document, sampled from the LLM with nonzero temperature so the drafts differ.
+- `N` is the number of drafts; `v_q` is the final search vector, scored against the index as usual (cosine or inner product).
+
+Averaging works like an ensemble. Details that differ between drafts (one says 7 days, another 30 days) partly cancel. Content that every draft shares (expired, download link, regenerate) survives. The paper argues that the encoder acts as a lossy bottleneck: it keeps relevance-bearing patterns and drops many factual specifics.
+
+The added latency is a generation on the critical path:
+
+```text
+t_hyde ≈ TTFT + draft_tokens ÷ decode_speed
+```
+
+- `TTFT` is time to first token of the generation call.
+- `draft_tokens` is the draft length, typically 100–200 tokens.
+- `decode_speed` is output tokens per second. Decode is memory-bandwidth bound (see the KV cache lesson in LLM fundamentals), so long drafts are slow.
+
+Sampling N drafts in one batched call (an `n` parameter) costs roughly one draft of wall time but N times the output tokens.
+
+## Numbers to know
+
+| Quantity | Typical value |
+| --- | --- |
+| Drafts per query | 1 in many production setups; several in the paper, averaged with the query |
+| Draft length | ≈ 100–200 tokens |
+| Added latency | ≈ 1–3 s for a 150-token draft on a hosted model |
+| Worked estimate | 250 ms TTFT + 120 tokens ÷ 60 tok/s = 250 + 2,000 = 2,250 ms |
+| Extra output tokens | N × draft length per query |
+| Retrieval cost after the draft | unchanged: one vector search |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Embed the raw query | Fastest; no LLM call | Short queries embed poorly against long passages | Queries are already descriptive; latency is tight |
+| HyDE | Zero-shot gains; no labels; no reindexing | Full generation on the critical path; hallucination bias | No training data; general-knowledge domain; latency budget allows seconds |
+| Query rewriting / multi-query | Cheaper (short outputs); works for BM25 too | Still question-shaped, so asymmetry remains | Vocabulary mismatch or chat follow-ups |
+| Fine-tune the embedder | Fixes asymmetry at the model level; no per-query cost | Needs labeled or synthetic pairs; reindex the corpus | You have or can synthesize query-passage pairs |
+| Asymmetric / instruction embedders | Query and passage encoded differently by design | Model choice and reindexing | Starting fresh or already re-embedding |
+
+## Failure modes
+
+- **LLM lacks domain knowledge.** On private product names, internal jargon, or niche science, the draft describes the wrong thing. Symptom: HyDE recall is below raw-query recall on those slices. Fix: evaluate per query segment and fall back to the raw query where HyDE loses.
+- **Hallucination pulls retrieval.** Drafts confidently assume a paid plan or a wrong version, and the vector lands near those documents. Symptom: plan-specific questions retrieve the other plan's pages. Fix: include the query vector in the average, sample several drafts, and pass explicit constraints into the drafting prompt.
+- **Draft leaks into the answer.** The generator sees the draft and repeats its invented facts. Fix: never put the draft in the answer prompt; answer only from retrieved passages.
+- **Latency blowout.** p95 jumps by seconds. Fix: short drafts, a small fast model, caching drafts for repeated queries, or applying HyDE only to queries a cheap classifier flags as short or vague.
+- **Exact identifiers lost.** An embedding of a draft does not match `E-1402` reliably. Fix: keep a BM25 path on the original query (see the Hybrid search lesson).
+
+## Likely follow-ups
+
+**Why does a hallucinated document still help retrieval?** Retrieval needs the vector to land near real answers, not to be true. The encoder mostly captures topic, vocabulary and form, so a wrong number barely moves the vector. Averaging several drafts with the query reduces the effect further.
+
+**Why include the query embedding in the average?** It anchors the vector to what was actually asked. If all drafts drift in the same wrong direction, the query term limits how far the vector moves.
+
+**HyDE or fine-tuning the embedder?** HyDE is a zero-shot fix you pay for on every query. Fine-tuning pays once at training time and needs labeled or LLM-synthesized pairs, plus a full reindex. With a few thousand good pairs and steady traffic, fine-tuning usually wins on both latency and quality.
+
+**Does HyDE help BM25?** HyDE is defined for dense retrieval. Appending generated text to a keyword query is a related idea (query expansion, as in Query2doc), but the averaging step does not apply.
+
+## Common wrong answers
+
+- “HyDE embeds the documents differently.” The index is unchanged. Only the query-side vector changes.
+- “The generated document is used as context for the answer.” It is a search key only. Using it as evidence injects hallucinations.
+- “HyDE always beats embedding the query.” It helps most on short, under-specified queries in domains the LLM knows. It can lose on jargon-heavy private corpora and on exact-identifier lookups.
+- “It's basically free.” It adds a full generation, usually the slowest step before the final answer.
 
 ## Takeaway
 
-Use the hypothetical document to search. Use the real retrieved documents to establish what you can say.
+HyDE searches with an embedding of fake answers (several drafts averaged with the query) to close the question-answer gap without labels. Use it when you lack training data and can afford a generation per query; prefer fine-tuning the embedder once you have pairs.
 
 ## Further reading
 
-- [HyDE paper](https://arxiv.org/abs/2212.10496)
+- [Gao et al., Precise Zero-Shot Dense Retrieval without Relevance Labels (HyDE, 2022)](https://arxiv.org/abs/2212.10496)
+- [Wang et al., Query2doc: Query Expansion with Large Language Models (2023)](https://arxiv.org/abs/2303.07678)

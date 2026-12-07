@@ -1,33 +1,134 @@
+Every LLM you will be asked about is a stack of the same block repeated dozens of times. If you can draw that block and count its parameters, most architecture questions become easy.
+
 ## How autocomplete uses the sentence so far
 
-A calendar assistant is drafting “Your check-in is at 3”. The next piece might be “pm”, “:”, or something else. To choose well, the model needs information from the request, the words it has already written, and their order. A transformer is the architecture that turns those pieces into scores for the next token.
+A calendar assistant is drafting "Your check-in is at 3". The next token might be "pm", ":" or something else. To choose well, the model must use the request, the words it already wrote and their order. A transformer turns that sequence into a score for every token in the vocabulary.
 
 ## What it means
 
-For a typical text-generating transformer, the work proceeds in four parts.
+A **transformer** is a neural network built from identical **blocks**. Each block has two sublayers:
 
-1. **Represent the tokens.** Each token ID starts as a vector of numbers called an **embedding**. The model also incorporates information about each token’s position.
-2. **Use the context.** Attention lets a position draw information from other allowed positions. The last position can use clues from both the original prompt and the draft.
-3. **Refine the representation.** A feed-forward network transforms each position’s representation. A stack of transformer blocks repeats the attention and transformation steps.
-4. **Score possible continuations.** The final representation at the last position is used to score tokens in the vocabulary. The generation settings decide which token to select.
+1. **Attention** moves information between positions. The last position can pull in clues from the prompt and the draft.
+2. A **feed-forward network (FFN)** transforms each position on its own. It holds much of the model's stored knowledge.
 
-A transformer is the network that does this work. The tokenizer prepares its input and decodes its output.
+Before the first block, each token ID is looked up in an **embedding** table. After the last block, an **output layer** (the unembedding, or LM head) maps the final vector at each position to one score (logit) per vocabulary token. Sampling picks the next token, it is appended, and the loop repeats.
+
+There are three families:
+
+- **Decoder-only** (GPT, Llama, Mistral): causal attention, trained to predict the next token. Every modern chat LLM.
+- **Encoder-only** (BERT): bidirectional attention, trained to fill in masked tokens. Used for embeddings and classification.
+- **Encoder-decoder** (original Transformer, T5, BART): an encoder reads the input, a decoder generates output and attends to the encoder through **cross-attention**. Used for translation and summarization.
 
 ## Example
 
-Suppose the request includes “Check-in begins at 3:00 p.m.” and asks for a reminder. After generating “Your check-in is at 3”, the model scores continuations using both that draft and the supplied time. It might choose a colon, then “00”, then a piece representing “ p.m.”. At each step, it works with the sequence it has so far.
+The request contains "Check-in begins at 3:00 p.m." After "Your check-in is at 3", the last position attends back to "3:00 p.m." in the prompt. The FFNs refine that vector across 32 blocks. The output layer gives ":" a high logit, and the sampler picks it. Next step, the model runs again with ":" appended, then picks "00", and so on.
 
-The exact token pieces depend on the tokenizer. The sequence of operations is what matters here. Think **tokens → representations → next-token scores → one selected token**.
+Think **token IDs → embeddings → N blocks → logits → one sampled token**, repeated once per output token.
 
-## Where it shows up
+## Interview answer
 
-When a streaming API returns a reply piece by piece, you are seeing the result of repeated token generation. If an answer takes too long to finish, check whether the app is asking for unnecessarily long replies. If the first part is slow to appear, examine how much work the server must do on the prompt before it can produce an initial token.
+"Modern LLMs are decoder-only transformers. Tokens are embedded, then pass through L identical blocks. Each block is pre-norm: RMSNorm, causal multi-head attention, residual add, then RMSNorm, an FFN (usually SwiGLU), residual add. A final norm and the unembedding matrix give logits over the vocabulary. Parameters are about 12·L·d², roughly a third in attention and two thirds in the FFN. Training uses teacher forcing, so all positions are predicted in parallel under a causal mask. Generation is serial, one token per forward pass, which is why output tokens are slow and expensive."
+
+## Under the hood
+
+**One pre-norm block** (Llama style):
+
+```text
+h = x + Attention(RMSNorm(x))
+y = h + FFN(RMSNorm(h))
+```
+
+- `x` is the **residual stream**: one d-dimensional vector per position. Each sublayer reads it and adds its output back. Nothing overwrites it.
+- **RMSNorm** rescales a vector by its root-mean-square: `x / sqrt(mean(x²) + ε) × g`. It drops LayerNorm's mean subtraction and bias, which is cheaper and works as well.
+- **Pre-norm** (normalize before the sublayer) trains more stably in deep stacks than the original post-norm design.
+
+**FFN.** The classic version expands to 4d and back:
+
+```text
+FFN(x)    = W2 · GELU(W1 · x)                    W1: d → 4d, W2: 4d → d
+SwiGLU(x) = W2 · (SiLU(W1 · x) ⊙ (W3 · x))        hidden ≈ (8/3)·d
+```
+
+SwiGLU has three matrices instead of two, so the hidden size shrinks to about 8/3·d to keep the parameter count near 8d². Llama-2-7B uses d = 4,096 and hidden = 11,008.
+
+**Parameter count.** Per block, attention has four d×d matrices (W_Q, W_K, W_V, W_O) = 4d². The FFN has 2 × d × 4d = 8d². So:
+
+```text
+params ≈ 12 · L · d²  +  V · d   (+ V · d again if the output layer is untied)
+```
+
+- `L` is the number of blocks, `d` the hidden size, `V` the vocabulary size.
+- Norm weights and biases are tiny and ignored.
+- Check: GPT-3 has L = 96, d = 12,288. 12 × 96 × 12,288² ≈ 174B, plus about 0.6B of embeddings ≈ 175B.
+
+GQA shrinks W_K and W_V (see the Self-attention lesson), so modern models land slightly under the formula.
+
+**Logits and loss.** The final hidden state h at each position becomes `logits = W_U · h`, a V-dimensional vector. Softmax turns logits into probabilities. Training minimizes cross-entropy against the actual next token at every position.
+
+**Teacher forcing.** During training the whole sequence is known. One forward pass predicts all n next tokens at once, with the causal mask stopping each position from seeing the future. Inference has no future tokens, so it runs one forward pass per new token. Prefill is the exception: the prompt is processed in parallel. See the KV cache lesson for why that split matters.
+
+**Mixture of experts (MoE).** Replace the single FFN with E expert FFNs and a **router** that sends each token to the top-k experts. Total parameters grow, but compute per token only covers k experts. Mixtral 8x7B has 8 experts, top-2 routing, about 47B total and about 13B active parameters per token. Memory still has to hold all 47B.
+
+## Numbers to know
+
+| Model | L (blocks) | d (hidden) | Heads (Q / KV) | Params |
+| --- | ---: | ---: | --- | ---: |
+| GPT-2 small | 12 | 768 | 12 / 12 | 124M |
+| Llama-2-7B | 32 | 4,096 | 32 / 32 | 6.7B |
+| Llama-3-8B | 32 | 4,096 | 32 / 8 | 8.0B |
+| Llama-2-70B | 80 | 8,192 | 64 / 8 | 69B |
+| GPT-3 | 96 | 12,288 | 96 / 96 | 175B |
+
+- **Parameters:** about 12·L·d². Llama-2-7B: 12 × 32 × 4,096² ≈ 6.4B, plus 0.26B of embeddings and output.
+- **Split:** about one third attention, two thirds FFN.
+- **Inference compute:** about 2·N FLOPs per token for N parameters (one multiply and one add per weight). See the Scaling laws and training memory lesson.
+- **Weights in memory:** 2 bytes per parameter in fp16 or bf16. A 7B model needs about 14 GB before any KV cache.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Decoder-only | One simple objective, scales well, generates text | Causal only, so weaker per-token representations for classification | Chat, generation, general LLMs |
+| Encoder-only | Bidirectional context, small and fast | Cannot generate text | Embeddings, classification, reranking |
+| Encoder-decoder | Strong for input-to-output mapping | Two stacks to serve, less common in modern tooling | Translation, fixed-input summarization |
+| Dense FFN | Simple, predictable memory and latency | Compute grows with every parameter | Most deployments |
+| MoE FFN | More capacity per FLOP | All experts must sit in memory, routing imbalance | Large models where compute is the bottleneck |
+
+## Failure modes
+
+- **Slow long replies.** Each output token is a full forward pass. Symptom: total latency scales with output length while time to first token is fine. Fix: cap max_tokens, ask for shorter output. Details in the Serving and latency lesson.
+- **Slow first token.** Long prompts make prefill heavy. Symptom: high time to first token with short replies. Fix: trim the prompt or use prefix caching (see the Prompt caching lesson).
+- **Out of memory when loading.** Weights alone exceed the GPU. 70B in bf16 is about 140 GB. Fix: quantize (see the Quantization lesson) or shard across GPUs.
+- **MoE memory surprise.** A team budgets memory for 13B active parameters but must load all 47B of Mixtral. Fix: size memory by total parameters, compute by active parameters.
+- **Training instability in deep stacks.** Loss spikes and divergence. Pre-norm, RMSNorm and careful learning-rate warmup are the standard fixes.
+
+## Likely follow-ups
+
+**Why decoder-only and not encoder-decoder?**
+One stack and one objective (next-token prediction) scales simply and uses all training text without task-specific pairs. The same model handles any task phrased as text continuation. Encoder-decoder still does well on fixed input-to-output tasks, but tooling and scaling research converged on decoder-only.
+
+**What does the residual stream do?**
+It is the running vector per position that every sublayer reads from and adds to. Residual connections let gradients flow through dozens of blocks. They also let each block make a small edit instead of rebuilding the representation.
+
+**Why is training parallel but generation serial?**
+In training the full target sequence is known, so teacher forcing feeds it in and the causal mask hides the future. All positions train in one pass. In generation, token t+1 depends on the sampled token t, so steps cannot run ahead.
+
+**Where are most of the parameters?**
+In the FFNs, about two thirds of each block. In small models with big vocabularies the embedding and output matrices are also a large share. In MoE models the experts dominate total parameters.
+
+## Common wrong answers
+
+- **"Attention is where the parameters are."** Attention is about 4d² per block. The FFN is about 8d².
+- **"The model generates the whole reply in one pass."** It runs one forward pass per output token. Only the prompt is processed in parallel.
+- **"An MoE model with 13B active parameters needs 13B parameters of memory."** It needs memory for all experts. Only compute scales with active parameters.
+- **"BERT and GPT are the same architecture."** BERT is encoder-only with bidirectional attention and a masked-token objective. GPT is decoder-only and causal.
 
 ## Takeaway
 
-A text-generating transformer repeatedly uses the sequence so far to produce scores for the next token. That repeated loop explains why prompt size and response length affect different parts of a request.
+A decoder-only LLM is L pre-norm blocks of attention plus FFN on a residual stream, with about 12·L·d² parameters. Training predicts every position in parallel. Generation is one forward pass per token.
 
 ## Further reading
 
+- [Vaswani et al., Attention Is All You Need](https://arxiv.org/abs/1706.03762)
 - [Karpathy builds GPT](https://www.youtube.com/watch?v=kCc8FmEb1nY)
 - [Raschka's chapter 4 notebooks](https://github.com/rasbt/LLMs-from-scratch/tree/main/ch04)

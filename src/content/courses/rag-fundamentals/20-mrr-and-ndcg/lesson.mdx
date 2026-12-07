@@ -1,33 +1,135 @@
+import { EvRetrievalMetricsLab } from "@/components/widgets/EvRetrievalMetricsLab";
+
+Recall tells you whether evidence was found. Rank-aware metrics tell you whether the best evidence sits at the top, which matters once a reranker decides what the generator reads.
+
 ## Score which useful result appears first
 
-Two retrievers return the same passages. One leads with the exact export policy. The other leads with an overview that is relevant but less useful. If you only count the number of relevant hits, the two systems can look identical.
+Two retrievers return the same passages. One leads with the exact export policy. The other leads with an overview that is relevant but less useful. Recall and hit rate score them the same. You need a metric that cares about order and about how useful each result is.
 
 ## What it means
 
-**Reciprocal rank** for one query is 1 divided by the rank of the first result judged relevant. Score it as zero when none is found within the evaluation cutoff. **Mean reciprocal rank**, or **MRR**, averages that result across queries.
+**Reciprocal rank (RR)** for one query is 1 divided by the rank of the first relevant result, or 0 if none appears within the cutoff. **MRR** is the mean over queries. It only looks at the first relevant hit.
 
-**Normalized discounted cumulative gain**, or **nDCG**, uses graded relevance and gives more weight to early positions. Compute the discounted gains of the returned results, then divide by the gain of the ideal ranking for that query at the same cutoff. A simple version uses the relevance grade as its gain and divides each gain by log base 2 of rank plus one. Some libraries use other gain conventions. Keep the convention and judged set fixed when comparing runs.
+**nDCG@k** (normalized discounted cumulative gain) uses **graded** relevance, such as 0 to 3. Each result's gain is discounted by its position, so the sum rewards strong results near the top. The sum is divided by the best possible score for that query, giving a value from 0 to 1.
+
+**MAP** (mean average precision) uses binary relevance. It averages precision at each rank where a relevant document appears, so it rewards finding all relevant documents early.
 
 ## Example
 
-The exact policy has grade 3 and an overview has grade 1. Treat both as relevant for reciprocal rank. Each ranking starts with a relevant result and has reciprocal rank 1.
+The exact policy has grade 3, and the overview has grade 1. Both count as relevant for RR, and both rankings start with a relevant result, so RR = 1 for each.
 
-| Top two results | Discounted gain at 2 | nDCG@2 |
-| --- | ---: | ---: |
-| Exact policy, then overview | 3 + 1 × 0.63 = 3.63 | 1.00 |
-| Overview, then exact policy | 1 + 3 × 0.63 = 2.89 | About 0.80 |
+| Top two results | DCG@2, linear gain | nDCG@2 | DCG@2, exponential gain | nDCG@2 |
+| --- | ---: | ---: | ---: | ---: |
+| Exact policy, then overview | 3 + 1 × 0.631 = 3.63 | 1.00 | 7 + 1 × 0.631 = 7.63 | 1.00 |
+| Overview, then exact policy | 1 + 3 × 0.631 = 2.89 | 0.80 | 1 + 7 × 0.631 = 5.42 | 0.71 |
 
-The ideal list places the exact policy first. Its gain, 3.63, is the denominator for both examples. The second-position discount is approximately 0.63.
+The rank-2 discount is 1 / log2(3) ≈ 0.631. The exponential gain turns grade 3 into 2³ − 1 = 7. That penalizes misplacing the top result more heavily.
 
-## Where it shows up
+**A missed document changes the ideal.** Suppose a query has three judged documents: A (grade 3), B (grade 2) and C (grade 1). The retriever returns C, an irrelevant X, then A. B is never retrieved.
 
-Use MRR when getting the first good result near the top matters, such as looking up an error code. Use nDCG when several results are useful to different degrees and their order matters. Pair either with a coverage measure if important passages can be missing entirely.
+```text
+DCG@3  = 1/log2(2) + 0/log2(3) + 3/log2(4) = 1 + 0 + 1.5 = 2.50
+IDCG@3 = 3/log2(2) + 2/log2(3) + 1/log2(4) = 3 + 1.262 + 0.5 = 4.76   (ideal order A, B, C)
+nDCG@3 = 2.50 / 4.76 ≈ 0.53
+```
+
+If you build the ideal only from the retrieved list (A, C, X), IDCG is 3.63 and nDCG looks like 0.69. That version ignores B, the document the system missed.
+
+In the lab, grades run 0 to 3, grade 2 or higher counts as relevant for RR, and gains are linear. Its main NDCG figure uses the retrieved chunks in their best order as the ideal, so it only judges ordering. The note under it shows NDCG with the missed relevant chunks included in the ideal. That is the standard version. Add missed chunks and watch the two diverge.
+
+<EvRetrievalMetricsLab />
+
+## Interview answer
+
+MRR is the mean of 1 over the rank of the first relevant result. It fits tasks with one right answer, like an error-code lookup, and it's the official metric for MS MARCO passage ranking at cutoff 10. nDCG@k sums graded relevance discounted by log2 of rank plus one, then divides by the ideal DCG. I compute the ideal from all judged documents for the query, not just the retrieved ones, so a missed document costs points. It is BEIR's main metric, nDCG@10. By stage: recall@100 for candidate retrieval, nDCG@10 or MRR@10 for the reranker, and precision at the context size for what the generator reads.
+
+## Under the hood
+
+```text
+RR(q)  = 1 / rank of first relevant result in top k   (0 if none)
+MRR    = (1 / |Q|) × Σ_q RR(q)
+
+DCG@k  = Σ_{i=1..k} rel_i / log2(i + 1)                (linear gain)
+DCG@k  = Σ_{i=1..k} (2^rel_i − 1) / log2(i + 1)        (exponential gain)
+IDCG@k = DCG@k of the ideal ranking: ALL judged documents for q, sorted by grade, top k
+nDCG@k = DCG@k / IDCG@k                                (0 if IDCG@k = 0)
+
+AP(q)  = (1 / R) × Σ_{i=1..n} Precision@i × rel_i      (rel_i is 0 or 1)
+MAP    = (1 / |Q|) × Σ_q AP(q)
+```
+
+- **rank, i**: position in the result list, starting at 1.
+- **rel_i**: the relevance grade of the result at position i (0 if unjudged, by convention).
+- **log2(i + 1)**: the position discount. Rank 1 is divided by 1, rank 2 by 1.585, rank 3 by 2, rank 7 by 3.
+- **Exponential gain** (Burges et al., 2005) stresses highly relevant documents. Linear gain is the form in Järvelin and Kekäläinen (2002) and is common in libraries. trec_eval and pytrec_eval, used by BEIR, use linear gain. Report which one you use.
+- **R**: total relevant documents for q, including ones never retrieved. A missed relevant document lowers AP.
+
+MAP example: relevant documents at ranks 1 and 3, with 3 relevant in total. AP = (1/1 + 2/3) / 3 ≈ 0.56.
+
+**Which metric for which stage:**
+
+| Stage | Question | Metric |
+| --- | --- | --- |
+| Candidate retrieval (top 50 to 100) | Did the right documents get into the pool? | Recall@k (lesson 19) |
+| Reranker (top 10) | Is the best evidence at the top? | nDCG@10; MRR@10 for single-answer tasks |
+| Final context (top 3 to 5) | How much of what the generator reads is useful? | Precision@k, context precision |
+| Answer | Is the answer grounded and correct? | Faithfulness, correctness (lesson 23) |
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Position discounts, ranks 1 to 4 | 1.000, 0.631, 0.500, 0.431 |
+| MS MARCO passage ranking | Official metric MRR@10 |
+| BEIR | Main metric nDCG@10 |
+| Worked MRR | First relevant at ranks 1, 4 and none: (1 + 0.25 + 0) / 3 ≈ 0.42 |
+| Worked nDCG with a missed document | 2.50 / 4.76 ≈ 0.53, against 0.69 if the ideal ignores the miss |
+| Grade scale | Usually 0 to 3, or binary; exponential gain of grade 3 is 7 |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| MRR | Simple; matches one-right-answer tasks | Ignores everything after the first hit and ignores grades | Lookups, FAQ matching, known-item search |
+| nDCG@k | Graded relevance; rewards good order across the top k | Needs graded labels; result depends on gain and ideal conventions | Rerankers and ranked lists with mixed usefulness |
+| MAP | Rewards finding all relevant items early | Binary only; sensitive to incomplete labels | Multi-document questions with binary labels |
+| Recall@k | Shows whether evidence reached the stage | Blind to order within k | Candidate stage before reranking |
+
+## Failure modes
+
+- **IDCG from retrieved results only.** A retriever that misses relevant documents can still score near 1.0. Symptom: nDCG rises while recall@50 falls. Fix: build IDCG from all judged documents (qrels).
+- **Unjudged documents.** A new system surfaces good documents nobody labeled. They count as grade 0 and the new system looks worse. Fix: pool and label the top results of every system you compare.
+- **Mixed conventions.** One run uses exponential gain, another linear. Scores cannot be compared. Fix: fix the gain, cutoff and label set in the eval harness.
+- **MRR on multi-passage questions.** MRR is 1.0 when the first result is relevant, even if the other two needed passages are missing. Fix: pair MRR with recall or use nDCG.
+- **Ties.** Equal scores sorted in arbitrary order make the metric flap between runs. Fix: break ties deterministically, for example by document ID.
+
+## Likely follow-ups
+
+**Why divide by log2(i + 1) and not by i?**
+Log discounting falls off gently, so ranks 2 to 5 still earn meaningful credit. That models a user who scans a few results. A 1/i discount is far steeper and close to MRR's focus on the first result. Log discounting comes from the original DCG work, and log2(i + 1) is the form libraries share today, so scores can be compared.
+
+**Your nDCG@10 went up but answers got worse. How?**
+Check how IDCG is computed. If it uses only retrieved documents, a retriever that finds fewer relevant documents can still score well on order. Also check recall@k at the candidate stage and whether labels covered the new results. Then look at faithfulness in case retrieval is fine and generation regressed.
+
+**When would you pick MRR over nDCG?**
+When each query has one correct target and nothing else matters, such as an error code to its help page. With graded or multiple useful results, nDCG is better because it scores the whole top k.
+
+**How do you get graded labels?**
+Have annotators or a calibrated LLM judge rate each query and document pair on a 0 to 3 scale, with written definitions per grade. Label a pool from every system you compare. Check agreement on a shared sample before trusting the grades.
+
+## Common wrong answers
+
+- "nDCG divides by the best ordering of the results we returned." Standard IDCG uses all judged documents for the query, so misses are penalized.
+- "MRR averages the ranks, then inverts." MRR averages the reciprocals. 1 / mean rank gives a different number and has no way to score a miss.
+- "Ignore queries with no relevant hit when computing MRR." They count as 0. Dropping them inflates MRR.
+- "nDCG@10 is the metric for every stage." Candidate retrieval needs recall, because the reranker can only reorder what it gets.
 
 ## Takeaway
 
-MRR measures how early the first relevant hit appears. nDCG rewards putting the strongest evidence near the top.
+MRR measures how early the first relevant result appears, and nDCG measures how well the top k is ordered by usefulness. Compute IDCG from all judged documents, and pick the metric for each stage.
 
 ## Further reading
 
-- [Sentence Transformers retrieval evaluator](https://sbert.net/docs/package_reference/sentence_transformer/evaluation.html#informationretrievalevaluator)
+- [Järvelin and Kekäläinen, 2002: Cumulated gain-based evaluation of IR techniques](https://doi.org/10.1145/582415.582418)
 - [BEIR metric reference](https://github.com/beir-cellar/beir/wiki/Metrics-available)
+- [Sentence Transformers retrieval evaluator](https://sbert.net/docs/package_reference/sentence_transformer/evaluation.html#informationretrievalevaluator)

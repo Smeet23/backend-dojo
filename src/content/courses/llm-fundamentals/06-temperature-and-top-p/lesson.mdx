@@ -1,35 +1,127 @@
 import { LlmSamplingLab } from "@/components/widgets/LlmSamplingLab";
 
+The model never outputs a word. It outputs a score for every token in its vocabulary. Everything between those scores and the token you see is the sampler, and the sampler is where temperature, top-p and their relatives live.
+
 ## Why the same prompt can produce different replies
 
-Ask a writing assistant for a subject line about an upcoming maintenance window. One reply says “Scheduled maintenance on Friday.” Another says “Friday maintenance update.” Both are reasonable. The model assigns scores to possible next tokens, and sampling controls how the application chooses among them.
+Ask a writing assistant for a subject line about a maintenance window. One run says "Scheduled maintenance on Friday." Another says "Friday maintenance update." Same prompt, same model, same weights. The difference is a random draw from the next-token distribution, shaped by the sampling settings.
 
 ## What it means
 
-**Temperature** changes how much the scores favor the most likely tokens. Lower positive temperature concentrates more probability on high-scoring tokens. Higher temperature spreads probability more evenly among candidates.
+**Temperature** rescales the model's scores before they become probabilities. Low temperature sharpens the distribution toward the top token. High temperature flattens it so unlikely tokens get picked more often.
 
-**Top-p** limits which candidates are eligible. Sort by probability, then keep just enough of the highest-probability candidates to reach the threshold. Sample from those candidates after adjusting their probabilities to sum to one. The number of candidates can change from one token to the next.
+**Top-p** (nucleus sampling) truncates the candidate list. Sort tokens by probability, keep the smallest set whose cumulative probability reaches p, renormalize, and sample from that set. The number of kept tokens changes from step to step.
+
+**Top-k** keeps a fixed number of tokens. **Min-p** keeps tokens whose probability is at least a fraction of the top token's probability. **Penalties** push down tokens that already appeared. **Greedy decoding** always takes the top token. **Beam search** tracks several partial sequences and keeps the best-scoring ones.
 
 ## Example
 
-Say the probabilities for four possible opening words are 60%, 25%, 10%, and 5%. At **top-p = 0.80**, the first candidate alone reaches 60%, and the first two together reach 85%. The sampler keeps those two. A threshold of 0.95 keeps the first three.
+Four candidate opening words have probabilities 60%, 25%, 10% and 5% at temperature 1. With **top-p = 0.80**, the first token alone reaches 60%, and the first two reach 85%. The sampler keeps two tokens and renormalizes: 0.60 / 0.85 ≈ 71% and 0.25 / 0.85 ≈ 29%. With top-p = 0.95 it keeps three.
 
-Start the simulation at temperature **1** and top-p **80%**. Then lower the temperature and watch how many candidates are needed to reach the same cutoff. The lab shows the probability before filtering and the chance of choosing a token after filtering.
+The lab below uses exactly those four tokens. Its temperature slider runs from 0.3 to 2.0 and top-p runs from 30% to 100%. It applies temperature first, then the top-p cutoff, then renormalizes. Lower the temperature to 0.5 and watch the top token pass 80% on its own, so top-p = 0.80 keeps only one candidate.
 
 <LlmSamplingLab />
 
-## Where it shows up
+## Interview answer
 
-- **Drafting options for a human.** Try more variety when several answers can be equally useful, such as subject lines or product descriptions.
-- **Narrow tasks.** For ticket classification or record extraction, start with settings that favor the highest-scoring tokens. Use structured output and business validation when the result feeds software.
-- **Debugging quality.** Hold the prompt, model, and other settings fixed while testing one control. Judge the answers on real task examples.
+The model produces logits. The sampler divides them by temperature T and applies softmax, so T below 1 sharpens and T above 1 flattens, and T approaching 0 becomes greedy argmax. Then truncation removes the tail: top-k keeps a fixed count, top-p keeps the smallest set reaching cumulative mass p, and min-p keeps tokens above a fraction of the top probability. The survivors are renormalized and one is sampled. I use low temperature or greedy for extraction and classification, and around 0.7 with top-p 0.9 to 0.95 for open-ended text. I never rely on T = 0 for determinism, because serving stacks are not bit-reproducible. Beam search is for short, closed tasks like translation, not chat.
 
-A more concentrated selection can repeat the same mistake reliably. Evaluate correctness by checking the output against the task and its evidence.
+## Under the hood
+
+Temperature-scaled softmax over the logits:
+
+```text
+p_i = exp(z_i / T) / Σ_j exp(z_j / T)
+
+z_i  logit (raw score) for token i
+T    temperature, T > 0
+Σ_j  sum over every token in the vocabulary
+```
+
+Dividing by T keeps the ranking of tokens unchanged. It only changes the gaps. As T → 0 all mass moves to the argmax, so providers treat T = 0 as greedy. As T → ∞ the distribution approaches uniform. If you already have probabilities instead of logits, the same transform is p_i^(1/T) renormalized, which is what the lab computes.
+
+The truncation rules:
+
+```text
+top-k:  keep the k highest-probability tokens
+top-p:  sort descending, keep the smallest prefix with Σ p_i ≥ p
+min-p:  keep token i only if p_i ≥ min_p × p_max
+then:   p_i' = p_i / Σ(kept p)   and sample from p'
+```
+
+Min-p adapts to confidence. When the model is sure (p_max = 0.9), min_p = 0.1 removes everything under 0.09. When it is unsure (p_max = 0.2), the bar drops to 0.02 and more tokens survive.
+
+Penalties edit logits before temperature. The CTRL repetition penalty divides a positive logit by θ, or multiplies a negative one by θ, for any token already in the context. OpenAI-style penalties subtract from logits:
+
+```text
+z_j' = z_j − c_j × frequency_penalty − 1[c_j > 0] × presence_penalty
+
+c_j        how many times token j has appeared so far
+1[c_j > 0] 1 if token j has appeared at all, else 0
+```
+
+Frequency penalty grows with each repeat. Presence penalty is a flat one-time push toward new tokens.
+
+**Filter order.** Hugging Face transformers and vLLM apply penalties, then temperature, then truncation (top-k, top-p, min-p), then sample. Order matters: top-p on a temperature-sharpened distribution keeps fewer tokens. llama.cpp exposes the order as a setting, so check it when results differ across engines.
+
+**Why T = 0 is not bit-deterministic.** Floating-point addition is not associative. GPU kernels choose different reduction orders depending on batch size and how requests are batched together. A near-tie between two logits can flip, and after one different token the rest of the output diverges. Mixture-of-experts routing adds another batch-dependent path. Seed parameters on hosted APIs are documented as best-effort.
+
+**Beam search** keeps the B best partial sequences ranked by summed log-probability, usually with a length penalty. It suits short, closed outputs like translation. Chat models rarely use it. Holtzman et al. showed that maximizing likelihood in open-ended generation produces bland, repetitive text. Beam search also multiplies compute and KV cache by roughly B (see the KV cache lesson), and you cannot stream the final answer until a beam wins.
+
+## Numbers to know
+
+| Setting | Typical value | Note |
+| --- | --- | --- |
+| OpenAI temperature | default 1, range 0 to 2 | As of 2025–2026, check the provider docs. Some reasoning models accept only the default. |
+| Hugging Face defaults | temperature 1.0, top_k 50, top_p 1.0 | Sampling is off unless do_sample=True, so the default is greedy. |
+| Extraction or classification | T = 0 to 0.2 | Pair with structured outputs and validation. |
+| Open-ended chat or writing | T ≈ 0.7, top-p 0.9 to 0.95 | Common starting point; tune one knob at a time. |
+| Min-p | 0.05 to 0.1 | Lets you run higher T without gibberish. |
+| CTRL repetition penalty | θ ≈ 1.2 | Values much above that start damaging fluency. |
+| OpenAI frequency and presence penalty | range −2 to 2, default 0 | Small values (0.1 to 1) are typical. |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Greedy (T = 0) | Most repeatable, cheapest | Repetition loops, bland text, still not bit-exact | Extraction, classification, code completion |
+| Temperature + top-p | Diversity that adapts to model confidence | Tail can still leak through at high T | Default for chat and writing |
+| Top-k | Simple, fixed cost | Fixed k is too wide when confident, too narrow when unsure | Cheap guard alongside top-p |
+| Min-p | Scales the cutoff with confidence, stable at high T | Not supported by every hosted API | Creative generation, self-hosted engines |
+| Beam search | Highest-likelihood sequence for short targets | B× compute, generic text, no streaming | Translation, short constrained outputs |
+| Repetition penalties | Breaks loops | Also penalizes needed repeats (names, JSON keys, code) | Long free-form text that loops |
+
+## Failure modes
+
+- **Gibberish at high temperature.** Rare tokens from the long tail get sampled. Symptom: invented words, language switches. Fix: lower T, or add top-p or min-p.
+- **Repetition loops at low temperature.** Greedy output repeats a phrase until max tokens. Symptom: finish reason is length and the tail repeats. Fix: a small frequency penalty or mild sampling.
+- **Penalty breaks structured output.** A presence penalty discourages repeating JSON keys or variable names. Symptom: renamed keys, invalid code. Fix: turn penalties off for structured tasks.
+- **Tests flaky at T = 0.** Golden-output tests fail under load. Fix: assert on parsed fields and properties, not exact strings.
+- **Both knobs changed at once.** Lowering T and top-p together makes it impossible to tell which helped. Fix: change one, hold the rest fixed.
+
+## Likely follow-ups
+
+**Why set top-p if you already lowered temperature?** Temperature reshapes the whole distribution but never removes a token. Top-p cuts the tail outright, so a single unlucky draw from thousands of junk tokens becomes impossible. The two are complementary, but tune one at a time.
+
+**Why can't you get identical outputs at T = 0 from an API?** Kernel reduction order depends on batch composition, so logits differ in the last bits between runs. A near-tie flips and the sequence diverges. True determinism needs batch-invariant kernels on your own stack.
+
+**When would you use beam search?** For short outputs with one right answer, such as translation or speech recognition, where likelihood tracks quality. For chat it costs B times the compute, blocks streaming and tends toward generic text.
+
+**Top-p or min-p at temperature 1.5?** Min-p. At high T the distribution is flat, so top-p must admit many tail tokens to reach its mass. Min-p ties the cutoff to the top token and stays strict.
+
+## Common wrong answers
+
+- "Temperature 0 makes the model deterministic." It makes the sampler greedy. Serving numerics still vary.
+- "Lower temperature makes answers more accurate." It makes them more consistent. A wrong top token is now wrong every time.
+- "Temperature changes which token is most likely." It never changes the ranking, only the gaps.
+- "Top-p keeps the top p percent of tokens." It keeps tokens until their cumulative probability reaches p. The count varies per step.
 
 ## Takeaway
 
-Temperature changes the probability distribution. Top-p cuts the candidate list at a cumulative probability threshold.
+Temperature reshapes the distribution, truncation (top-k, top-p, min-p) removes the tail, and penalties edit logits before both. Greedy is repeatable in intent but not bit-exact in serving.
 
 ## Further reading
 
+- [Holtzman et al., The Curious Case of Neural Text Degeneration (top-p)](https://arxiv.org/abs/1904.09751)
+- [Nguyen et al., Min-p Sampling](https://arxiv.org/abs/2407.01082)
 - [Hugging Face generation parameters](https://huggingface.co/docs/transformers/main_classes/text_generation)

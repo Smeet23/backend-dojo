@@ -2,93 +2,102 @@ import type { Question } from "@/lib/types";
 
 export const quiz: Question[] = [
   {
-    id: "llmf-tokenization-count-from-ids",
+    id: "llmf-tokenization-embedding-params",
     lectures: [1],
     tags: ["tokenization"],
     type: "number",
-    prompt: "Your tokenizer returns this list of IDs for a message with a parcel tracking code.\n\n[100, 221, 107, 391, 107, 12, 104]\n\nHow many tokens does the input contain? Count each occurrence.",
-    answer: 7,
-    unit: "tokens",
-    explanation: "There are seven positions. ID 107 occurs twice, and each occurrence is a separate token.",
-    lessonAnchor: "example",
+    prompt:
+      "A model uses a 128,256-token vocabulary and a hidden size (d_model) of 4,096. How many parameters are in its input embedding matrix? Answer in millions, rounded to the nearest whole million.",
+    answer: 525,
+    unit: "million parameters",
+    explanation:
+      "Embedding params = V × d_model = 128,256 × 4,096 = 525,336,576, which is about 525 million. An untied output layer adds the same amount again.",
+    lessonAnchor: "under-the-hood",
   },
   {
-    id: "llmf-tokenization-text-round-trip",
-    lectures: [1],
-    tags: ["tokenization"],
-    type: "order",
-    prompt: "Trace one call from the text entered in a chat box to the text shown in the reply.",
-    steps: [
-      "Split the request text into token pieces",
-      "Map the pieces to vocabulary IDs",
-      "Use those IDs as model input and generate reply IDs",
-      "Decode the reply IDs into text",
-    ],
-    explanation: "The tokenizer encodes the input and decodes the output. The model generates IDs in between.",
-    lessonAnchor: "what-it-means",
-  },
-  {
-    id: "llmf-tokenization-4",
-    lectures: [1],
-    tags: ["tokenization"],
-    type: "scenario",
-    prompt: "A customer pastes a short-looking stack trace into a long chat. Your app estimates length by splitting the message on spaces, yet the model rejects the request for exceeding its limit.",
-    fields: [
-      {
-        label: "What could explain the mismatch?",
-        options: [
-          "The model charges each sentence a fixed number of tokens",
-          "The model uses the on-screen pixel width",
-          "Punctuation and code fragments can split into multiple tokens",
-        ],
-        answer: "Punctuation and code fragments can split into multiple tokens",
-      },
-      {
-        label: "What should your app measure?",
-        options: [
-          "The largest single user message",
-          "The full request using the target tokenizer",
-          "Just the pasted trace using a character count",
-        ],
-        answer: "The full request using the target tokenizer",
-      },
-    ],
-    explanation: "Space-separated words are only a rough estimate. Count the whole input with the tokenizer for the target model and allow room for the answer.",
-    lessonAnchor: "example",
-  },
-  {
-    id: "llmf-tokenization-choose-what-to-recount",
-    lectures: [1],
-    tags: ["tokenization"],
-    type: "multiple",
-    prompt: "Your app is close to its token budget. Which changes are reasons to measure the actual request again?",
-    answers: [
-      "Switching to a model with a different tokenizer",
-      "Adding more chat history to the request",
-    ],
-    options: [
-      "Changing the font of the chat interface",
-      "Saving unused messages in a database",
-      "Adding more chat history to the request",
-      "Switching to a model with a different tokenizer",
-    ],
-    explanation: "Count with the target model’s tokenizer and include everything actually sent. Font and unsent data do not change the model input.",
-    lessonAnchor: "where-it-shows-up",
-  },
-  {
-    id: "llmf-tokenization-different-pieces-same-text",
+    id: "llmf-tokenization-vocab-choice",
     lectures: [1],
     tags: ["tokenization"],
     type: "mcq",
-    prompt: "Two models split “prepayment” differently. Both tokenizers can decode their own sequences back to the same text. How can both be right?",
-    answer: "Each tokenizer has its own vocabulary and piece boundaries",
+    prompt:
+      "You are pretraining a 70B-parameter model. Most traffic will be Japanese text and source code, and serving cost per request matters more than anything else. Which vocabulary choice fits best?",
+    answer: "A large byte-level BPE vocabulary (about 128k–200k) trained on Japanese and code",
     options: [
-      "Both use the same pieces but apply different context limits",
-      "One tokenizer is reporting the output cap instead of encoding the input",
-      "The two models have the same vocabulary, so the IDs must refer to identical pieces",
-      "Each tokenizer has its own vocabulary and piece boundaries",
+      "A large byte-level BPE vocabulary (about 128k–200k) trained on Japanese and code",
+      "A 32k vocabulary, because a smaller output softmax makes every request cheaper",
+      "A character-level vocabulary, because it never produces unknown tokens",
+      "A 32k WordPiece vocabulary copied from an English BERT model to save training time",
     ],
-    explanation: "A text string can have different valid encodings under different vocabularies. Use the tokenizer for the model you will call.",
-    lessonAnchor: "example",
+    explanation:
+      "A larger vocabulary trained on the target data packs Japanese and code into fewer tokens, cutting per-request tokens and attention cost. At 70B, the extra embedding parameters are a small share of the model.",
+    lessonAnchor: "trade-offs",
+  },
+  {
+    id: "llmf-tokenization-template-debug",
+    lectures: [1],
+    tags: ["tokenization"],
+    type: "scenario",
+    prompt:
+      "You fine-tuned Llama 3 Instruct and serve it yourself. Your server concatenates messages as \"User: ...\\nAssistant: ...\". Outputs ramble, sometimes write the next user turn themselves, and rarely stop before max_tokens.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "The prompt is missing the model's chat-template special tokens, including the end-of-turn token",
+          "The vocabulary is too small for conversational text",
+          "Temperature is too high, so the model ignores the stop sequence",
+        ],
+        answer: "The prompt is missing the model's chat-template special tokens, including the end-of-turn token",
+      },
+      {
+        label: "Next step",
+        options: [
+          "Build prompts with the tokenizer's apply_chat_template and set the end-of-turn ID as a stop token",
+          "Lower temperature to 0 and raise max_tokens",
+          "Retrain the tokenizer on chat transcripts",
+        ],
+        answer: "Build prompts with the tokenizer's apply_chat_template and set the end-of-turn ID as a stop token",
+      },
+    ],
+    explanation:
+      "Chat models learn turn boundaries from special tokens like <|start_header_id|> and <|eot_id|>. Plain-text role labels never produce the end-of-turn ID, so generation does not stop cleanly.",
+    lessonAnchor: "failure-modes",
+  },
+  {
+    id: "llmf-tokenization-strawberry",
+    lectures: [1],
+    tags: ["tokenization"],
+    type: "multiple",
+    prompt: "A model says \"strawberry\" has two r's. Which statements correctly explain or address this?",
+    answers: [
+      "The model receives a few subword IDs, not ten letters, so it must recall each token's spelling",
+      "Asking it to spell the word letter by letter first usually helps, because each letter becomes its own token",
+    ],
+    options: [
+      "The model receives a few subword IDs, not ten letters, so it must recall each token's spelling",
+      "Asking it to spell the word letter by letter first usually helps, because each letter becomes its own token",
+      "The tokenizer drops repeated letters to save space, so one r is lost",
+      "The word was out of vocabulary, so it was replaced with an unknown token",
+      "Raising the context window would let the model see each letter",
+    ],
+    explanation:
+      "Subword tokens hide letters from the model. Byte-level BPE never drops characters or uses an unknown token, and the window size does not change how a word is split.",
+    lessonAnchor: "likely-follow-ups",
+  },
+  {
+    id: "llmf-tokenization-bpe-loop",
+    lectures: [1],
+    tags: ["tokenization"],
+    type: "order",
+    prompt: "An interviewer asks you to walk through training a byte-level BPE tokenizer. Put the steps in order.",
+    steps: [
+      "Start the vocabulary with all 256 byte values",
+      "Count every adjacent pair of tokens in the training corpus",
+      "Add the most frequent pair as a new merged token and record the merge rule",
+      "Replace that pair everywhere in the corpus and repeat until the target vocabulary size",
+    ],
+    explanation:
+      "BPE grows the vocabulary greedily from bytes by merging the most frequent adjacent pair. The ordered merge rules are later replayed to encode new text.",
+    lessonAnchor: "under-the-hood",
   },
 ];

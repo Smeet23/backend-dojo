@@ -1,0 +1,129 @@
+## The contract clause the model swore was not there
+
+A legal team pastes a 90-page vendor contract into a model with a 128k-token window and asks whether it has an auto-renewal clause. The model says no. The clause is on page 41. Asked again with only pages 35–45, it finds the clause at once. The window was large enough. What failed is how well the model uses positions far from the start and end, and that depends on how it encodes position at all.
+
+## What it means
+
+Self-attention compares every token with every other token using dot products. Shuffle the input tokens and, without extra information, each token gets the same attention output, just in a different row. Attention is **permutation-equivariant**: it has no built-in idea of order. "Dog bites man" and "man bites dog" would look the same.
+
+A **positional encoding** injects order. The main families:
+
+- **Sinusoidal (absolute).** The original Transformer adds a fixed pattern of sines and cosines to each token embedding.
+- **Learned absolute.** BERT and GPT-2 learn one vector per position up to a maximum length. Nothing exists past that length.
+- **RoPE (rotary).** Rotates query and key vectors by an angle that depends on position. Used by Llama, Mistral, Qwen and most current open models.
+- **ALiBi.** Adds no vectors. It subtracts a penalty from attention scores that grows with distance.
+
+**Long context** is then a mix of two problems: making position work beyond the training length, and making attention affordable at that length.
+
+## Example
+
+Take RoPE in two dimensions. A query at position 5 is rotated by 5θ. A key at position 2 is rotated by 2θ. Their dot product depends on the angle between them, which is 3θ. Move both tokens 100 positions later and they rotate by 105θ and 102θ. The gap is still 3θ, so the score is the same. The model sees **relative distance** even though each vector was rotated by its absolute position.
+
+## Interview answer
+
+"Attention is permutation-equivariant, so you must inject position. The original Transformer added sinusoids; GPT-2 and BERT learned absolute position embeddings, which cannot go past the trained length. Modern models use RoPE: rotate each pair of dimensions in Q and K by position times a frequency, so the Q·K dot product depends only on the relative offset. ALiBi instead adds a linear distance penalty to attention scores and extrapolates well. To extend context past training length, you rescale RoPE: position interpolation squeezes positions into the trained range, NTK-aware scaling and YaRN rescale frequencies unevenly, then a short fine-tune. Separately, FlashAttention makes long context affordable: it is exact attention, tiled in on-chip SRAM, so the n-by-n score matrix is never written to HBM and memory is linear in sequence length. And a big window is not the same as using it well: models still lose facts in the middle."
+
+## Under the hood
+
+**Sinusoidal encoding.**
+
+```text
+PE(pos, 2i)   = sin(pos / 10000^(2i/d))
+PE(pos, 2i+1) = cos(pos / 10000^(2i/d))
+```
+
+`pos` is the token position, `i` indexes dimension pairs, `d` is the model width. Low `i` gives fast-changing waves, high `i` slow ones, like the hands of a clock.
+
+**RoPE.** For each pair of dimensions `i` of a query or key at position `m`:
+
+```text
+θ_i = base^(−2i/d)                 base = 10000 in the RoFormer paper
+[q'_2i, q'_2i+1] = rotate([q_2i, q_2i+1], angle = m · θ_i)
+q'_m · k'_n  depends only on (m − n)
+```
+
+Rotations preserve vector length, and rotating both vectors changes their dot product only through the angle difference. RoPE is applied to Q and K, not to V and not to the embeddings.
+
+**ALiBi.**
+
+```text
+score(i, j) = q_i · k_j / √d_k  −  m_h · (i − j)
+```
+
+`i − j` is how far back key `j` is from query `i`. `m_h` is a fixed, head-specific slope: a geometric sequence such as 1/2, 1/4, …, 1/256 for 8 heads. Steep heads look locally, shallow heads look far.
+
+**Context extension for RoPE.**
+
+```text
+Position interpolation:  use position m · (L_train / L_target)
+NTK-aware scaling:       raise the base so low frequencies stretch more than high ones
+YaRN:                    per-frequency interpolation plus an attention temperature fix
+```
+
+Plain extrapolation fails because the model never saw rotation angles beyond its training length. Interpolation keeps angles in the trained range at the cost of finer spacing, so a short fine-tune is still needed.
+
+**Sliding-window attention.** Each token attends only to the previous `W` tokens. Cost per layer is O(n · W) instead of O(n²). Stacked layers pass information further, so the theoretical reach is about `W × layers`.
+
+**FlashAttention.** Standard attention writes the full n × n score matrix to GPU high-bandwidth memory (HBM), reads it back for softmax, and writes it again. FlashAttention loads blocks of Q, K and V into fast on-chip SRAM, computes scores and an online (running) softmax tile by tile, and writes only the output. The math is identical, so the result is exact. FLOPs remain O(n²). The win is far less memory traffic and O(n) extra memory instead of O(n²). The backward pass recomputes scores instead of storing them.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Naive score matrix size | n² × heads × bytes per layer; 32k tokens, 1 head, FP16 = 2 GiB |
+| RoPE base | 10,000 in RoFormer and Llama 2; Llama 3 raised it to 500,000 |
+| Position interpolation (Chen et al. 2023) | extended Llama from 2k to 32k with about 1,000 fine-tuning steps |
+| Mistral 7B sliding window | W = 4,096 with 32 layers, theoretical span about 131k tokens |
+| ALiBi slopes for 8 heads | 1/2, 1/4, …, 1/256 |
+| FlashAttention paper | about 3× speedup training GPT-2, memory linear in n |
+| Lost in the middle | accuracy is U-shaped by position: best at start and end, worst in the middle |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Learned absolute | Simple, flexible | Hard limit at trained length | Short fixed-length encoders |
+| Sinusoidal | No parameters, any length in principle | Extrapolates poorly in practice | Historical baseline |
+| RoPE | Relative position, works with KV cache, extendable by rescaling | Needs scaling plus fine-tune to go longer | Default for decoder LLMs |
+| ALiBi | Strong length extrapolation, no extra vectors | Bias toward recent tokens; less common in new models | Train short, run longer |
+| Sliding-window attention | Linear cost, bounded KV cache | Direct access limited to W tokens | Long streams where local context dominates |
+| FlashAttention | Exact, faster, less memory | Kernel and hardware support needed | Almost always, training and prefill |
+
+## Failure modes
+
+- **Extending without fine-tuning.** Raise the RoPE context past training and perplexity explodes after the old limit. Use interpolation or YaRN plus a short long-context fine-tune.
+- **Advertised vs effective context.** A model scores well on single-needle tests but fails multi-hop questions at 64k. Benchmarks such as RULER show effective length is often far below the advertised window. Test your own task at your real lengths.
+- **Lost in the middle.** Key facts buried mid-prompt get ignored. Retrieve fewer, better chunks and place the most relevant at the start or end (see the Context windows lesson).
+- **Out-of-memory on long prompts.** A server without FlashAttention or a paged KV cache fails at lengths the model supports. Check the attention backend and KV budget (see the KV cache lesson).
+- **Mismatched RoPE settings.** Loading a checkpoint with the wrong base or scaling config degrades output quietly. Check the `rope_theta` and `rope_scaling` fields in the model config.
+
+## Likely follow-ups
+
+**Why does RoPE give relative position if each token is rotated by its absolute position?**
+The dot product of two rotated vectors depends only on the difference of their rotation angles. Both sides rotate by position times the same frequency, so the score depends on `m − n`. Rotation also preserves vector norms.
+
+**Does FlashAttention approximate attention?**
+No. It computes the same softmax attention with the same FLOPs. It reorders work into tiles and uses an online softmax so the full matrix never lives in HBM. Speedups come from fewer memory reads and writes.
+
+**Why not just train on 1M-token sequences?**
+Attention compute is O(n²), long documents are scarce, and KV cache memory grows linearly per token. Labs pretrain mostly at shorter lengths, then run a shorter long-context stage with rescaled RoPE.
+
+**Long context or RAG?**
+Long context is simpler and sees everything, but costs grow with every token and quality drops in the middle. RAG is cheaper per query and fresher. Many systems retrieve first, then use a moderately long context.
+
+## Common wrong answers
+
+- "FlashAttention makes attention linear-time." Compute is still quadratic. Memory is linear and wall-clock time drops because of less memory traffic.
+- "RoPE is added to the embeddings like sinusoids." It rotates Q and K inside each attention layer.
+- "A 128k window means the model uses all 128k tokens equally well." Effective context is usually shorter, and the middle is weakest.
+- "Attention knows order because tokens arrive in sequence." The math is order-blind without position information. The causal mask only limits what can be seen.
+
+## Takeaway
+
+Attention needs position injected; RoPE does it by rotating Q and K so scores depend on relative distance. Long context needs both position rescaling and IO-aware exact attention, and still needs testing on your task.
+
+## Further reading
+
+- [Su et al., RoFormer: Enhanced Transformer with Rotary Position Embedding](https://arxiv.org/abs/2104.09864)
+- [Dao et al., FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness](https://arxiv.org/abs/2205.14135)
+- [Peng et al., YaRN: Efficient Context Window Extension of Large Language Models](https://arxiv.org/abs/2309.00071)

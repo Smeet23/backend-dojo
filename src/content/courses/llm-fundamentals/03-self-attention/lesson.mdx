@@ -1,33 +1,145 @@
+Self-attention is the one formula every LLM interview expects you to write on the whiteboard. Learn the formula, why each piece is there and what it costs.
+
 ## How the model connects a word to earlier clues
 
-Read “Asha took the tablet out of the case because the case was cracked.” To understand “cracked”, you need to connect it to the case. Language models face this kind of dependency everywhere, from interpreting a pronoun to using a booking ID mentioned several sentences earlier.
+A support transcript says "Order 482 shipped today. Order 517 was cancelled. What happened to order 517?" To answer, the last position must pull information from the earlier "517" and "cancelled", and ignore "482". Self-attention is the mechanism that does this lookup, at every position, in every layer.
 
 ## What it means
 
-**Self-attention** lets positions in the same sequence exchange information. Imagine one token position asking which earlier pieces matter for representing it here. Each position produces three vectors.
+**Self-attention** lets each position in a sequence build a weighted mix of information from other positions in the same sequence. Each position produces three vectors through learned linear projections:
 
 | Vector | Job |
 | --- | --- |
-| Query | Represents what the current position is looking for |
-| Key | Helps other positions score how relevant this position is |
-| Value | Carries information that can be added to another position’s representation |
+| Query (q) | What this position is looking for |
+| Key (k) | What this position offers, used to score its relevance |
+| Value (v) | The information this position passes along if selected |
 
-The mechanism compares the current query with allowed keys, converts the scores into attention weights, and uses those weights to mix the corresponding values. The resulting information helps update the representation at the current position. A typical text-generating model uses **causal attention**, so a position can use itself and positions earlier in the sequence.
+A position compares its query with every allowed key using a dot product. Softmax turns those scores into weights that sum to 1. The output is the weighted sum of the values.
+
+In a decoder-only LLM, attention is **causal**: position i can see positions 1 to i, never the future.
 
 ## Example
 
-A support transcript says “Order 482 shipped today. Order 517 was cancelled. What happened to order 517?” To answer, the representation near the end can gather information from the earlier mention of **517** and **cancelled**.
+A tiny worked example with one query, three keys and d_k = 4, so √d_k = 2.
 
-Imagine an illustrative attention step assigning 70% weight to a relevant position, 20% to another, and 10% to a third. The new representation receives more of the first position’s value. Actual models use many attention heads and layers, so a single set of weights is only a picture of one step.
+```text
+q  = [1, 0, 1, 0]
+k1 = [1, 0, 1, 0]    q·k1 = 2    scaled = 2/2 = 1.0
+k2 = [0, 1, 0, 1]    q·k2 = 0    scaled = 0/2 = 0.0
+k3 = [1, 1, 0, 0]    q·k3 = 1    scaled = 1/2 = 0.5
 
-## Where it shows up
+softmax:  e^1.0 = 2.718   e^0.0 = 1.000   e^0.5 = 1.649   sum = 5.367
+weights:  0.506           0.186           0.307
 
-When you give a model several similar records, make the relevant ID and evidence easy to identify. If it mixes up two orders, try providing just the matching order and its key fields. You control the information and its layout in the input. The model learns how to compute attention from that input.
+v1 = [1, 0]   v2 = [0, 1]   v3 = [1, 1]
+output = 0.506·v1 + 0.186·v2 + 0.307·v3 = [0.814, 0.494]
+```
+
+The key most aligned with the query (k1) gets half the weight. The output leans toward v1 but still blends in the others. Softmax never gives exactly zero, except where the causal mask forces it.
+
+## Interview answer
+
+"Each token's hidden state is projected by learned matrices W_Q, W_K and W_V into a query, key and value. Attention is softmax(QKᵀ / √d_k) V. The dot products score how relevant each key is to each query. Dividing by √d_k keeps the score variance near 1 so softmax doesn't saturate and kill gradients. In a decoder, a causal mask sets future scores to minus infinity. We run h heads in parallel, each in a d_model/h subspace, concatenate them and mix with W_O. Cost is O(n²·d) compute and O(n²) score memory per head, which is why long context is expensive. MQA and GQA share key and value heads to shrink the KV cache."
+
+## Under the hood
+
+**Projections.** For an input matrix X with n rows (positions) and d_model columns:
+
+```text
+Q = X · W_Q      K = X · W_K      V = X · W_V
+W_Q, W_K : d_model × d_k          W_V : d_model × d_v
+```
+
+The three matrices are learned weights, different in every layer and head. Q, K and V are computed from the same X, which is what makes it *self*-attention.
+
+**Scaled dot-product attention:**
+
+```text
+Attention(Q, K, V) = softmax( Q·Kᵀ / √d_k  +  M ) · V
+```
+
+- `Q·Kᵀ` is an n × n matrix. Entry (i, j) is how much position i's query matches position j's key.
+- `√d_k` is the square root of the key dimension.
+- `M` is the mask. For causal attention, M[i][j] = 0 if j ≤ i and −∞ if j > i. After softmax, −∞ becomes a weight of exactly 0.
+- `softmax` runs along each row, so each position's weights sum to 1.
+- Multiplying by V gives each position a weighted average of value vectors.
+
+**Why √d_k.** If the components of q and k are independent with mean 0 and variance 1, then q·k is a sum of d_k such products and has variance d_k. With d_k = 128, typical scores would be around ±11. Softmax on scores that large is nearly one-hot. Its gradient is then close to zero, and training stalls. Dividing by √d_k brings the variance back to about 1.
+
+**Multi-head attention.** One head can only produce one weighting per position. Multiple heads let the model attend to different things at once (syntax, coreference, nearby tokens).
+
+```text
+head_i  = Attention(X·W_Q_i, X·W_K_i, X·W_V_i)       d_k = d_v = d_model / h
+MHA(X)  = Concat(head_1, ..., head_h) · W_O          W_O : d_model × d_model
+```
+
+Splitting d_model across h heads keeps total compute and parameters the same as one big head. W_O mixes the heads back into the residual stream. Llama-2-7B uses h = 32 heads with d_k = 128.
+
+**Cost.** Per layer and per head, computing Q·Kᵀ takes n² · d_k multiply-adds, and the score matrix has n² entries. Doubling context length quadruples attention compute. The projections and FFN only grow linearly with n. FlashAttention computes the exact same result in tiles without storing the full n × n matrix, which fixes the memory but not the n² compute (see the Positional encodings and long context lesson).
+
+**MQA and GQA.** During generation, every layer stores K and V for every past token (see the KV cache lesson). Fewer key/value heads means a smaller cache.
+
+- **Multi-head (MHA):** h query heads, h key/value heads.
+- **Multi-query (MQA):** h query heads share 1 key/value head. Smallest cache, some quality loss.
+- **Grouped-query (GQA):** h query heads share g key/value heads, each serving h/g queries. Llama-3-8B uses 32 query heads and 8 key/value heads, a 4x smaller KV cache than MHA with close to MHA quality.
+
+**Cross-attention.** In encoder-decoder models, queries come from the decoder and keys and values come from the encoder output. The formula is identical. Only the source of K and V changes.
+
+## Numbers to know
+
+- **Formula:** softmax(QKᵀ / √d_k) V, plus a causal mask in decoders.
+- **Head dimension:** d_k = d_model / h, commonly 64 or 128. Llama-2-7B: 4,096 / 32 = 128.
+- **Score variance:** d_k before scaling, about 1 after.
+- **Scaling with length:** O(n²·d) compute, O(n²) score memory per head. 4x the context means 16x the attention-score work.
+- **Score matrix size:** at n = 8,192 with 32 heads in fp16, one layer's full score matrices would be 8,192² × 32 × 2 bytes = 4 GiB. This is why FlashAttention never materializes them.
+- **Attention parameters:** 4·d_model² per layer for MHA (W_Q, W_K, W_V, W_O). GQA shrinks W_K and W_V by h/g.
+- **GQA in practice:** Llama-3-8B 32/8, Llama-2-70B 64/8 query/KV heads.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Multi-head (MHA) | Best quality per parameter, each head has its own K/V | Largest KV cache | Small models, short contexts |
+| Multi-query (MQA) | Smallest KV cache, fastest decode | Measurable quality drop, less stable training | Memory-bound serving at high batch |
+| Grouped-query (GQA) | Near-MHA quality, KV cache cut by h/g | One more hyperparameter | Default for modern LLMs |
+| Full attention | Exact, every token sees every allowed token | O(n²) compute | Up to the trained context length |
+| Sliding-window attention | O(n·w) compute, bounded KV cache | Distant tokens only reachable through stacked layers | Very long inputs, mixed with full layers |
+
+## Failure modes
+
+- **Confused entities in long prompts.** Many similar records (two orders, two customers) get blended because attention weights spread across look-alike keys. Fix: put one clearly labeled record per item, or retrieve only the relevant one.
+- **Quadratic blow-up.** Prefill latency and memory jump when prompts grow. Symptom: time to first token grows faster than prompt length. Fix: FlashAttention, shorter prompts, retrieval.
+- **Mask bugs in custom code.** A missing or wrong causal mask lets training peek at future tokens. Symptom: training loss drops suspiciously low, then generation is garbage. Fix: unit-test that output at position i is unchanged when tokens after i change.
+- **Numeric overflow.** Large scores in fp16 overflow softmax. Fix: subtract the row max before exponentiating, which every library does, and keep the √d_k scaling.
+- **Reading attention maps as explanations.** High weight does not prove the model "used" that token for its answer. Other heads, layers and the FFN also matter.
+
+## Likely follow-ups
+
+**Why divide by √d_k and not d_k?**
+The standard deviation of q·k grows as √d_k, so dividing by √d_k restores unit variance. Dividing by d_k would shrink scores too much and push softmax toward uniform weights. The goal is unit variance, not unit magnitude.
+
+**Why multiple heads instead of one big head?**
+A single softmax gives each position one weighting. With h heads, each position can attend to h different patterns at once. Total compute is the same because each head works in d_model/h dimensions.
+
+**What is the complexity, and where does it hurt?**
+O(n²·d) compute and O(n²) memory for scores per layer. It dominates prefill on long prompts. During decode, each new token attends to n cached keys, which is O(n·d) per step, and the cost there is reading the KV cache from memory.
+
+**Why do MQA and GQA exist?**
+To shrink the KV cache. Decode is memory-bandwidth bound, and the cache grows with layers, KV heads, sequence length and batch. Sharing KV heads across query heads cuts that memory by h/g, which allows bigger batches and longer contexts.
+
+## Common wrong answers
+
+- **"Q, K and V are the token embeddings."** They are learned projections of the hidden state, different in every layer and head.
+- **"√d_k is for normalization so the weights sum to 1."** Softmax already makes weights sum to 1. The scaling controls score variance so softmax doesn't saturate.
+- **"Attention is O(n) because each token is processed once."** Every query is compared with every key, so it is O(n²) per layer.
+- **"Multi-head attention multiplies the cost by h."** Each head works in d_model/h dimensions, so the total is about the same as one full-width head.
 
 ## Takeaway
 
-The query and keys help decide what gets weight. The values carry the information that gets combined.
+Attention is softmax(QKᵀ / √d_k) V with a causal mask, run in h heads and mixed by W_O. Its n² cost limits context length, and GQA exists to shrink the KV cache.
 
 ## Further reading
 
+- [Vaswani et al., Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- [Ainslie et al., GQA: Training Generalized Multi-Query Transformer Models](https://arxiv.org/abs/2305.13245)
 - [3Blue1Brown attention walkthrough](https://www.youtube.com/watch?v=eMlx5fFNoYc)

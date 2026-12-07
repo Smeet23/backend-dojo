@@ -2,37 +2,119 @@ import { EvPromptCacheCalculator } from "@/components/widgets/EvPromptCacheCalcu
 
 ## Why repeated instructions can be cheaper to process
 
-Your support assistant sends the same operating manual on every request. The customer question changes each time. The first request pays to process the manual. If the serving system can reuse that work for later requests, those requests can start with less input processing.
+Your support assistant sends the same 10,000-token operating manual on every request. Only the customer question changes. Without caching, the server reprocesses the manual every time. With caching, it reuses that work, so the request is cheaper and the first token arrives sooner.
 
 ## What it means
 
-**Prompt caching** reuses computation for eligible input across requests. For prefix-based caches, the **prefix** is the identical opening portion of the input. The provider may impose a minimum length, expiration, or other eligibility rules. Some providers give a lower price for cached input.
+**Prompt caching** stores the computed attention state (the KV cache) for a prompt **prefix**, the identical opening run of tokens. A later request that starts with the same tokens loads that state instead of recomputing it.
 
-The KV cache from lesson 5 helps a single generation reuse attention state as tokens are added. A prefix cache can retain compatible state and reuse it when a different request begins with the same eligible tokens.
+Three points carry most interviews:
+
+- It caches **input processing**, not answers. Every request still generates a fresh output.
+- It matches **exact prefixes**. The first differing token ends the match, and everything after it is recomputed.
+- It is **short-lived**. Cached state sits in scarce GPU or host memory and expires after minutes of inactivity.
+
+Lesson 5 covered the KV cache inside one generation. Prompt caching keeps that same KV state alive across requests.
 
 ## Example
 
-Consider two ways to assemble the same support request.
+Compare two layouts for the same support request.
 
-| Layout | Request A | Request B |
-| --- | --- | --- |
-| Shared content first | Manual → “How do I export?” | Manual → “How do I reset my password?” |
-| Customer text first | “How do I export?” → Manual | “How do I reset my password?” → Manual |
+| Layout | Request A | Request B | Shared prefix |
+| --- | --- | --- | --- |
+| Static first | Manual → "How do I export?" | Manual → "How do I reset my password?" | The whole manual |
+| User text first | "How do I export?" → Manual | "How do I reset my password?" → Manual | Almost nothing |
 
-In the first layout, both requests start with the manual. With the second layout, the two inputs diverge early. Updating the manual can also change the shared prefix.
+The tokens are the same and the model is the same. Only the order changed, and the second layout gets no hits.
 
-Try both layouts in the calculator below. Then reduce the cache hit rate. Watch which part of the bill changes and which part stays tied to the answer length. The prices and hit behavior are illustrative.
+Try both layouts in the calculator. It uses illustrative prices of $3 per million input tokens and $15 per million output tokens, and a cached-read discount you can set to 50%, 75% or 90%. It does not model a cache-write premium. Lower the hit rate and watch output cost set the floor, because output is never discounted.
 
 <EvPromptCacheCalculator />
 
-## Where it shows up
+## Interview answer
 
-You can use this when an assistant repeats long instructions, examples, a document, or tool definitions across many requests. Measure cached input and latency using actual requests. A long block that rarely repeats may yield little benefit. Keep variable content after the reusable part where the provider’s cache supports that layout and the prompt still works for the task.
+"Prompt caching saves the KV state of a prompt prefix so the next request with the same prefix skips that part of prefill. It cuts input cost, because cached tokens are billed at a discount, and it cuts time to first token, because prefill is the compute-heavy step. It only matches exact prefixes and the cache lives for minutes. So I put static content first: tools, system prompt, few-shot examples, shared documents. Per-user data, timestamps and the question go last. Then I check the cached-token count in the usage field to confirm hits."
+
+## Under the hood
+
+A request has two phases. **Prefill** runs the whole prompt through the model in parallel and builds the KV cache. **Decode** then generates one token at a time. A prefix hit skips prefill for the cached tokens.
+
+```text
+prefill work ≈ uncached_tokens          (cached tokens are loaded, not recomputed)
+KV bytes per token = 2 × layers × kv_heads × head_dim × bytes_per_value
+cost_input = cached × price_in × read_multiplier + uncached × price_in (+ cache writes)
+```
+
+- `2` covers one key and one value vector per layer.
+- `kv_heads × head_dim` is the KV width. With grouped-query attention, `kv_heads` is smaller than the number of query heads.
+- `read_multiplier` is the cached-read price as a fraction of the normal input price, for example 0.1.
+
+That memory formula explains the short lifetimes. Llama-3-8B has 32 layers, 8 KV heads and a head dimension of 128. In fp16 that is 2 × 32 × 8 × 128 × 2 = 131,072 bytes, about 128 KB per token. A 10,000-token prefix holds about 1.3 GB of KV state. Servers cannot keep that for every customer for hours.
+
+**How servers match prefixes:**
+
+- **vLLM automatic prefix caching** splits the KV cache into fixed-size blocks (16 tokens by default). It hashes each block together with all tokens before it. A new request reuses every leading block whose hash matches. Unused blocks are evicted least-recently-used. Only full blocks match, so a partly filled last block is recomputed.
+- **SGLang RadixAttention** keeps cached prefixes in a radix tree. Requests that share a system prompt share a branch. Leaves are evicted LRU when memory runs out.
+- **Hosted APIs** route requests with the same prefix to the same machines, then do the same lookup.
+
+**Why a timestamp at the top breaks caching:** the first differing token ends the match. A line like `Current time: 10:42:07` or `User: Priya` before the manual changes on every request. So the manual after it is never part of a shared prefix. Move dynamic data below the static block.
+
+**Provider mechanics (as of 2025–2026, check the provider docs):**
+
+- **OpenAI** caches automatically for prompts of about 1,024 tokens or more, with hits counted in 128-token steps. There is no write fee. Cached input is discounted, by an amount that varies by model, roughly 50–90%. Usage reports `cached_tokens`. Caches usually last minutes of inactivity, and some models offer longer retention. A `prompt_cache_key` parameter can improve routing for shared prefixes.
+- **Anthropic** uses explicit `cache_control` breakpoints, up to 4 per request. The cache covers tools, then system, then messages, up to the breakpoint. The default lifetime is 5 minutes, refreshed on each hit, with an optional 1-hour lifetime. Writes cost more than normal input: 1.25× for 5 minutes and 2× for 1 hour. Reads cost 0.1×. The minimum cacheable length is about 1,024 tokens or more, depending on the model.
+
+## Numbers to know
+
+- **Minimum prefix:** about 1,024 tokens at the major APIs. Shorter prompts never cache.
+- **Lifetime:** about 5–10 minutes of inactivity by default, with optional longer tiers. Check the provider docs.
+- **Read discount:** about 50–90% off input, depending on the provider and model.
+- **Write premium break-even (Anthropic, 5 minutes):** 1.25 + 0.1(n − 1) < n holds from n = 2. One reuse within the lifetime pays for the write.
+- **Write premium break-even (1 hour):** 2 + 0.1(n − 1) < n needs n ≥ 3, so two reuses.
+- **KV state:** about 128 KB per token for Llama-3-8B in fp16. A 10k-token prefix is about 1.3 GB.
+- **TTFT:** falls roughly with the share of prefill skipped. A long cached prefix plus a short question gives the biggest gain.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Automatic caching (OpenAI style) | No code change, no write fee | Less control over what is cached and for how long | Long stable prefixes, steady traffic |
+| Explicit breakpoints (Anthropic style) | You choose the cached spans | Write premium, can lose money on one-off prefixes | High reuse within the lifetime |
+| Longer lifetime (for example 1 hour) | Survives gaps in traffic | Higher write cost | Requests spaced more than 5 minutes apart |
+| Self-hosted prefix caching (vLLM, SGLang) | Free hits, works across tenants you trust | Uses GPU memory that could hold more batch | Shared system prompts, agents, multi-turn chat |
+| No caching | Simplest | Full price and full prefill every call | Short prompts or prefixes that rarely repeat |
+
+## Failure modes
+
+- **Dynamic data at the top.** Symptom: `cached_tokens` stays at 0. Fix: move timestamps, user ids and retrieved documents after the static block.
+- **Non-deterministic serialization.** Tool definitions or JSON with unstable key order change the bytes on every call. Fix: serialize deterministically, and sort keys.
+- **Traffic gaps longer than the lifetime.** Each request rewrites the cache and pays the premium. Fix: pick the longer lifetime or check the hit rate per hour.
+- **Prompt edits.** A one-word change in the system prompt invalidates the cache for everyone. Expect a cost spike right after deploys.
+- **Cross-tenant leaks in a self-hosted setup.** A fast first token reveals that someone else sent the same prefix. Fix: include the tenant id in the cache key, or do not share caches across tenants.
+
+## Likely follow-ups
+
+**Does a cache hit change the output?** No. The cached KV values match what prefill would have computed, so the output distribution is the same. Only cost and latency change.
+
+**Why is the cache lifetime so short?** KV state is large, about 128 KB per token for an 8B model and more for bigger ones. It lives in GPU or host memory, which also holds the batch being served. Providers keep only hot prefixes.
+
+**How does this help multi-turn chat?** Each turn resends the full history, and the earlier turns form a growing shared prefix. With caching, only the new turn is processed at full price. Without it, total input grows roughly with the square of the number of turns (lesson 13).
+
+**How would you check that caching works?** Log the cached-token field from every response and plot the hit ratio. Then compare TTFT with and without hits. A sudden drop to zero after a deploy usually means something dynamic moved into the prefix.
+
+## Common wrong answers
+
+- **"It caches the response, like a semantic cache."** It caches input processing. A semantic cache returns a stored answer, which is a different system with different risks.
+- **"Any shared text helps, wherever it appears."** Only an exact shared prefix helps. A shared paragraph after a varying line gets nothing.
+- **"It makes generation faster."** It shortens prefill and so TTFT. Time per output token is unchanged.
+- **"Caching is always free money."** With a write premium and low reuse, it can cost more than no caching.
 
 ## Takeaway
 
-A prompt cache saves repeated processing for eligible input. Each request still generates an answer for its own question.
+Prompt caching reuses the KV state of an exact prefix for minutes. Put static content first and dynamic content last, then confirm hits in the usage data.
 
 ## Further reading
 
 - [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+- [Efficient Memory Management for LLM Serving with PagedAttention (vLLM)](https://arxiv.org/abs/2309.06180)
+- [SGLang: Efficient Execution of Structured Language Model Programs (RadixAttention)](https://arxiv.org/abs/2312.07104)

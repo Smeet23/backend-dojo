@@ -1,30 +1,137 @@
 ## Find nearby passages without checking every one
 
-An exact comparison works well on a few thousand help passages. Once the collection grows, the team finds that vector searches take too long under load. It needs a way to search fewer candidates while still finding most of the passages that exact search would return.
+Exact search compares the query with every stored vector. That is fine for a few thousand help passages. At a few million passages under real traffic, the team's vector searches get too slow. It needs to check far fewer candidates and still return most of what exact search would return.
 
 ## What it means
 
-**HNSW**, or **Hierarchical Navigable Small World**, is an approximate nearest-neighbor index. It connects vectors into a graph. The upper layers have fewer points and let a search make long moves through the collection. Lower layers have more points and let it explore a promising neighborhood in more detail.
+**HNSW**, or **Hierarchical Navigable Small World**, is an approximate nearest-neighbor (ANN) index. It stores vectors as nodes in a graph and links each node to some of its close neighbors.
 
-At search time, the algorithm starts at an entry point, moves toward closer vectors, and descends through the layers. It explores some candidates and can miss a neighbor that exhaustive comparison would find. Exploring more candidates can improve recall at the expense of extra search work.
+The graph has layers. Every vector lives on layer 0. A shrinking random subset also lives on layers 1, 2 and up. The sparse top layers act like highways for long jumps across the collection. Layer 0 is where the search looks closely at one neighborhood.
+
+Because it skips most vectors, HNSW can miss a true neighbor. You measure that loss as **recall@k against exact search**: the share of the true top-k (from a brute-force scan) that the index also returns in its top k.
+
+```text
+recall@k = |ANN top-k ∩ exact top-k| / k
+```
+
+If exact search returns 10 neighbors and HNSW returns 9 of them, recall@10 is 0.9 for that query. Average it over a few hundred representative queries.
 
 ## Example
 
-Your query is “How do I rotate an API token?” In an exact search, the database compares its vector with every eligible passage. In an HNSW search, the query may first find a broad part of the graph that contains developer docs. It then explores nearby passages on token setup and renewal. The graph uses numeric distances. The section names here are a way to picture the movement.
+Your query is "How do I rotate an API token?" over 2 million help passages.
 
-Run both methods on the same representative queries. If exact search returns five neighbors and HNSW finds four of those five for one query, the overlap for that query is 80%. Measure latency alongside that overlap and separately check which passages actually answer the question.
+1. The search enters at the single node on the top layer.
+2. On each upper layer it moves greedily: hop to whichever neighbor is closer to the query, and stop when no neighbor is closer. That node becomes the entry point one layer down.
+3. On layer 0 it runs a beam search. It keeps the best `ef_search` candidates seen so far and expands their neighbors until no candidate improves the list.
+4. It returns the best k of those candidates.
 
-## Where it shows up
+A typical query computes a few thousand distances instead of 2 million. To check quality, run the same 300 queries through exact search (for example with the index disabled) and through HNSW, then compare. Recall@10 of 0.97 means the index finds 97% of what exact search finds.
 
-Use an approximate index when exact search is too slow at the size and load you expect. In pgvector, one configurable search parameter is `hnsw.ef_search`, which controls the candidate list used during search. Test changes on your own corpus. Include narrow filters and concurrent traffic when those are common in production.
+Recall against exact search says nothing about relevance. If exact search itself returns the wrong passages, HNSW reproduces that mistake faithfully. Measure retrieval quality against labeled answers separately (lesson 19, Recall@k).
 
-The graph costs memory and work to build and maintain. Keep an exact baseline on a sample so you can decide whether the trade-off is worthwhile.
+## Interview answer
+
+"HNSW is a layered proximity graph. The query enters at the sparse top layer and greedily walks toward the query, dropping a layer each time it gets stuck. On the bottom layer it does a beam search that keeps ef_search candidates. Three knobs matter. M is the number of links per node; it drives recall, memory and build time. ef_construction is the beam width during build; it drives graph quality and build time. ef_search is the beam width at query time; it trades latency for recall and must be at least k. In pgvector the defaults are 16, 64 and 40. I tune ef_search first because it needs no rebuild, and I measure recall@k against exact search on real queries alongside p99 latency."
+
+## Under the hood
+
+**Layer assignment.** Each inserted vector draws a random top level.
+
+```text
+level = floor(−ln(U) × mL),   U ~ Uniform(0, 1),   mL = 1 / ln(M)
+P(level ≥ l) = (1/M)^l
+```
+
+- `U` is a uniform random number, and `mL` is the level multiplier.
+- With M = 16, about 1 in 16 vectors reaches layer 1 and about 1 in 256 reaches layer 2. So the number of layers grows like log N.
+
+**Insert.** A new vector is searched for like a query, with beam width `ef_construction`. On each of its layers it connects to up to M of the best candidates found (2·M on layer 0). A neighbor-selection heuristic prefers links that point in different directions, which keeps the graph navigable. Neighbors that now have too many links are pruned.
+
+**Query.** Greedy descent (beam width 1) runs on the upper layers. A beam search with width `ef_search` runs on layer 0. The search stops when the closest unexpanded candidate is farther than the worst of the `ef_search` results kept. Query cost grows roughly with `ef_search × M` distance computations and roughly logarithmically with N.
+
+**Memory.** HNSW keeps full vectors plus neighbor lists. Layer 0 dominates.
+
+```text
+memory ≈ N × dim × bytes_per_value      (vectors)
+       + N × 2·M × bytes_per_id          (layer-0 neighbor ids)
+       + a few % more for upper layers
+```
+
+- `N` is the number of vectors, `dim` the embedding dimension, `bytes_per_value` is 4 for float32.
+- `bytes_per_id` is 4 in hnswlib-style implementations. pgvector stores 6-byte row pointers instead.
+
+**The three knobs:**
+
+| Knob | pgvector default | Raise it and you get | You pay with |
+| --- | --- | --- | --- |
+| `m` (M) | 16 | Higher recall ceiling, more robust graph | More memory, slower build and insert, slightly slower queries |
+| `ef_construction` | 64 | Better neighbor choices, higher recall ceiling | Longer build, roughly in proportion; no query-time cost |
+| `hnsw.ef_search` | 40 | Higher recall | Higher query latency; must be ≥ k |
+
+In pgvector you set the first two at build time and the third per session or transaction:
+
+```text
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;
+```
+
+The operator class must match your query operator (`vector_cosine_ops` for `<=>`), or Postgres skips the index (lesson 5, pgvector). In pgvector, a `LIMIT` above `ef_search` returns at most `ef_search` rows. Other libraries such as hnswlib quietly use max(ef, k).
+
+## Numbers to know
+
+| Item | Value |
+| --- | --- |
+| pgvector defaults | m = 16, ef_construction = 64, hnsw.ef_search = 40 |
+| Links per node | M on upper layers, 2·M on layer 0 (32 at the default) |
+| Common recall target | 0.95+ recall@10 against exact search |
+| Graph overhead, 1M vectors, M = 16, 4-byte ids | 1M × 32 × 4 B = 128 MB |
+| Vectors, 1M × 768 float32 | 3.07 GB, so about 3.2 GB in total with the graph |
+| Vectors, 10M × 1536 float32 | 61.4 GB, plus about 1.3 GB of graph |
+| ef_search rule | ef_search ≥ k; values of 100–400 are common when recall matters |
+
+The worked estimate shows why HNSW is "memory-heavy": the vectors themselves dominate, and HNSW wants them all in RAM. Compression schemes are the subject of lesson 21, ANN index families.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Exact (flat) scan | Recall 1.0, no build, handles any filter | O(N) per query | Under ~100k vectors, or a small filtered subset |
+| HNSW | High recall at low latency, incremental inserts, no training | Full vectors in RAM, slow builds, weak deletes and filtering | Millions of vectors that fit in memory and need 0.95+ recall |
+| IVF-PQ | Vectors compressed 10× or more, fast scans, scales to billions | Lower recall without re-scoring, needs training, recall drops as data drifts | Memory is the binding constraint |
+
+IVF clusters vectors and probes only the nearest `nprobe` clusters. PQ compresses each vector into short codes. A common pattern is IVF-PQ to find candidates, then re-scoring with full vectors. Lesson 21, ANN index families, covers IVF, PQ and DiskANN in depth.
+
+## Failure modes
+
+- **Slow builds.** Building is roughly N log N with a large constant. In pgvector, if the graph exceeds `maintenance_work_mem`, the build slows down sharply. Fix it by bulk-loading first, building the index afterwards, raising `maintenance_work_mem`, and using parallel workers.
+- **Deletes and churn.** Deleted nodes are marked, not removed at once. Graph repair (in pgvector, during `VACUUM`) is expensive. Heavy update churn leaves a worse-connected graph, and recall drifts down. Track recall@k on a fixed query set over time and rebuild (`REINDEX`) when it drops.
+- **Filtered search breaks down.** The beam holds `ef_search` candidates before your `WHERE` clause runs. With a selective filter, most candidates are thrown away and you get fewer than k rows. Lesson 7, Metadata filtering, covers the fixes.
+- **ef_search below k.** In pgvector you silently get at most `ef_search` rows. The symptom is "LIMIT 50 returns 40 rows".
+- **Wrong operator class.** The query planner falls back to a sequential scan. The symptom is p99 latency jumping by orders of magnitude, and `EXPLAIN` shows no index scan.
+- **Index not in memory.** Graph walks are random reads. If the index pages are evicted from RAM, latency jumps. Watch buffer cache hit rates.
+
+## Likely follow-ups
+
+**Why does HNSW need layers at all?** A flat proximity graph forces many short hops to cross the space. The sparse upper layers have long links, so greedy descent reaches the right region in about log N hops. Layer 0 then refines locally.
+
+**Recall@10 is 0.85 at p99 8 ms. What do you change first?** Raise `ef_search`, for example 40 → 100 → 200, and plot recall against p99 at each step. It costs nothing to try, because it needs no rebuild. If recall plateaus below the target, rebuild with a higher M or `ef_construction`.
+
+**How much memory does a 10M × 1536 HNSW index need?** Vectors take 10M × 1536 × 4 B ≈ 61 GB. The layer-0 graph at M = 16 adds about 10M × 32 × 4 B ≈ 1.3 GB. Plan for about 65 GB of RAM, or compress the vectors (halfvec, int8, PQ).
+
+**When would you not use HNSW?** Use something else when the vectors don't fit in RAM and you can't compress them; that's DiskANN or IVF-PQ territory. Also skip it when most queries carry very selective filters, or when the collection is small enough to scan exactly.
+
+## Common wrong answers
+
+- "HNSW is exact but fast." It is approximate. Always state recall@k against exact search.
+- "Raise M to fix low recall." M needs a rebuild and costs memory. `ef_search` is the first knob.
+- "ef_construction affects query latency." It affects build time and graph quality. Query latency comes from `ef_search` and M.
+- "High recall@k means good retrieval." It means HNSW matches brute force. Relevance needs labeled queries.
 
 ## Takeaway
 
-HNSW trades exactness for speed. Compare the results with exact search, then check relevance on questions users actually ask.
+HNSW buys speed by walking a layered graph instead of scanning everything. Tune `ef_search` first, measure recall@k against exact search together with p99 latency, and budget RAM for the full vectors plus about 2·M ids each.
 
 ## Further reading
 
-- [HNSW paper](https://arxiv.org/abs/1603.09320)
-- [pgvector HNSW instructions](https://github.com/pgvector/pgvector#hnsw)
+- [Malkov and Yashunin, Efficient and robust approximate nearest neighbor search using HNSW graphs](https://arxiv.org/abs/1603.09320)
+- [pgvector HNSW documentation](https://github.com/pgvector/pgvector#hnsw)

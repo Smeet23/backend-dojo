@@ -1,34 +1,137 @@
+Some questions need facts that are spread across many documents, or a view of the whole corpus. GraphRAG builds an entity graph at index time to answer them. It costs far more to index than vector RAG, so you need to know when it pays off.
+
 ## Follow relationships that span several records
 
-A support lead asks “Which integrations depend on the Export service, and which teams own them?” One document lists integrations. Another lists service dependencies. A third names their owners. The answer needs information connected across documents.
+A support lead asks "Which integrations depend on the Export service, and which teams own them?" One document lists integrations, another lists dependencies, and a third names owners. A second lead asks "What are the main themes in last quarter's incident reports?" Top-k vector search fails both. The first needs a join across documents. The second needs every document, not the five most similar chunks.
 
 ## What it means
 
-**GraphRAG** uses a graph of entities and relationships to help retrieve answer context. An entity is a named thing such as a team, service, or integration. A relationship connects entities, such as **uses** or **owned by**. The graph can help the system gather related information across several source passages.
+**GraphRAG** uses an LLM to turn the corpus into a knowledge graph. Nodes are entities such as teams, services and integrations. Edges are relationships such as **uses** or **owned by**. Each node and edge keeps a link back to the text it came from.
 
-Implementations vary. Microsoft’s GraphRAG includes local search around entities and global search over summaries of groups of related entities. These offer ways to answer focused relationship questions and broader questions about patterns in a collection.
+Microsoft's GraphRAG (Edge et al., 2024) adds one more layer. It clusters the graph into **communities** of tightly connected entities, then has an LLM write a summary report for each community, at several levels of detail. Queries then use one of two modes:
+
+- **Local search** starts from entities named in the question and gathers their neighbors, relationships, source text and community reports.
+- **Global search** answers corpus-wide questions by running a map-reduce over the community reports.
 
 ## Example
 
-Suppose the index captures these relationships and keeps a source reference for each.
+The index extracted these edges, each with a source reference.
 
-| Entity | Relationship | Entity |
-| --- | --- | --- |
-| Reports integration | uses | Export service |
-| Reports integration | owned by | Analytics team |
-| Scheduled digest | uses | Export service |
-| Scheduled digest | owned by | Messaging team |
+| Entity | Relationship | Entity | Source |
+| --- | --- | --- | --- |
+| Reports integration | uses | Export service | integrations.md |
+| Reports integration | owned by | Analytics team | owners.md |
+| Scheduled digest | uses | Export service | dependencies.md |
+| Scheduled digest | owned by | Messaging team | owners.md |
 
-Starting at **Export service**, traverse to the integrations that use it and follow their ownership relationships. Fetch the source passages for those edges before composing the answer. If a service has two names in the docs, make sure they resolve to the same entity only when the evidence supports that mapping.
+**Local search** for the first question: match "Export service" to its node, follow **uses** edges backward to two integrations, follow **owned by** to two teams, then fetch the three source passages. The answer is Analytics and Messaging, with citations.
 
-## Where it shows up
+**Global search** for the themes question: send each community report at the chosen level to the LLM with the question (map). Each call returns partial answers with a helpfulness score. Drop the zero-score answers, sort the rest by score, pack them into one context, and write the final answer (reduce).
 
-Try graph-assisted retrieval when questions often ask how named things relate or require joining clues across documents. For “What does E-14 mean?”, a focused document search may be simpler. Evaluate a graph approach on real relationship questions and check the extracted links, since a stale owner or mistaken edge can affect many answers.
+## Interview answer
+
+GraphRAG uses an LLM to extract entities and relationships from every chunk and build a graph. It clusters that graph with Leiden into a hierarchy of communities and writes an LLM summary for each one. Local search starts at the entities in the question and walks their neighborhood. Global search map-reduces over community summaries, which is what lets it answer "what are the main themes" questions that top-k retrieval cannot. The catch is cost: indexing runs a chat model over the whole corpus, often several passes, versus one cheap embedding pass for vector RAG. Entity resolution errors also split or merge nodes. I'd use it only for multi-hop or corpus-wide questions, and try hybrid search plus a small entity table first.
+
+## Under the hood
+
+The indexing pipeline from the GraphRAG paper:
+
+```text
+1. Chunk:        documents → text units (paper used 600-token chunks)
+2. Extract:      LLM(chunk) → entities (name, type, description) + relationships (source, target, description)
+                 optional "gleanings": ask again "many entities were missed", extract more
+3. Summarize:    merge all descriptions of the same entity or edge → one LLM-written description
+4. Cluster:      hierarchical Leiden on the entity graph → communities at levels C0 (root) … Cn (leaf)
+5. Report:       LLM(community's entities, edges, claims) → community report, for every community at every level
+6. Embed:        entity descriptions (and text units) for local search entry points
+```
+
+- **Leiden** is a community detection algorithm (Traag et al., 2019). It groups nodes with dense edges between them and fixes Louvain's badly connected communities. It uses graph structure, not embeddings.
+- **Entity matching** in the paper used exact string matching on names. "Export service" and "Exports API" become two nodes unless you add resolution.
+
+Global search at query time:
+
+```text
+map:    for each community report r at level L:
+            partial_r, score_r = LLM(question, r)        # score 0 to 100
+reduce: keep partials with score_r > 0, sort by score_r descending,
+        add to context until the token limit, answer = LLM(question, context)
+```
+
+The level controls the trade-off. Root-level reports are few and broad, so they are cheap. Leaf-level reports are many and detailed, so they cost more calls.
+
+Indexing cost scales with corpus size and passes:
+
+```text
+extraction calls ≈ (corpus tokens / chunk size) × (1 + gleaning rounds)
+plus one summary call per merged entity or edge, plus one report call per community
+```
+
+Each extraction call sends the chunk plus a long few-shot prompt and returns many output tokens. Vector indexing is one embedding call per chunk at a much lower price per token.
+
+**Lighter alternatives:**
+
+- **LightRAG** (Guo et al., 2024) extracts a graph but skips community reports. It retrieves at two levels: specific entities and broader keyword themes. It also supports incremental inserts without rebuilding communities.
+- **LazyGraphRAG** (Microsoft, 2024) defers LLM summarization to query time. Microsoft reported indexing cost on par with vector RAG.
+- **Knowledge-graph lookup plus vector search.** If the relationships already exist in a service catalog, HR system or CMDB, load them into a table or graph database and expose it as a tool next to hybrid search. No LLM extraction at all.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Corpus size in the GraphRAG paper | About 1 million tokens per dataset (podcast transcripts, news articles) |
+| Paper's chunk size finding | 600-token chunks extracted almost twice as many entity references as 2,400-token chunks |
+| Extraction calls, worked example | 3M tokens ÷ 1,200-token chunks = 2,500 chunks; with 1 gleaning round, 5,000 calls |
+| Global search calls per query | One map call per community report at the chosen level, plus the reduce call |
+| Indexing cost vs vector RAG | Rule of thumb: an order of magnitude or more, because a chat model reads and writes over the full corpus; estimate it for your corpus |
+| Map-step helpfulness score | 0 to 100; zero-score answers are dropped |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Vector or hybrid RAG | Cheap index; fast queries; easy updates | Misses multi-hop joins and corpus-wide themes | Most fact-lookup questions |
+| GraphRAG local search | Multi-hop joins across documents | LLM extraction cost; entity resolution errors | Questions about how named entities relate |
+| GraphRAG global search | Answers "main themes" over the whole corpus | Many map calls per query; slow; costly | Sensemaking and summary questions over a fixed corpus |
+| LightRAG | Graph benefits at lower cost; incremental inserts | Still pays LLM extraction; fewer corpus-level summaries | Graph questions on a corpus that changes |
+| KG table plus vector search | No extraction; exact, auditable relationships | Only covers relationships you already store | Relationships live in a system of record |
+
+## Failure modes
+
+- **Split entities.** "Export service", "Exports API" and "export-svc" become three nodes. Symptom: an ownership query returns one of three integrations. Fix: an alias table or LLM-assisted entity resolution, then re-run clustering and reports.
+- **Wrong merges.** Two different "Phoenix" projects merge into one node. Symptom: answers mix facts from unrelated teams. Fix: resolve on name plus type plus context, and spot-check high-degree nodes.
+- **Hallucinated edges.** The extractor invents a relationship that no text states. Symptom: a confident answer with no matching source passage. Fix: keep source links on every edge and verify them at answer time.
+- **Stale graph.** A new ownership document lands but the index is weekly. Symptom: the old team is returned. Fix: incremental updates, and re-summarize the communities the change touches.
+- **Index cost blow-up.** A pilot on 1M tokens is fine; production at 500M tokens is not. Fix: estimate extraction calls and tokens before committing, and test LightRAG or LazyGraphRAG.
+- **Global search on a lookup question.** Symptom: a 30-second answer to "what does E-14 mean?". Fix: route lookups to hybrid search (lesson 18 covers routers).
+
+## Likely follow-ups
+
+**Why can't vector RAG answer "what are the main themes in this corpus"?**
+Top-k retrieval returns the k chunks most similar to the question. A themes question is similar to nothing in particular, and the answer depends on all documents. Global search works because community reports pre-summarize the whole corpus, so the map step covers everything.
+
+**How would you handle entity resolution?**
+Normalize names, then merge on name plus type plus description similarity, with an alias table for known synonyms. Review the highest-degree nodes, because wrong merges there affect the most answers. After merging, re-run community detection and regenerate the affected reports.
+
+**How do you keep the graph fresh?**
+Re-extract only new or changed chunks and update their nodes and edges. Community membership can shift, so re-cluster and regenerate reports for affected communities. If updates are frequent, prefer an approach without community reports, such as LightRAG.
+
+**When is GraphRAG not worth it?**
+When most questions are single-fact lookups, when the corpus changes hourly, or when the relationships already live in a database. Hybrid search plus reranking, plus a structured lookup tool, is cheaper and easier to debug.
+
+## Common wrong answers
+
+- "GraphRAG is vector search over a graph database." It is LLM extraction, community detection and LLM summaries. The graph is built by an LLM, not by embeddings.
+- "Leiden clusters chunks by embedding similarity." Leiden clusters the entity graph by its edges.
+- "The graph removes hallucinations." Extraction can invent edges. You still need source links and verification.
+- "Indexing costs about the same as embeddings." Full GraphRAG runs a chat model over every chunk, often more than once, plus summary calls.
 
 ## Takeaway
 
-A graph gives retrieval a way to follow relationships. Keep source evidence for the links you rely on.
+GraphRAG pays a large indexing cost to answer multi-hop and corpus-wide questions that top-k retrieval cannot. Use it when those questions dominate, and start with cheaper graph lookups when they do not.
 
 ## Further reading
 
+- [Edge et al., 2024: From Local to Global, A Graph RAG Approach to Query-Focused Summarization](https://arxiv.org/abs/2404.16130)
 - [Microsoft GraphRAG repository](https://github.com/microsoft/graphrag)
+- [Guo et al., 2024: LightRAG, Simple and Fast Retrieval-Augmented Generation](https://arxiv.org/abs/2410.05779)

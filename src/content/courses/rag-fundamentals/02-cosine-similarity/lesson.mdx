@@ -1,34 +1,111 @@
+Cosine similarity is the default way RAG systems compare an embedded query with embedded passages. Interviewers use it to check whether you understand normalization, why three different metrics can give the same ranking, and why a fixed score cutoff is a trap.
+
 ## A longer arrow can point the wrong way
 
-Imagine your help-center search compares a sign-in question with two article vectors. One vector is long but also points toward billing. The other points in the same direction as the question. Which one represents the closer match?
+Your search compares a sign-in question with two article vectors. One vector is long but also points toward billing. The other is shorter and points in the same direction as the question. A raw dot product favors the long one. Cosine similarity picks the one that points the right way.
 
 ## What it means
 
-**Cosine similarity** compares the direction of two nonzero vectors. It computes their dot product and divides by the length of each vector. The dot product multiplies corresponding coordinates and adds the products. Dividing by both lengths removes the effect of the vectors’ overall size.
+**Cosine similarity** measures the angle between two nonzero vectors. It is the dot product divided by both vector lengths, so the overall size of each vector cancels out. The result runs from −1 (opposite) through 0 (perpendicular) to 1 (same direction).
 
-For real-valued vectors, the result ranges from −1 to 1. A value of 1 means the same direction, 0 means perpendicular, and −1 means opposite directions. What scores are typical or useful in a search application depends on the model and corpus.
+**Cosine distance** is 1 − cosine similarity. It runs from 0 (same direction) to 2 (opposite), and smaller means closer. Vector databases usually return distance, so the sort order flips compared with similarity.
 
 ## Example
 
-In this simplified two-dimensional example, the question vector is **[1, 0]**.
+The question vector is **[1, 0]**, length 1.
 
-| Passage vector | Dot product with question | Length | Cosine similarity |
-| --- | ---: | ---: | ---: |
-| Account recovery [2, 0] | 2 | 2 | 1 |
-| Billing and account FAQ [3, 4] | 3 | 5 | 0.6 |
+| Passage vector | Dot product | Length | Cosine similarity | Cosine distance |
+| --- | ---: | ---: | ---: | ---: |
+| Account recovery [2, 0] | 2 | 2 | 1.0 | 0.0 |
+| Billing and account FAQ [3, 4] | 3 | 5 | 0.6 | 0.4 |
 
-The question vector has length 1. The billing FAQ gets the larger dot product, but normalizing by both lengths gives the account recovery article the higher cosine similarity. These coordinates illustrate the math, and production embeddings usually have many more dimensions.
+The billing FAQ has the larger dot product (3 versus 2) only because it is longer. Dividing by length gives account recovery the higher cosine. Now normalize both passages to length 1 first: [1, 0] and [0.6, 0.8]. Their dot products become 1.0 and 0.6, exactly the cosine values. On unit vectors, dot product and cosine are the same number.
 
-## Where it shows up
+## Interview answer
 
-Choose the similarity measure recommended for your embedding model and use the same measure when comparing experiments. Some search systems return a **cosine distance** such as 1 minus cosine similarity. That reverses the sort direction. Smaller distance points to a closer match.
+“Cosine similarity is the dot product of two vectors divided by their lengths, so it only measures direction. Most embedding models output unit-length vectors, and for unit vectors cosine equals the dot product. Squared Euclidean distance equals 2 − 2·cos, so cosine, dot product and L2 all produce the same ranking. I normalize once at ingestion and use inner product, the cheapest of the three. I don’t use a fixed similarity cutoff across models, because embedding spaces are anisotropic and scores bunch in a narrow band. A threshold has to be calibrated per model on labeled pairs, or replaced by top-k plus a reranker.”
 
-A similarity score is a ranking signal. A score such as 0.83 does not mean there is an 83% probability the passage is correct. If your product needs a cutoff, try candidate cutoffs on labeled search queries and see what they admit or reject.
+## Under the hood
+
+The definition:
+
+```text
+cos(a, b) = (a · b) / (‖a‖ × ‖b‖)
+a · b     = Σ_i a_i × b_i
+‖a‖       = √(Σ_i a_i²)
+```
+
+- `a · b` is the dot product: multiply matching coordinates and add.
+- `‖a‖` is the Euclidean length (L2 norm) of `a`.
+
+If both vectors are L2-normalized (`‖a‖ = ‖b‖ = 1`), the denominator is 1:
+
+```text
+cos(a, b) = a · b
+‖a − b‖²  = ‖a‖² + ‖b‖² − 2(a · b) = 2 − 2·cos(a, b)
+cosine distance = 1 − cos(a, b)  →  ‖a − b‖² = 2 × cosine distance
+```
+
+Each of these is a monotonic function of the others. Higher cosine means higher dot product and lower L2 distance. So for normalized vectors, all three metrics return the same top k in the same order. Pick inner product for speed, because it skips the square root and the division.
+
+**When raw dot product matters.** If vectors are not normalized, the dot product rewards length as well as direction. That is correct when the model was trained with a dot-product score, as some retrieval models are (for example the MS MARCO dot-product models in Sentence Transformers). There, length carries signal, and normalizing throws it away. Searching for the largest dot product among unnormalized vectors is called **maximum inner product search (MIPS)**. It is common in recommenders, where vector length can encode popularity. Rule: use the metric the model was trained with. The model card says which.
+
+**Anisotropy.** Embeddings from transformer models do not spread evenly over the sphere. They sit in a narrow cone, so even unrelated texts have positive cosine. Ethayarajh (2019) showed this for contextual word representations. Contrastive training with a low temperature makes it worse. The E5 model card notes its cosine scores mostly fall between 0.7 and 1.0. A cutoff of 0.8 might pass almost everything for one model and almost nothing for another. Only the ranking and the gap between scores carry meaning.
+
+**Floating-point note.** Normalization rounds, so a vector’s self-similarity can come out as 0.9999999. Never test for exact equality with 1.
+
+## Numbers to know
+
+| Quantity | Range or value |
+| --- | --- |
+| Cosine similarity | −1 to 1 |
+| Cosine distance (1 − cos) | 0 to 2 |
+| Squared L2 between unit vectors | 0 to 4, equal to 2 × cosine distance |
+| Unrelated texts, typical model | Often positive, frequently above 0.5 because of anisotropy |
+| E5 family | Scores mostly 0.7–1.0, per its model card |
+| Cost per comparison | d multiply-adds for dot product; cosine adds two norms unless precomputed |
+
+Worked conversion: cosine 0.8 between unit vectors gives cosine distance 0.2, squared L2 distance 0.4, and L2 distance √0.4 ≈ 0.63.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Cosine | Ignores length; safe default | Extra norm computation unless vectors are pre-normalized | Model trained with cosine, unsure about normalization |
+| Inner product on normalized vectors | Same ranking as cosine, fastest | You must normalize at ingest and query time | Production default once vectors are unit length |
+| Raw inner product (MIPS) | Keeps length signal | Long vectors dominate results | Model trained with dot product, recommenders |
+| L2 distance | Supported by every ANN library | Same ranking as cosine only if normalized | Library or index only supports L2 |
+
+## Failure modes
+
+- **Reversed sort.** The store returns distance, and the code sorts descending as if it were similarity. The worst matches appear first. Check which one the API returns.
+- **Threshold copied between models.** A cutoff tuned on one model admits everything, or nothing, on another. Recalibrate on labeled pairs per model.
+- **Normalizing a dot-product model.** Recall drops after “cleanup” that normalized vectors. Check the model card for the training metric.
+- **Mixed normalization.** If documents are normalized but queries are not, inner product scales every score by the query length. Ranking survives, but thresholds and logged scores break. If documents are not normalized, inner product favors long documents and the ranking itself changes.
+- **Index metric mismatch.** The index was built for L2 on unnormalized vectors, but cosine was intended. Results differ from an exact cosine scan.
+
+## Likely follow-ups
+
+**If cosine and dot product rank the same, why do both exist?** They only rank the same when vectors are unit length. Without normalization, dot product also rewards length, which some models and recommenders want. Cosine is the safe choice when you don’t know whether vectors are normalized.
+
+**Can you use a similarity score as a confidence?** No. A score of 0.83 is not an 83% chance of relevance. The scale depends on the model and is bunched by anisotropy. For calibrated relevance, use a cross-encoder reranker or fit a threshold on labeled data.
+
+**Why does an L2 index give the same results as a cosine index?** For unit vectors, squared L2 distance equals 2 − 2·cos, a decreasing function of cosine. Smallest distance and largest cosine pick the same neighbors.
+
+**How would you handle “no relevant result” cases?** Use a reranker score with a calibrated cutoff, or have the answer model refuse when the retrieved text does not contain the answer. A raw cosine cutoff is fragile.
+
+## Common wrong answers
+
+- “Cosine distance ranges from 0 to 1.” It ranges from 0 to 2. Opposite vectors have distance 2.
+- “Euclidean distance gives different results from cosine.” Not for normalized vectors. The ranking is identical.
+- “0.8 similarity means a strong match.” For many models, unrelated texts score that high. Read the ranking, not the absolute value.
+- “Always normalize.” Not for models trained with dot product, where length carries information.
 
 ## Takeaway
 
-Cosine similarity scores direction. Confirm the sort direction and judge the retrieved text against the question.
+On unit vectors, cosine, dot product and L2 distance are the same ranking in different units. Normalize once, use inner product, and never trust a fixed score cutoff across models.
 
 ## Further reading
 
+- [How Contextual are Contextualized Word Representations? (Ethayarajh, 2019)](https://arxiv.org/abs/1909.00512)
 - [scikit-learn cosine similarity](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise.cosine_similarity.html)

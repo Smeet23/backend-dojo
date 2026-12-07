@@ -1,0 +1,157 @@
+## The fine-tune that would not fit
+
+A startup wants to fully fine-tune a 7B open model on its support transcripts. The engineer reasons: "7B parameters in BF16 is 14 GB, and we have an 80 GB GPU, so we have plenty of room." The job crashes with out-of-memory before the first step finishes. The same week, the CTO asks how much it would cost to train their own 7B model from scratch. Both questions have back-of-envelope answers that interviewers expect you to produce in a minute.
+
+## What it means
+
+**Scaling laws** are empirical power laws: loss falls smoothly and predictably as you increase parameters (`N`), training tokens (`D`) and compute (`C`). They let labs pick model size and data size before spending the budget.
+
+- **Kaplan et al. (2020)** concluded that for a fixed compute budget, you should grow the model much faster than the data.
+- **Chinchilla (Hoffmann et al., 2022)** redid the analysis with better learning-rate schedules and found parameters and tokens should grow about equally. The compute-optimal ratio is roughly **20 tokens per parameter**.
+
+**Training memory** is the GPU memory a training run needs. It is far more than the weights: gradients, optimizer state and activations all live on the GPU too. When it does not fit, you **shard** the model and its state across GPUs.
+
+## Example
+
+Training budget for a 7B model on 2 trillion tokens:
+
+```text
+C ≈ 6 · N · D = 6 × 7×10^9 × 2×10^12 = 8.4×10^22 FLOPs
+```
+
+An H100 does roughly 989 dense BF16 TFLOPS at peak. Real runs reach perhaps 40% of that (model FLOPs utilization, MFU), about 4×10^14 FLOPs/s:
+
+```text
+8.4×10^22 ÷ 4×10^14 ≈ 2.1×10^8 GPU-seconds ≈ 59,000 GPU-hours
+```
+
+That is about 25 days on 100 GPUs. Chinchilla would call 2T tokens far more than optimal for 7B (optimal is about 140B), and that is deliberate.
+
+Full fine-tuning memory for the same model with mixed-precision Adam:
+
+```text
+7×10^9 × 16 bytes ≈ 112 GB before activations
+```
+
+That is why the startup's job crashed on 80 GB, and why LoRA and QLoRA exist (see the Fine-tuning with LoRA and QLoRA lessons).
+
+## Interview answer
+
+"Training compute is about 6·N·D FLOPs: 2 per parameter per token forward, 4 backward. Inference is about 2·N per token. Chinchilla showed that for a fixed budget, parameters and tokens should scale together, about 20 tokens per parameter. But modern models train far past that, Llama 3 8B saw 15 trillion tokens, because training is paid once and inference is paid on every request, so a smaller, overtrained model is cheaper to serve. For memory, mixed-precision Adam costs about 16 bytes per parameter: 2 for BF16 weights, 2 for gradients, 4 for an FP32 master copy, and 8 for Adam's two moments. So a 7B full fine-tune needs about 112 GB plus activations. To fit, you use gradient checkpointing for activations and ZeRO or FSDP to shard optimizer state, gradients and weights across data-parallel GPUs, plus tensor parallelism inside a node and pipeline parallelism across nodes for the largest models."
+
+## Under the hood
+
+**Compute.**
+
+```text
+training FLOPs   C ≈ 6 · N · D
+inference FLOPs  ≈ 2 · N per token (ignoring attention over long contexts)
+```
+
+`N` is parameter count, `D` is training tokens. Forward is about 2N per token (a multiply and an add per weight). Backward is about twice the forward, so 4N.
+
+**Compute-optimal sizing (Chinchilla).**
+
+```text
+N_opt ∝ C^0.5,   D_opt ∝ C^0.5,   D_opt ≈ 20 · N_opt
+```
+
+Kaplan's fit gave roughly `N_opt ∝ C^0.73`, favoring big models on fewer tokens. Chinchilla attributed much of the difference to Kaplan not adjusting the learning-rate schedule to each run's length.
+
+**Why train past Chinchilla.** "Compute-optimal" minimizes training compute for a target loss. It ignores inference. If a model serves trillions of tokens, a smaller model trained longer reaches similar quality with lower serving cost, so labs overtrain on purpose.
+
+**Training memory per parameter (mixed-precision Adam).**
+
+```text
+BF16/FP16 weights        2 bytes
+BF16/FP16 gradients      2 bytes
+FP32 master weights      4 bytes
+Adam first moment (m)    4 bytes
+Adam second moment (v)   4 bytes
+total                   16 bytes per parameter   + activations
+```
+
+**Activations** scale with batch size × sequence length × hidden size × layers, and can exceed the 16 bytes per parameter at long sequences. **Gradient checkpointing** stores activations only at some layer boundaries and recomputes the rest during backward. It costs about one extra forward pass, roughly 33% more compute, and cuts activation memory sharply.
+
+**Parallelism.**
+
+- **Data parallelism.** Each GPU holds a full model copy and a slice of the batch, then gradients are all-reduced. Simple, but each GPU still needs all 16 bytes per parameter.
+- **ZeRO / FSDP.** Shard the redundant state across the `N_d` data-parallel GPUs:
+
+```text
+ZeRO-1 (optimizer states):           2 + 2 + 12/N_d   bytes/param per GPU
+ZeRO-2 (+ gradients):                2 + 14/N_d
+ZeRO-3 / FSDP (+ weights):           16/N_d
+```
+
+  ZeRO-3 gathers each layer's weights just before use, trading memory for communication.
+- **Tensor parallelism.** Split each matrix multiply across GPUs. Needs an all-reduce per layer, so keep it inside an NVLink node (often 8 GPUs).
+- **Pipeline parallelism.** Put different layers on different GPUs and stream micro-batches through. Communication is light, but the pipeline has idle "bubbles" at start and end.
+
+Large runs combine all three, called 3D parallelism.
+
+**Mixture of experts (MoE).** Replace the feed-forward block with several expert blocks and a router that sends each token to the top-k experts. Compute per token follows **active** parameters. Memory must still hold **total** parameters.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Compute-optimal ratio (Chinchilla) | about 20 tokens per parameter; 7B → about 140B tokens |
+| Chinchilla vs Gopher | 70B on 1.4T tokens beat 280B on 300B tokens at similar compute |
+| Llama 2 7B / Llama 3 8B tokens | 2T (about 290 per param) / over 15T (about 1,900 per param) |
+| 7B on 2T tokens | about 8.4×10^22 FLOPs, about 59k H100-hours at 40% MFU |
+| Full fine-tune memory, mixed-precision Adam | 16 bytes/param; 7B ≈ 112 GB, 70B ≈ 1.12 TB, plus activations |
+| Inference compute | about 2·N FLOPs per token; 7B → 14 GFLOPs |
+| Mixtral 8x7B | about 47B total, about 13B active (top-2 of 8 experts) |
+| DeepSeek-V3 | 671B total, 37B active per token |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Chinchilla-optimal size | Best loss per training FLOP | Larger model, costlier to serve | Research runs, one-off models |
+| Overtrained small model | Cheap, fast inference | More training compute for the same loss | Models serving heavy traffic |
+| Gradient checkpointing | Large activation savings | About 33% more compute | Long sequences or big batches |
+| ZeRO-3 / FSDP | Memory per GPU falls with GPU count | More communication per step | Model plus optimizer state does not fit on one GPU |
+| Tensor parallelism | Splits huge layers, low latency | Heavy per-layer communication | Inside a single NVLink node |
+| Pipeline parallelism | Light cross-node traffic | Pipeline bubbles, scheduling complexity | Spanning many nodes |
+| Mixture of experts | More capacity per FLOP | All experts in memory, routing imbalance, harder serving | Large-scale pretraining with ample memory |
+
+## Failure modes
+
+- **OOM from counting only weights.** Planning 2 bytes per parameter for training. Budget 16 bytes plus activations, or switch to LoRA or QLoRA.
+- **Activation blow-up at long sequence length.** Memory spikes when sequence length doubles even though the model did not change. Enable gradient checkpointing and FlashAttention, or reduce micro-batch size and use gradient accumulation.
+- **Low MFU.** Tokens per second far below the 6·N·D estimate. Usually communication-bound (tensor parallel across nodes, slow interconnect) or data loading. Profile, keep TP inside a node.
+- **Pipeline bubbles.** GPUs idle at the start and end of each step. Use more micro-batches per step or interleaved schedules.
+- **MoE load imbalance.** A few experts get most tokens and others are dropped. Watch per-expert token counts and tune the load-balancing loss or capacity factor.
+
+## Likely follow-ups
+
+**Where does the 6 in 6·N·D come from?**
+The forward pass does one multiply and one add per weight per token, so 2N. The backward pass computes gradients for both activations and weights, about twice the forward, so 4N. Together that is 6N per token.
+
+**If Chinchilla says 20 tokens per parameter, why train an 8B model on 15T tokens?**
+Chinchilla minimizes training compute only. The model will serve far more tokens than it was trained on, and inference cost scales with N. Spending more on training to get a smaller model of similar quality lowers lifetime cost.
+
+**How much memory to fully fine-tune a 7B model, and how do you cut it?**
+About 112 GB for weights, gradients and Adam state, plus activations. Shard with FSDP or ZeRO-3 across several GPUs, add gradient checkpointing, or use LoRA so only small adapters carry gradients and optimizer state. QLoRA also stores the frozen base in 4-bit.
+
+**An MoE has 47B parameters but 13B active. What does that mean for serving?**
+Each token costs roughly the compute of a 13B dense model. But all 47B parameters must sit in GPU memory, so you need memory sized for the total. Batched serving also reads more distinct experts per step.
+
+## Common wrong answers
+
+- "Training a 7B model needs 14 GB." That is weights in BF16 only; training with Adam needs about 16 bytes per parameter.
+- "Chinchilla says always train at 20 tokens per parameter." It is compute-optimal for training, not for total cost including inference.
+- "An MoE with 13B active parameters needs the memory of a 13B model." Memory follows total parameters.
+- "Data parallelism reduces memory per GPU." Plain data parallelism replicates everything. ZeRO or FSDP sharding is what reduces it.
+
+## Takeaway
+
+Use 6·N·D for training compute, 2·N per token for inference, about 20 tokens per parameter for compute-optimal size, and 16 bytes per parameter for Adam training memory. Shard and checkpoint when it does not fit.
+
+## Further reading
+
+- [Hoffmann et al., Training Compute-Optimal Large Language Models (Chinchilla)](https://arxiv.org/abs/2203.15556)
+- [Kaplan et al., Scaling Laws for Neural Language Models](https://arxiv.org/abs/2001.08361)
+- [Rajbhandari et al., ZeRO: Memory Optimizations Toward Training Trillion Parameter Models](https://arxiv.org/abs/1910.02054)

@@ -1,0 +1,115 @@
+## Why not paste the whole handbook in?
+
+An HR team's assistant answers questions from a 300-page employee handbook, about 150,000 tokens. The model accepts 200,000 tokens, so a teammate proposes skipping retrieval and sending the full handbook with every question. It works in the demo. The open questions are what it costs at 20,000 questions a day, how slow the first token is, and what happens when the company adds 4,000 policy pages next quarter.
+
+## What it means
+
+**Long-context stuffing** puts the whole corpus (or a large slice) in the prompt on every request. **RAG** retrieves a small set of relevant chunks and sends only those. **Hybrid** approaches combine them: retrieve whole documents instead of small chunks, or put a static core in a cached prefix and retrieve the rest.
+
+**Caching** stores work so repeated requests skip it. RAG systems cache at four layers:
+
+- **Prompt (prefix) cache:** the provider or serving engine keeps the attention key/value state of a repeated prompt prefix, so a long static context is not recomputed on each call.
+- **Embedding cache:** stores the vector for a text you have already embedded.
+- **Retrieval cache:** stores the result list for a query plus its filters.
+- **Semantic answer cache:** returns a stored answer when a new question is close enough in embedding space to an old one.
+
+## Example
+
+Assume input costs $3 per million tokens. This is an illustrative rate; prices change, so check the provider docs.
+
+- **Stuff the handbook:** 150,000 tokens × $3 ÷ 1,000,000 = $0.45 per question. At 20,000 questions a day, that is $9,000 a day in input alone.
+- **RAG:** 6,000 tokens of retrieved chunks plus instructions = $0.018 per question, or $360 a day. That is 25× cheaper.
+- **Stuffing with prompt caching:** if cached reads bill at 10% of the base rate, the handbook prefix costs $0.045 per question. RAG is still 2.5× cheaper, but the gap is now small.
+
+Latency follows the same shape. Prefill over 150,000 tokens takes seconds of time to first token without a cache. Six thousand tokens take a fraction of that.
+
+The team ships RAG with whole-section retrieval. It keeps the 8,000-token "core policies" section in a cached prefix, because nearly every question touches it.
+
+## Interview answer
+
+"I stuff the context when the corpus is small, static and fits comfortably, say under 100K tokens. That's especially true when questions need reasoning across the whole thing, and I put that static prefix behind prompt caching. Once the corpus is bigger than the window, changes often, or has per-user permissions, I use RAG. It's cheaper per query by one to two orders of magnitude and has lower time to first token. It also sidesteps lost-in-the-middle, where models use facts at the start and end of a long context better than facts in the middle. Access control is just a filter. For caching, I key embedding caches on model version plus text hash, and scope retrieval and answer caches to the user's permissions and the index version. I'm careful with semantic answer caches, because a near-duplicate question can need a different answer."
+
+## Under the hood
+
+**Cost per query.**
+
+```text
+cost_long ≈ (C_cached × p_read + C_uncached × p_in) + Q × p_in + O × p_out
+cost_rag  ≈ (K × L + I + Q) × p_in + O × p_out + retrieval cost
+```
+
+`C` is corpus tokens sent per request, split into cached and uncached parts. `Q` is question tokens and `O` is output tokens. `K × L` is k retrieved chunks of L tokens each. `I` is instruction tokens. `p_in`, `p_read` and `p_out` are per-token prices for input, cached reads and output. Retrieval cost (embedding the query, ANN, reranking) is usually small next to a 100K-token prompt.
+
+**Why long prompts are slow.** Prefill processes every input token before the first output token. Attention cost grows with sequence length, so time to first token rises with context size. A prompt cache stores the KV state of the prefix, so a cache hit skips most of that prefill (see the prompt caching and KV cache lessons in LLM Fundamentals).
+
+**Prompt caching rules (as of 2025–2026, check the provider docs).** OpenAI caches automatically for prompts of about 1,024 tokens or more and bills cached input at a discount. Anthropic uses explicit cache breakpoints. Writes cost more than base input and reads cost about 10% of base, with a default TTL of 5 minutes. Caches match on an exact prefix. Put static content first and variable content (question, user name, timestamp) last. One changed token early in the prompt invalidates everything after it.
+
+**Lost in the middle.** Liu et al. found accuracy on multi-document QA is highest when the answer sits at the start or end of the context and drops when it is in the middle. Newer models do better, but long context still dilutes attention. RAG keeps the context short and lets you order the best chunks first.
+
+**Cache keys.**
+
+```text
+embedding cache key = hash(model_id, model_version, normalized_text)
+retrieval cache key = hash(normalized_query, filters, acl_scope, index_version)
+answer cache hit    = cos(e_new, e_cached) ≥ τ  AND  same acl_scope  AND  sources unchanged
+```
+
+`τ` is the similarity threshold. `acl_scope` identifies what the user may read (tenant, group set). `index_version` changes whenever the corpus is reindexed, so old entries miss instead of returning stale results.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| Typical RAG prompt | 2K–10K tokens (5–10 chunks of 256–1,024 tokens) |
+| Long-context stuffing | 50K–1M tokens, so 10–100× more input per query |
+| Cached-read discount | roughly 50–90% off input, provider-specific (check docs) |
+| Prompt cache TTL | minutes by default; longer options cost more (check docs) |
+| Minimum cacheable prefix | about 1,024 tokens on major APIs (check docs) |
+| Semantic cache threshold | high, often cosine 0.9 or above; tune on labeled duplicate pairs |
+| Embedding cache hit rate on re-ingest | high when most chunks are unchanged; only re-embed changed text |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Stuff whole corpus | No retrieval pipeline; cross-document reasoning | Highest cost and TTFT; lost-in-the-middle; no per-user ACLs | Small, static corpus under ~100K tokens; prototypes |
+| Stuff + prompt cache | Cheap repeated reads of a static prefix | Exact-prefix rule; TTL expiry; write premium | High query rate on the same static document |
+| RAG | 10–100× cheaper input; fresh; ACL filters | Recall failures; pipeline to build and evaluate | Large, changing or permissioned corpora |
+| Hybrid (retrieve whole docs or sections) | Fewer chunk-boundary misses; still bounded cost | Larger prompts than chunk RAG | Long structured documents, contracts, manuals |
+| Semantic answer cache | Skips the LLM on repeats; lowest latency | Wrong answers on near-misses; staleness; leakage | FAQ-style traffic with public, stable answers |
+
+## Failure modes
+
+- **Cache never hits.** A timestamp or user ID sits at the top of the prompt, so every prefix is unique. Cached-token counts in the API response stay at zero. Move variable content to the end.
+- **Cross-tenant leakage.** A semantic cache keyed only on the question returns tenant A's answer to tenant B. Include the ACL scope in the key, or don't cache permissioned answers at all.
+- **Stale answers.** The policy changed but the answer cache still serves the old one. Store source document IDs with each cached answer and invalidate on update, plus a TTL.
+- **Near-miss hits.** "How do I cancel my order?" and "How do I cancel my subscription?" score above the threshold. Users get the wrong procedure. Raise τ, add an entity check, or limit the cache to curated FAQs.
+- **Long-context recall gap.** The answer is in the stuffed context, but the model misses it when it sits mid-document. Test needle-style questions at different depths before trusting stuffing.
+- **Embedding cache after a model upgrade.** Old vectors mix with new ones in one index. Include the model version in the key and re-embed everything.
+
+## Likely follow-ups
+
+**Context windows keep growing. Is RAG dead?** No. Cost and latency scale with tokens sent, so 1M tokens per question is expensive even when allowed. Retrieval also gives freshness, per-user permissions and citations. Long context makes hybrid designs better, such as retrieving whole documents instead of tiny chunks.
+
+**How would you pick the semantic cache threshold?** Label a few hundred question pairs as same-answer or different-answer. Pick τ for a target false-hit rate, often under 1%. Then monitor complaints and spot-check hits. Start high and lower τ only with evidence.
+
+**What do you invalidate when a document changes?** Its chunk embeddings (re-embed only the changed chunks), retrieval-cache entries for that index version, and any cached answer that cited it. Prompt-cache entries for a stuffed prefix expire on their own, because the prefix text changes.
+
+**When would you still stuff the context?** For a single contract or codebase file the user is asking about, a small static FAQ, or tasks that need the whole document, such as summarizing or comparing clauses. Put it behind prompt caching if it is reused.
+
+## Common wrong answers
+
+- "Long context is always more accurate than RAG." Accuracy drops for facts in the middle of long inputs, and irrelevant text can distract the model.
+- "Prompt caching caches the answer." It caches the prefix's KV state. The model still generates a fresh answer for each request.
+- "A semantic cache is just a faster RAG." It skips retrieval and generation entirely, so it inherits staleness and permission risks that RAG handles per request.
+- "Caching makes long context free." Cached reads are discounted, not free. Cache writes, TTL misses and uncached tokens still cost money.
+
+## Takeaway
+
+Stuff the context when the corpus is small, static and shared; retrieve when it is large, changing or permissioned. Cache aggressively, but scope every cache to the model version, index version and the user's permissions.
+
+## Further reading
+
+- [Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172)
+- [OpenAI prompt caching guide](https://platform.openai.com/docs/guides/prompt-caching)
+- [Anthropic prompt caching docs](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)

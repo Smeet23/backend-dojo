@@ -1,36 +1,155 @@
 import { LgSelfRagStepper } from "@/components/widgets/LgSelfRagStepper";
+import { LgCragGrader } from "@/components/widgets/LgCragGrader";
+
+Plain RAG retrieves once and answers. Agentic RAG lets the pipeline check what it found and decide what to do next. That helps on hard questions, but every loop adds latency and cost.
 
 ## Decide what to do after the first search
 
-A customer asks whether a workspace member can renew a scheduled export. Your first search finds how scheduled exports work. The text never says who can renew a link. A single search-and-answer pipeline would have to stop or try answering with incomplete evidence.
+A customer asks whether a workspace member can renew a scheduled export link. The first search returns how scheduled exports work. Nothing says who can renew a link. A one-shot pipeline either guesses or answers without the key fact.
 
 ## What it means
 
-In **agentic RAG**, a workflow can choose which retrieval step to run next based on what it finds. It might search a different collection, rewrite the query, or split a question into separate searches. The workflow may use a model to make some decisions within rules set by the application.
+**Agentic RAG** puts decisions inside the retrieval loop. After each step, a model or a classifier decides the next one: answer, retrieve again, rewrite the query, switch to another source, or stop. The application sets the rules, the tools and the budget.
 
-A simple starting workflow is **retrieve → check evidence → answer or search again**. Define what counts as enough evidence, a limit on retries, and what to say when the workflow reaches the limit. Use the result of each step to decide what comes next.
+Four patterns come up in interviews:
+
+- **Router.** Classify the query first and send it to the right path: no retrieval, one search, a specific index, or a multi-step flow. Adaptive-RAG (Jeong et al., 2024) routes on predicted query complexity.
+- **Corrective RAG (CRAG).** A retrieval grader scores the retrieved documents. Low scores trigger a fallback, such as a query rewrite or a web search.
+- **Self-RAG.** The model decides when to retrieve and critiques its own output: is this passage relevant, is my answer supported, is it useful.
+- **ReAct-style tool loop.** The model alternates Thought, Action (a tool call such as `search`), and Observation until it decides to answer.
 
 ## Example
 
-1. Search the help center for scheduled exports.
-2. Check the results for link renewal permissions. The first search gives the feature overview only.
-3. Search again for “scheduled export link renewal member permissions.”
-4. If the permissions guide is found, answer from it with a citation. If the evidence is still insufficient at the retry limit, explain what could not be verified.
+1. Search the help center for "scheduled export link renewal".
+2. The grader reads the results. They cover the feature but not permissions. Verdict: not enough.
+3. Rewrite the query around the missing fact: "who can renew scheduled export link, member vs admin permissions".
+4. Search again. The permissions guide comes back and the grader accepts it.
+5. Generate the answer from the accepted passages and check that each claim is supported.
+6. If the budget runs out first, say which fact could not be verified.
 
-The second query focuses on the missing fact. Searching repeatedly with the same wording can spend time and tokens without improving the result.
+The rewrite targets the gap. Repeating the same query wastes a loop.
 
-In the stepper, choose a question with missing or weak evidence. Follow the decisions the workflow makes before returning an answer.
+The first widget is a CRAG retrieval evaluator. It starts with UPPER = 0.70 and LOWER = 0.30. Any document above UPPER gives **Correct**. No document above LOWER gives **Incorrect**, which discards retrieval and searches the web. Anything in between is **Ambiguous**, which keeps the good documents and tops up from the web.
+
+<LgCragGrader />
+
+The second widget steps through a Self-RAG style graph with two budgets: MAX_RETRIES (default 3) for revising an unsupported answer and MAX_REWRITES (default 2) for rewriting the retrieval query. Watch the LLM-call counter grow on the "Invented fact" case.
 
 <LgSelfRagStepper />
 
-## Where it shows up
+## Interview answer
 
-Test a conditional flow when difficult questions regularly need another lookup or a different source. Compare it with a simpler one-search baseline on the same queries. Look at successful answers, tool calls, latency, and how often the workflow reaches its limit. Give each search tool permission to access only the appropriate corpus.
+Agentic RAG adds decision points to the pipeline. A router picks the path, a grader checks retrieved documents, and a loop retries with a rewritten query or another source when evidence is missing. Corrective RAG uses a lightweight retrieval evaluator to trigger a rewrite or web search. Self-RAG trains the generator to emit reflection tokens for when to retrieve, relevance, support and usefulness. I always set a hard budget, usually two or three retrieval rounds, and a defined answer for when it runs out. Latency and cost multiply with each loop, so I route easy queries to a one-shot path. I evaluate the whole trajectory, not just the final answer.
+
+## Under the hood
+
+**Corrective RAG** (Yan et al., 2024). A fine-tuned T5-large evaluator scores each retrieved document against the query. Two thresholds turn the scores into one of three actions:
+
+```text
+if any score > UPPER:          Correct    → refine the internal documents
+elif all scores < LOWER:       Incorrect  → discard them; rewrite the query; web search
+else:                          Ambiguous  → refined internal docs + web results
+```
+
+"Refine" is decompose-then-recompose: split documents into small strips, score each strip, and keep only the relevant ones.
+
+**Self-RAG** (Asai et al., 2023). The paper fine-tunes Llama 2 (7B and 13B) to emit **reflection tokens** inline:
+
+```text
+Retrieve:  yes | no | continue                      → should I retrieve now?
+ISREL:     relevant | irrelevant                    → is this passage relevant?
+ISSUP:     fully | partially | no support           → is my segment supported by it?
+ISUSE:     1 to 5                                   → is the response useful?
+```
+
+At inference it can generate one candidate per retrieved passage and rank them by the reflection-token probabilities. Many frameworks copy the idea with prompted graders on an unmodified model. That works, but it is a re-implementation, not the trained model.
+
+**ReAct** (Yao et al., 2022) interleaves reasoning and tool calls:
+
+```text
+loop until answer or step budget:
+    thought     = LLM(question, history)
+    action      = search(query) | lookup(id) | answer(text)
+    observation = run(action)
+    history    += thought, action, observation
+```
+
+**Cost model.** Each loop repeats retrieval and at least one LLM call:
+
+```text
+latency ≈ t_route + R × (t_retrieve + t_grade) + (R − 1) × t_rewrite + t_generate (+ t_check)
+LLM calls ≈ 1 (route) + R × g + (R − 1) + 1 (generate) + 1 (check)
+```
+
+- **R**: number of retrieval rounds actually run (1 to the budget).
+- **g**: grader calls per round. Grading each of 5 documents separately is 5 calls; one batched call is 1. Parallel grading cuts latency but not cost.
+- Every term is serial, so p95 latency is driven by the queries that hit the budget.
+
+**Trajectory evaluation.** Log every step: the route, each query, documents returned, grader verdicts, tokens and time. Score the final answer, and also the path:
+
+- Steps per query and budget-exhaustion rate.
+- Whether each rewrite kept the question's key entities and constraints.
+- Tool-call correctness against a reference trajectory, where you have one.
+- Whether the agent stopped correctly: answered when evidence was enough, abstained when it was not.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Typical retrieval-round budget | 2 to 3 rounds, then abstain or escalate |
+| Worked latency, one-shot | 200 ms retrieve + 1,500 ms generate = 1,700 ms |
+| Worked latency, 3 rounds, all fail | 3 × (200 + 800) + 2 × 600 rewrite + 1,500 = 5,700 ms, about 3.4× |
+| Self-RAG model sizes | Llama 2 7B and 13B, fine-tuned |
+| CRAG evaluator | Fine-tuned T5-large, three actions from two thresholds |
+| Widget defaults | CRAG UPPER 0.70, LOWER 0.30; Self-RAG MAX_RETRIES 3, MAX_REWRITES 2 |
+| Per-document grading | k grader calls per round unless batched; k = 5 and 3 rounds is 15 calls |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| One-shot RAG | Lowest latency; predictable cost; easy to debug | No recovery from a bad first retrieval | FAQs and lookups with good recall |
+| Router | Sends easy queries down the cheap path | One extra call; misroutes are silent | Mixed traffic with a long tail of hard queries |
+| Corrective RAG | Recovers from bad retrieval; cheap grader | Grader errors; web fallback can leak queries or bring untrusted text | Open-domain QA, or internal data with a safe fallback |
+| Self-RAG (trained) | Retrieval and critique built into one model | Needs fine-tuning; tied to that model | You own the model and training pipeline |
+| ReAct tool loop | Flexible: many tools and multi-hop questions | Highest latency and variance; loops and drift | Multi-hop research with several sources |
+
+## Failure modes
+
+- **Loops.** The agent retries the same or near-identical query. Symptom: budget-exhaustion rate climbs and p95 latency jumps. Fix: dedupe queries, hard step cap, and stop when a round adds no new documents.
+- **Query drift.** Each rewrite drops a constraint, for example "scheduled export" becomes "export features". Symptom: late rounds retrieve generic pages and the grader rejects them all. Fix: rewrite from the original question each time, and require key entities to stay in the query.
+- **Over-retrieval.** Every round appends documents to the context. Symptom: token counts grow per loop and answers mix sources (see lesson 22 on long context). Fix: keep only graded-relevant documents and cap the context.
+- **Grader too strict or too loose.** Strict graders trigger fallbacks on good retrievals; loose ones pass noise. Symptom: high fallback rate, or low faithfulness. Fix: calibrate the thresholds on a labeled set.
+- **Unsafe fallback.** Web search sends a confidential query outside the company and pulls untrusted text, which can carry prompt injection. Fix: internal-only fallbacks for private data, and treat retrieved text as data.
+- **Router misroutes.** Hard questions go to the one-shot path. Symptom: errors cluster in one query type. Fix: evaluate the router per query type and bias toward the safer path.
+
+## Likely follow-ups
+
+**How do you stop an agent from looping forever?**
+Set a hard cap on retrieval rounds and total tool calls. Also stop early when a round returns no new documents or the rewritten query is close to an earlier one. When the cap is hit, return a defined answer: what was found and what could not be verified.
+
+**How do you evaluate an agentic RAG system?**
+Score the final answer for correctness and faithfulness (lesson 23). Also score the trajectory: steps per query, budget-exhaustion rate, whether rewrites kept the key entities, and whether the agent stopped at the right time. Compare against a one-shot baseline per query type, including latency and cost.
+
+**What's the difference between Self-RAG and Corrective RAG?**
+Self-RAG trains the generator itself to emit reflection tokens for retrieval, relevance, support and usefulness. CRAG keeps the generator unchanged and adds a separate lightweight evaluator. That evaluator picks Correct, Incorrect or Ambiguous, and the last two trigger a web search.
+
+**When would you not use an agent?**
+When one-shot retrieval already has high recall, when the latency budget is tight, or when cost per query matters more than the last few points of accuracy. Better chunking, hybrid search and reranking often fix the same failures more cheaply.
+
+## Common wrong answers
+
+- "More loops always improve accuracy." Later rounds often drift or add noise. Measure accuracy against round count.
+- "Self-RAG is a prompting trick." The paper fine-tunes the model to emit reflection tokens. Prompted graders are a looser imitation.
+- "Retrieval is cheap, so loops are cheap." Each loop adds LLM grading and rewrite calls, and they run in sequence.
+- "Just let the agent decide when to stop." Without a hard budget and a defined fallback answer, latency and cost are unbounded.
 
 ## Takeaway
 
-Use another retrieval step when it can resolve a specific evidence gap. Stop when the evidence is sufficient or the budget is spent.
+Agentic RAG adds graders, routers and retry loops to recover from bad retrieval. Keep the budget hard, route easy queries around the loop, and evaluate the trajectory as well as the answer.
 
 ## Further reading
 
-- [LangGraph agentic RAG tutorial](https://docs.langchain.com/oss/python/langgraph/agentic-rag)
+- [Asai et al., 2023: Self-RAG, Learning to Retrieve, Generate, and Critique through Self-Reflection](https://arxiv.org/abs/2310.11511)
+- [Yan et al., 2024: Corrective Retrieval Augmented Generation](https://arxiv.org/abs/2401.15884)
+- [Yao et al., 2022: ReAct, Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629)

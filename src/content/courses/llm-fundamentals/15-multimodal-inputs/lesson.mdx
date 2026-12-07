@@ -1,29 +1,131 @@
 ## Troubleshooting from a screenshot
 
-A customer says “Export is broken” and attaches a screenshot. The screenshot shows an error code and which plan they are on. Those details would be hard to recover from the text alone. A model with image input can examine the screenshot and answer a question about it.
+A customer writes "Export is broken" and attaches a screenshot. The screenshot shows an error code and the plan they are on, details the text alone does not give you. A model with image input can read the screenshot. Whether it reads the code correctly depends on how the image is turned into tokens.
 
 ## What it means
 
-A **multimodal** model accepts more than one kind of input, such as text and images. Other models or interfaces may accept audio or video. The application sends the supported media with a task in text or another supported form. The text can tell the model what to inspect and how to report it.
+A **multimodal** model accepts more than text: images, audio, sometimes video. Most current open designs do not change the language model itself. They add an **encoder** that turns the image or audio into vectors, and a small **projector** (adapter) that maps those vectors into the LLM's token-embedding space. The LLM then reads them like extra tokens, next to the text.
 
-There are two decisions to make when sending an image. Choose a model and interface that support image input, then choose which image or crop provides readable evidence. An image may contain useful details as well as unrelated material.
+Three consequences matter in interviews:
+
+- Images cost tokens, and the count grows with resolution.
+- The model "sees" through a fixed patch grid, so small text can be lost before the LLM gets it.
+- Audio can go through a native encoder, or through a transcription step that turns it into plain text first.
 
 ## Example
 
-Send the screenshot and ask “Read the error code next to the Export button. If a character is unclear, mark it as unclear.” A reply might identify **E-14**. Your app can look up that code in a known list and fetch the corresponding troubleshooting steps.
+Send the screenshot with a narrow instruction: "Read the error code next to the Export button. If a character is unclear, say so." The model returns **E-14**. Your app checks the code against its list of known codes and fetches the matching steps.
 
-Suppose the screenshot is compressed and the dash and final digit are blurry. The app can ask for a clearer crop or have the customer paste the code. That is a better input for looking up an exact match.
+Now suppose the customer sent a 4,000 × 3,000 phone photo of a laptop screen. The API downscales it to fit its size limit. The code becomes a few blurry pixels, and the model returns a plausible but wrong **E-74**. Cropping to the error area before upload keeps the text sharp and also cuts the token count.
 
-## Where it shows up
+| Input | What reaches the model | Likely result |
+| --- | --- | --- |
+| Full photo, downscaled | Code spans a few pixels | Plausible wrong code |
+| Crop of the error area | Code spans many patches | Correct code, fewer tokens |
+| Code from your own API | Exact string | Correct, no vision needed |
 
-Use multimodal input for chart questions, receipt extraction, or troubleshooting with screenshots. Ask for a specific observation and verify values when the output will update billing or another record. If the information is already available in trusted structured data, such as a report’s export status, use that data directly.
+## Interview answer
 
-Check any provider-specific image size and usage rules when you move from a demonstration to a real workload.
+"In a LLaVA-style model, a vision transformer splits the image into fixed patches, for example 14 by 14 pixels. It encodes each patch into a vector, and a small MLP projector maps those vectors into the LLM's embedding space. So a 336-pixel image becomes 576 visual tokens that sit in the context next to the text. The encoder is usually CLIP, pretrained contrastively to match images with their captions. Higher resolution means more patches or more tiles, so image cost and latency scale with pixels. Small text gets lost when the API downscales. For audio, I choose between a native audio encoder, which keeps tone and has lower latency, and a speech-to-text step feeding a text model, which is cheaper and easier to debug and audit."
+
+## Under the hood
+
+**Patches (ViT).** A vision transformer cuts the image into a grid of P × P patches. It flattens and linearly embeds each one, adds a position embedding, and runs a transformer encoder over the sequence.
+
+```text
+patches N = (H / P) × (W / P)
+example: 336 × 336 image, P = 14  →  24 × 24 = 576 patches
+         224 × 224 image, P = 16  →  14 × 14 = 196 patches
+```
+
+- `H`, `W` are the image height and width in pixels after resizing.
+- `P` is the patch size. Each patch becomes one vector.
+
+**Contrastive pretraining (CLIP).** CLIP trains an image encoder and a text encoder together on about 400M image-caption pairs. In a batch of N pairs, it computes the N × N matrix of cosine similarities. A symmetric cross-entropy loss pushes each image toward its own caption and away from the other N − 1.
+
+```text
+s_ij = cos(image_i, text_j) / τ
+loss = ½ [ CE(rows of s, diagonal) + CE(columns of s, diagonal) ]
+```
+
+- `τ` is a learned temperature.
+- `CE(…, diagonal)` means the correct match for item i is index i.
+
+This gives image features already aligned with language, which is why CLIP encoders are the usual starting point.
+
+**Projector to the LLM (LLaVA).** LLaVA takes the CLIP ViT-L/14 patch features and maps them with a projection, linear in LLaVA and a 2-layer MLP in LLaVA-1.5. The outputs are concatenated with the text embeddings. Training has two stages. First, train only the projector on image-caption pairs, with the encoder and LLM frozen. Then fine-tune the projector and the LLM on visual instruction data. Other connectors compress harder: BLIP-2's Q-Former outputs 32 query tokens, and Flamingo uses a resampler plus cross-attention layers.
+
+**High resolution.** A 336-pixel encoder cannot read a dense screenshot. Systems split a large image into tiles, encode each tile, and often add a downscaled thumbnail of the whole image for layout. Tokens scale with the number of tiles, so with T tiles plus one thumbnail at 576 tokens each, the image costs (T + 1) × 576 tokens.
+
+**Provider image costs (as of 2025–2026, check the provider docs):**
+
+- **OpenAI (GPT-4o-class, high detail):** fit within 2048 × 2048, scale the short side to 768, then count 512-pixel tiles. Cost is 170 tokens per tile plus 85. A 1024 × 1024 screenshot becomes 768 × 768, which is 4 tiles, so 4 × 170 + 85 = 765 tokens. Low detail is a flat 85 tokens.
+- **Anthropic:** about width × height ÷ 750 tokens. Images with a long edge above about 1,568 pixels are downscaled first.
+- **Gemini:** small images cost 258 tokens, and larger ones are tiled at 258 tokens per tile.
+
+**Audio.** There are two designs:
+
+```text
+pipeline: audio → ASR (e.g. Whisper) → text → LLM → (TTS for voice replies)
+native:   audio → audio encoder → projector → LLM tokens
+```
+
+Whisper was trained on 680,000 hours of labelled audio and works on 30-second log-Mel windows. A pipeline drops everything that is not words, such as tone, hesitation and overlapping speakers. ASR errors on names and numbers also flow into the LLM. A native model keeps those cues and avoids extra hops, which matters for live voice agents.
+
+## Numbers to know
+
+- **ViT patches:** (H / P) × (W / P). 336 px with P = 14 gives 576 tokens, and 224 px with P = 16 gives 196.
+- **LLaVA-1.5:** CLIP ViT-L/14 at 336 px, so 576 visual tokens per image.
+- **CLIP:** about 400M image-text pairs, contrastive loss.
+- **OpenAI high detail:** 85 + 170 per 512-pixel tile. A 1024 × 1024 image costs 765 tokens (check the provider docs).
+- **Anthropic:** about pixels ÷ 750. A 1000 × 1000 image costs about 1,333 tokens (check the provider docs).
+- **Whisper:** 680k hours of training audio, 30-second windows.
+- **Rule of thumb:** one image costs hundreds to a couple of thousand tokens. Ten screenshots per request can outweigh the text.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Full image, high detail | Keeps layout and context | Many tokens, slower prefill | Charts, UI layout, mixed content |
+| Crop or tile the region of interest | Sharp text, fewer tokens | You must know where to look | Error codes, form fields, small text |
+| Low detail or a small thumbnail | Very cheap | Small text unreadable | Classifying the image type or scene |
+| Dedicated OCR, then a text LLM | Exact characters, bounding boxes, cheap | Loses visual layout, extra component | Invoices, forms, high-volume documents |
+| ASR pipeline for audio | Cheap, auditable transcript, any text LLM | Loses tone, adds latency, ASR errors propagate | Call analytics, compliance, search |
+| Native audio model | Keeps tone, lower voice latency | Harder to debug, fewer model choices | Live voice agents |
+
+## Failure modes
+
+- **Downscaled small text.** Symptom: plausible but wrong digits on large photos. Fix: crop or tile, and check the size the API actually used.
+- **Look-alike characters.** 0/O, 1/l/I, 5/S and rn/m. Validate extracted codes against a known list or a checksum.
+- **Invented text in unreadable regions.** The model fills a blurry region with a likely value instead of flagging it. Ask it to mark unclear characters, and verify before acting.
+- **Tables and dense pages.** Rows get skipped or columns shift. Fix: extract one region at a time, or use a layout-aware parser.
+- **Counting and spatial questions.** "How many rows?" or "which is left of which?" are weak spots. Do not rely on them without tests.
+- **Text in images as prompt injection.** An image can contain instructions such as "ignore previous instructions". Treat image text as untrusted input (lesson 7).
+- **ASR errors in a pipeline.** Wrong names or amounts in the transcript become confident wrong answers. Log the transcript and spot-check it.
+
+## Likely follow-ups
+
+**How does an image become something the LLM can read?** A vision encoder such as a CLIP ViT turns patches into vectors. A projector maps them into the LLM's embedding space, and they are placed in the sequence as visual tokens. The LLM attends to them exactly like text tokens.
+
+**Why is CLIP used as the encoder?** Its contrastive pretraining on hundreds of millions of image-caption pairs already aligns image features with language. So the projector only has to learn a mapping, which a small model trained on modest data can do. That is why LLaVA's first stage trains only the projector.
+
+**Why does image cost scale with resolution?** Tokens equal patches or tiles, and their count grows with the pixel area. More tokens mean more prefill compute and more KV cache (lesson 5). That is why APIs cap resolution and offer low-detail modes.
+
+**Native audio or transcription for a voice agent?** For a live agent, native audio wins on latency and keeps tone and interruptions. For offline call analytics, transcription wins on cost and auditability, and the transcript is also searchable. Many teams use both.
+
+## Common wrong answers
+
+- **"The model converts the image to a caption and reads the caption."** Modern models feed visual embeddings directly. Captioning would lose most of the detail.
+- **"Each pixel becomes a token."** Patches or tiles become tokens. A 336-pixel image is 576 tokens, not 113k.
+- **"Lowering JPEG quality or using grayscale cuts the token bill."** Tokens depend on pixel dimensions and tiles, not file size or color.
+- **"If the model reads the image, the value is reliable."** Vision OCR fails on small, blurry or look-alike characters, and it fails plausibly. Verify exact values.
 
 ## Takeaway
 
-The media supplies observations and the instruction defines the task. Choose a readable input and verify details that need to be exact.
+Images become patch tokens through an encoder and a projector, so cost and legibility both depend on resolution. Crop for exact text, verify what you extract, and choose the audio path by latency and auditability.
 
 ## Further reading
 
-- [Google Gemini image understanding](https://aistudio.google.com/docs/image-understanding)
+- [An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale (ViT)](https://arxiv.org/abs/2010.11929)
+- [Learning Transferable Visual Models From Natural Language Supervision (CLIP)](https://arxiv.org/abs/2103.00020)
+- [Visual Instruction Tuning (LLaVA)](https://arxiv.org/abs/2304.08485)

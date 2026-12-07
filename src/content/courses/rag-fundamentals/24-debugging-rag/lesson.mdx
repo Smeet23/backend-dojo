@@ -1,0 +1,131 @@
+import { EvRagPitfallTriage } from "@/components/widgets/EvRagPitfallTriage";
+
+## A wrong answer and seven places it could have broken
+
+A hospital's internal assistant tells a nurse that the adult maximum dose of a drug is 4 g per day. The formulary says 3 g for patients with liver impairment, and the question mentioned liver impairment. Someone has to find out why by tomorrow. The tempting fix is a new embedding model. The right first move is to find which stage lost the fact.
+
+## What it means
+
+**Debugging a RAG answer** means walking the pipeline in order and finding the **first stage** where the needed fact disappears or gets distorted. The stages are:
+
+1. **Corpus:** is the fact in any indexed document at all?
+2. **Parsing:** did extraction keep it (tables, PDFs, scanned pages)?
+3. **Chunking:** is the fact inside one chunk with the context that makes it meaningful?
+4. **Candidate retrieval:** is that chunk in the top-k candidates (for example top 50)?
+5. **Reranking and filters:** did it survive the reranker cut and metadata or ACL filters?
+6. **Prompt assembly:** did it reach the prompt intact, or was it truncated, deduplicated away or buried in the middle?
+7. **Generation:** did the model use it faithfully?
+
+Stop at the first stage that fails. Every later stage is downstream of that loss.
+
+## Example
+
+The team traces the dose question.
+
+1. **Corpus:** the formulary PDF is indexed. Pass.
+2. **Parsing:** the dosing table was flattened. The "hepatic impairment: 3 g" row lost its row label, leaving "3 g" next to an unrelated heading. **First failure.**
+3. Chunking split the table from its header anyway, so the 3 g line carried no context.
+4. Retrieval found the general dosing paragraph (4 g) at rank 2, but not the orphaned 3 g line.
+5. The model faithfully answered from what it saw.
+
+The generator was not wrong given its input, and a new embedding model would not have helped. The fix is table-aware parsing (keep each row with its column headers), then re-chunking and reindexing that document type.
+
+Practice triage in the lab below. It has nine production symptoms, sorted into seven pitfalls (coverage, extraction, chunking, query, sufficiency, hallucination, data change) across the indexing, query, retrieval, generation and over-time stages. For each symptom, it shows how to confirm the cause and how to fix it.
+
+<EvRagPitfallTriage />
+
+## Interview answer
+
+"I debug a wrong answer stage by stage and stop at the first failure. Is the fact in the corpus? Did parsing keep it? Is it intact in one chunk? Is that chunk in the top 50 candidates? Did it survive reranking and filters? Did it land in the prompt without truncation? Did the model use it faithfully? To do that, I log per request the rewritten query, candidate IDs and scores, reranker scores, filters applied, the final prompt and the answer with citations. Then I don't debug one question. I run the trace over 50 to 100 failures, bucket each one by its first failing stage, and fix the biggest bucket first. Usually that's parsing, chunking or recall, not the LLM."
+
+## Under the hood
+
+**End-to-end accuracy is a product of stage pass rates.** Each rate is conditional on the previous stages passing.
+
+```text
+P(correct) ≈ P(corpus) × P(parse | corpus) × P(chunk | parsed) × P(top-k | chunk)
+           × P(survives rerank | top-k) × P(in prompt | reranked) × P(faithful | in prompt)
+```
+
+With seven stages at 95% each, end-to-end accuracy is 0.95^7 ≈ 70%. Improving the generator alone can never lift the product above the weakest earlier factor.
+
+**Checks per stage.**
+
+| Stage | Check | What to log |
+| --- | --- | --- |
+| Corpus | Search the raw docs for the fact (grep, keyword search) | Document IDs and versions in the index |
+| Parsing | Compare source page with extracted text side by side | Parsed text per page, parser version |
+| Chunking | Find the chunk holding the fact; is it complete and labeled? | Chunk ID, offsets, parent document, token count |
+| Candidates | Is the gold chunk in the top 50? Try BM25 and vector separately | Rewritten query, candidate IDs, scores from each retriever |
+| Rerank and filters | Gold chunk's rank after reranking; which filter dropped it | Reranker scores, filters and ACL scope applied, final top-k |
+| Prompt assembly | Is the chunk in the final prompt, and where? | Final prompt, token count per section, truncation flag |
+| Generation | Does the answer match the chunk? Do citations support claims? | Model ID, prompt version, answer, citations, latency |
+
+Use a trace ID that ties all stages together (for example OpenTelemetry spans per stage). Store enough to replay the request: the index version, prompt version and model version.
+
+**Bucketing many failures.** Take 50–100 wrong answers from evaluation or user reports. For each one, record the first failing stage. Sort the buckets by count. Twenty failures already tell you which stage dominates, and the fix for that stage usually fixes many questions at once.
+
+**Fixes per stage.**
+
+- Corpus: add the missing content, or make the system decline topics it has no source for.
+- Parsing: switch parsers for that document type, handle tables and layouts, add checks (row counts, empty pages).
+- Chunking: structure-aware splitting, carry headers into chunks, parent-child chunking, contextual prefixes.
+- Candidates: hybrid BM25 plus vectors, query rewriting, larger k, a better embedder for the domain.
+- Rerank and filters: raise the rerank depth (top 50 to 100), fix metadata, apply filters inside the ANN search instead of after it.
+- Prompt assembly: put the best chunks first, fix truncation budgets, avoid dropping near-duplicate chunks that hold different numbers.
+- Generation: tighten instructions ("answer only from the context, say when it is missing"), require citations, use a stronger model.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| Failures to bucket before choosing a fix | 50–100; 20 already shows the dominant stage |
+| Candidate depth to check for recall | top 50–100 before reranking |
+| Final context sent to the model | top 5–10 chunks |
+| Seven stages at 95% each | ≈ 70% end to end (0.95^7) |
+| Lost-in-the-middle effect | facts mid-context are used less than facts at the start or end |
+| Trace retention | long enough to replay user-reported failures, typically days to weeks |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Debug one failure by hand | Fast to start; builds intuition | Anecdotal; may fix a rare case | First few reports; severe single incidents |
+| Bucket a batch of failures | Finds the dominant stage; prioritizes work | Needs traces and gold chunks for each question | Before any non-trivial fix |
+| Full per-stage logging | Replays any request; enables bucketing | Storage cost; PII in prompts needs redaction and retention rules | Production systems with real users |
+| Swap a component (embedder, LLM) | Sometimes a big jump | Expensive; hides the real cause; can regress other slices | Only after triage points at that stage |
+
+## Failure modes
+
+- **Fixing the generator for a retrieval problem.** Prompt tweaks make answers hedge more but not more correct. Check context recall first.
+- **No gold chunk.** You can't say whether retrieval failed because nobody marked which chunk holds the answer. Label the gold chunk ID for every golden-set question.
+- **Unreplayable traces.** The index was rebuilt and old chunk IDs no longer exist. Log the index version and keep the previous index for a while.
+- **Silent truncation.** The prompt builder cuts the last chunks to fit the budget, and the needed chunk was sixth. Log a truncation flag and the token budget per section.
+- **Post-filtering.** ANN returns the top 50, then the ACL filter removes 48. The user sees answers from two weak chunks. Filter inside the search, or over-fetch.
+- **Stale index.** The source was updated, but the index wasn't. Answers match last month's policy. Compare document versions in the index with the source system.
+
+## Likely follow-ups
+
+**How do you tell a retrieval failure from a generation failure quickly?** Check whether the gold chunk is in the final prompt. If it isn't, it's retrieval, assembly or earlier. If it is and the answer contradicts it, it's generation. Faithfulness and context recall from the evaluation lesson automate this split.
+
+**What if the fact is split across two chunks?** Retrieval may return one half, and the model answers from a partial fact. Fix it at chunking: larger or structure-aware chunks, overlap, or parent-child retrieval that returns the enclosing section.
+
+**How do you debug when you have no labels?** Start from user-flagged failures. For each one, find the source passage by hand, and that passage becomes the gold chunk. After 50 of these, you have both a bucketed failure list and the start of a golden set.
+
+**Where do you log, and what about privacy?** Log per-stage spans in your tracing system with the trace ID. Redact or hash personal data in prompts, restrict access, and set retention by policy. Without traces, you can only guess.
+
+## Common wrong answers
+
+- "Swap in a better embedding model." This skips triage. Most failures sit in parsing, chunking or filters, and a new embedder costs a full reindex.
+- "Increase k to 50 for the LLM." This fixes recall misses but adds noise, cost and lost-in-the-middle effects. Raise candidate depth and rerank instead.
+- "The model hallucinated." Often the model faithfully repeated a wrong or garbled context. Check the prompt before blaming generation.
+- "Tune the prompt until this question passes." Overfitting to one failure can regress others. Fix the dominant bucket and re-run the golden set.
+
+## Takeaway
+
+Find the first stage where the fact disappears, then bucket many failures by that stage. Fix the biggest bucket, which is usually upstream of the model.
+
+## Further reading
+
+- [Seven Failure Points When Engineering a Retrieval Augmented Generation System](https://arxiv.org/abs/2401.05856)
+- [Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172)

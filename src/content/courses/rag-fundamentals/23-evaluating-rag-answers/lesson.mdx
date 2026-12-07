@@ -1,0 +1,131 @@
+## The answers sound right. Are they?
+
+An insurance company's claims assistant passes every demo. Then an adjuster finds it told a customer that flood damage is covered under a policy that excludes it. The retrieved clause was correct, but the model paraphrased "not covered" as "covered with a deductible". The team has Recall@5 dashboards, but nothing measures whether answers match their sources.
+
+## What it means
+
+RAG evaluation has two halves. Score them separately so you know which half to fix.
+
+**Retrieval metrics** ask whether the right evidence reached the model: Recall@k, MRR and nDCG (see the Recall@k and MRR/nDCG lessons). They need relevance labels per query.
+
+**Generation metrics** ask what the model did with that evidence. The RAGAS framework names four metrics plus a reference-based one:
+
+- **Faithfulness (groundedness):** every claim in the answer is supported by the retrieved context.
+- **Answer relevance:** the answer addresses the question that was asked.
+- **Context precision:** the relevant chunks are ranked near the top of the retrieved context.
+- **Context recall:** the retrieved context contains everything needed for the reference answer.
+- **Answer correctness:** the answer agrees with a human-written reference answer.
+
+Most of these are scored by an **LLM judge**: a model given a rubric, the question, the context and the answer.
+
+## Example
+
+Question: "Is flood damage covered under the Basic Home policy?" The retrieved clause says: "Basic Home excludes damage caused by flood or surface water." The reference answer is "No, Basic Home excludes flood damage."
+
+The assistant answered: "Yes, flood damage is covered with a $1,000 deductible. Basic Home also covers fire."
+
+- Claims: (1) flood is covered, (2) deductible is $1,000, (3) fire is covered.
+- Supported by context: none of them. Fire is covered by the policy, but the retrieved chunk does not say so.
+- **Faithfulness = 0 ÷ 3 = 0.** Context recall = 1, because the clause needed for the reference was retrieved.
+
+So retrieval worked and generation failed. The fix belongs in the prompt or the model, not the index.
+
+## Interview answer
+
+"I split evaluation into retrieval and generation. For retrieval, I use Recall@k and nDCG on labeled queries. For generation, I measure faithfulness: the share of answer claims supported by the retrieved context. I also measure answer relevance, and answer correctness against a reference where I have one. Context precision and recall tell me whether the context was clean and complete. I score with an LLM judge using a narrow rubric and pass/fail labels rather than 1–10 scales. I validate the judge against a few hundred human labels and check agreement with Cohen's kappa before trusting it. The golden set is 200–500 real questions, stratified by type, including unanswerable ones. It runs in CI as a regression gate on every prompt, model or index change. In production, I watch thumbs-down rate, citation clicks and escalations to humans."
+
+## Under the hood
+
+**RAGAS definitions** (Es et al.).
+
+```text
+faithfulness      = |claims in answer supported by context| ÷ |claims in answer|
+answer relevance  = mean over i of cos(E(q), E(q_i))
+context precision = Σ over k of (Precision@k × v_k) ÷ |relevant chunks in top K|
+context recall    = |reference claims attributable to context| ÷ |reference claims|
+```
+
+- Faithfulness: an LLM splits the answer into atomic claims, then checks each one against the context.
+- Answer relevance: an LLM generates several questions `q_i` from the answer. `E` is an embedding model, and `q` is the original question. An off-topic or evasive answer produces questions unlike the original.
+- Context precision: `v_k` is 1 if the chunk at rank k is relevant and 0 otherwise. Relevant chunks ranked low pull the score down.
+- Context recall: needs a reference answer. It checks whether each reference claim can be found in the retrieved context.
+
+**Answer correctness** compares answer claims with reference claims (true positives, false positives, false negatives) as an F1-style score, often blended with semantic similarity.
+
+**LLM-as-judge setup.**
+
+1. Write a rubric for one criterion at a time ("Is every claim supported by the context? Answer PASS or FAIL, then cite the unsupported claim").
+2. Prefer binary or 3-level labels. 1–10 scales drift between runs and are hard to calibrate against humans.
+3. Ask for the reason before the verdict, and keep temperature at 0.
+4. Label 100–300 examples by hand. Measure judge-human agreement with Cohen's kappa:
+
+```text
+κ = (p_o − p_e) ÷ (1 − p_e)
+```
+
+`p_o` is observed agreement. `p_e` is the agreement expected by chance from each rater's label frequencies. Raw agreement looks high when most answers pass; kappa corrects for that.
+
+**Judge biases** (Zheng et al., MT-Bench): **position bias** (prefers the first answer in a pairwise comparison, so swap the order and average), **verbosity bias** (prefers longer answers), and **self-preference** (rates outputs from its own model family higher, so use a different family as judge where possible).
+
+**Golden set size.** The uncertainty of a pass rate shrinks with the square root of the number of questions:
+
+```text
+standard error = √(p × (1 − p) ÷ n)        95% interval ≈ p ± 1.96 × SE
+```
+
+With p = 0.8 and n = 100, the interval is about ±7.8 points. With n = 400, it is about ±3.9 points. A 3-point regression is invisible on 100 questions.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| Golden set size | 200–500 questions to start; grow from production failures |
+| Human labels to validate a judge | 100–300, stratified across pass and fail |
+| Acceptable judge-human agreement | kappa ≈ 0.6–0.8 is substantial; below 0.4, fix the rubric |
+| 95% interval for a pass rate | ±1.96 × √(p(1−p)/n); n = 100 at p = 0.8 gives ±7.8 points |
+| GPT-4 vs human agreement (MT-Bench study) | over 80%, similar to human-human agreement |
+| Unanswerable questions in the golden set | include some, so the system is scored on declining as well |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Human review | Highest validity; catches subtle errors | Slow; expensive; inconsistent between reviewers | Building the golden set; calibrating judges |
+| LLM judge, reference-free (faithfulness, relevance) | Runs on any traffic, no labels | Judge bias; needs validation; cost per call | Monitoring production samples |
+| LLM judge with reference (correctness, context recall) | Measures truth, not just grounding | Needs reference answers that go stale | CI regression gates on a golden set |
+| Code checks (citation exists, format, refusal string) | Free, deterministic | Narrow coverage | Always, as the first gate |
+| Online signals (thumbs, clicks, escalations) | Real user outcomes | Sparse, delayed, biased toward angry users | Trend monitoring and finding new failures |
+
+## Failure modes
+
+- **Faithful but wrong.** The answer matches the context, but the context was outdated. Faithfulness stays at 1.0. Only answer correctness against a current reference catches it.
+- **Judge drift.** The judge model is upgraded and pass rates jump 6 points with no system change. Pin the judge version and re-validate against human labels after any change.
+- **Golden set rot.** The set was built from launch-week questions. Users now ask about new products and the set says nothing about them. Add sampled production failures every sprint.
+- **Averages hide regressions.** The overall score is flat, but refund questions dropped 15 points. Slice metrics by question category.
+- **Thumbs-down rate as the only signal.** Fewer than a few percent of users vote, and they skew negative. Pair it with escalations and citation-click rates.
+
+## Likely follow-ups
+
+**Why not just measure answer correctness?** It needs a reference answer for every question, and it can't tell you which stage failed. Faithfulness and context recall localize the problem: missing evidence is a retrieval fix, and unsupported claims are a generation fix.
+
+**How do you know the judge is right?** Hand-label a stratified sample, run the judge on it and compute kappa per criterion. Read the disagreements and refine the rubric until agreement is acceptable. Re-run that check whenever the judge model or rubric changes.
+
+**What does the CI gate look like?** Run the golden set on every change to prompts, models, chunking or index. Fail the build if faithfulness or correctness drops by more than the noise band, or if any must-pass case fails. Compare paired results on the same questions, not two independent samples.
+
+**What do online signals add?** They catch failure types the golden set lacks. Escalations and re-asks on the same topic point to unanswered needs. Low citation-click rates on high-stakes answers can mean users trust answers blindly, which matters for faithfulness.
+
+## Common wrong answers
+
+- "We use BLEU or ROUGE against the reference." Overlap metrics punish correct paraphrases and reward wrong answers that reuse words. Use claim-level judging.
+- "The judge scores answers 1–10 and we average them." Fine-grained scales are noisy and uncalibrated. Use pass/fail per criterion and track pass rates.
+- "High Recall@k means the answers are good." Retrieval can be perfect while the model ignores or misreads the evidence, as in the flood example.
+- "Fifty test questions is enough." At 50 questions, the 95% interval on an 80% pass rate is about ±11 points, so most real regressions are noise.
+
+## Takeaway
+
+Measure retrieval and generation separately, judge claims against context with a validated pass/fail rubric, and gate every change on a golden set big enough to see the regressions you care about.
+
+## Further reading
+
+- [RAGAS: Automated Evaluation of Retrieval Augmented Generation](https://arxiv.org/abs/2309.15217)
+- [Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685)

@@ -1,0 +1,124 @@
+## The first word was fast, the answer was slow
+
+You self-host an 8B model for an internal code-review bot. In a demo with one user, the first token appears in 150 ms and text streams smoothly. On Monday morning forty engineers open pull requests at once. The first token now takes three seconds, GPU utilization reads 100%, and finance asks why you need more GPUs for "such a small model". To answer, you need to know which phase of serving is the bottleneck.
+
+## What it means
+
+Serving an LLM request has two phases with very different costs.
+
+- **Prefill.** The model processes the whole prompt in one forward pass, in parallel across tokens, and writes the KV cache. This is heavy matrix math, so it is **compute-bound**.
+- **Decode.** The model generates one token at a time. Each step reads all the weights and the KV cache from GPU memory to produce a single token per sequence. This is **memory-bandwidth-bound**.
+
+The user-facing metrics follow those phases.
+
+- **TTFT** (time to first token): queueing plus prefill.
+- **TPOT** (time per output token), also called **ITL** (inter-token latency): the gap between streamed tokens during decode.
+- **End-to-end latency**: TTFT plus all decode steps.
+- **Throughput**: total tokens per second across all users on the server.
+
+Latency is what one user feels. Throughput is what you pay for. Batching trades one against the other.
+
+## Example
+
+A 1,000-token code-review answer on a server with TTFT of 300 ms and TPOT of 25 ms:
+
+```text
+end-to-end ≈ 0.3 s + 999 × 0.025 s ≈ 25.3 s
+```
+
+Almost all of that time is decode. Halving the prompt saves a little TTFT. Halving the output saves about 12 seconds. That is why "be concise" in the system prompt is often the cheapest latency fix, and why output tokens are priced higher (see the Token pricing lesson).
+
+## Interview answer
+
+"Inference has two phases. Prefill processes the prompt in parallel and is compute-bound; it sets time to first token. Decode generates one token per step and is memory-bandwidth-bound, because every step streams all the weights and the KV cache for very little math; it sets time per output token. At batch size one, the decode ceiling is memory bandwidth divided by model bytes, about 125 tokens per second for an 8B FP16 model on a 2 TB/s GPU. So servers batch many sequences per step. vLLM does continuous batching, adding and removing sequences every iteration, and PagedAttention, which stores the KV cache in fixed-size blocks so memory is not wasted. On top of that: prefix caching for shared prompts, speculative decoding to verify several draft tokens per step, quantization to shrink the bytes read, and routing easy requests to a smaller model."
+
+## Under the hood
+
+**Decode ceiling.** At batch size one, each new token reads every weight once:
+
+```text
+max decode tokens/s ≈ memory bandwidth (bytes/s) ÷ bytes read per token
+bytes read per token ≈ parameters × bytes per parameter (+ KV cache read)
+```
+
+**Arithmetic intensity** is FLOPs performed per byte moved. A forward pass costs about `2 × N` FLOPs per token for `N` parameters. At batch 1 in FP16, it moves about `2 × N` bytes, so intensity is about 1 FLOP/byte. A GPU like the H100 SXM can do roughly 1,000 dense BF16 TFLOPS against about 3.35 TB/s, a ratio near 300 FLOPs/byte. Decode at batch 1 therefore leaves most compute idle. Batching `B` sequences reuses each weight read `B` times, raising intensity roughly `B`-fold, until KV cache reads (which are per sequence and are not shared) dominate.
+
+**Static vs continuous batching.** Static batching waits for every sequence in a batch to finish, so short answers sit idle behind long ones. Continuous batching (iteration-level scheduling, from the Orca paper) admits new requests and retires finished ones at every decode step.
+
+**PagedAttention.** The vLLM paper borrowed virtual memory paging. Each sequence's KV cache lives in fixed-size blocks (16 tokens by default in vLLM) mapped through a block table. Memory is allocated as tokens are generated, not reserved for the maximum length. Blocks can be shared between sequences that have the same prefix. See the KV cache lesson for the bytes-per-token formula.
+
+**Prefix caching.** If many requests share a system prompt, keep its KV blocks and skip that part of prefill. This is the self-hosted version of provider prompt caching (see the Prompt caching lesson).
+
+**Speculative decoding.** A small draft model proposes `γ` tokens. The large model checks all of them in one forward pass, which costs about the same as one decode step because decode is memory-bound. A rejection-sampling rule accepts a prefix of the draft and resamples the first rejected token. The output distribution is exactly the large model's, so it is lossless. With per-token acceptance rate `α`:
+
+```text
+expected tokens per large-model step = (1 − α^(γ+1)) / (1 − α)
+```
+
+With `α = 0.8` and `γ = 4`, that is about 3.4 tokens per step. Draft cost and lower acceptance reduce the real speedup. Variants such as Medusa and EAGLE use extra heads instead of a separate draft model.
+
+**Tensor parallelism.** Split each weight matrix across GPUs so each reads only its slice. This cuts per-token latency, but needs an all-reduce at every layer, so it stays inside a node on NVLink.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Decode ceiling, 8B FP16 (16 GB) on 2 TB/s | about 125 tokens/s per GPU at batch 1 |
+| Same model on H100 SXM, about 3.35 TB/s | about 210 tokens/s at batch 1 |
+| KV waste before PagedAttention (vLLM paper) | 60–80% of reserved KV memory |
+| vLLM KV waste | under 4%; 2–4× throughput over prior systems at similar latency |
+| Speculative decoding (original paper) | 2–3× on T5-XXL, identical outputs |
+| Compute per generated token | about 2 × N FLOPs; 16 GFLOPs for an 8B model |
+| Chat-style latency target (rule of thumb, set your own SLO) | TTFT under about 0.5–1 s |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Bigger batches | Much higher throughput and lower cost per token | Higher TPOT and TTFT for each user | Offline or batch jobs, high traffic |
+| Small batches | Lowest per-user latency | GPU mostly idle, expensive per token | Latency-critical, low traffic |
+| Speculative decoding | 2–3× faster decode, lossless | Draft model memory; gains fall at high batch sizes and low acceptance | Low-batch, latency-sensitive serving |
+| Tensor parallelism | Lower latency, fits bigger models | All-reduce per layer, needs NVLink | Models that do not fit or are too slow on one GPU |
+| Quantization (INT8/INT4 weights) | Fewer bytes per token, faster decode | Some quality loss, kernel support needed | Decode-bound serving (see the Quantization lesson) |
+| Routing / cascades | Most traffic on a cheap model | Router errors, two models to run | Mixed easy and hard requests |
+
+**The "cut cost or latency 5×" playbook.** Measure TTFT, TPOT and tokens per request first. Then, roughly in order: shorten outputs and prompts; cache prefixes and exact repeat answers; route easy requests to a smaller or distilled model; quantize weights; batch with continuous batching; add speculative decoding for latency. No single step gives 5×; stacking three or four usually does.
+
+## Failure modes
+
+- **Long prompts stall everyone.** One 100k-token prefill blocks decode steps for other users, so TPOT spikes. Use chunked prefill, which splits prefills into pieces interleaved with decode.
+- **KV cache exhaustion.** Under load, the server preempts or queues sequences and TTFT jumps while GPU memory reads full. Cap max context per request, quantize the KV cache, or add replicas.
+- **Prefix cache misses.** A timestamp or user ID at the top of the system prompt makes every prefix unique. Hit rate shows near zero. Move variable content to the end.
+- **Speculative decoding slows things down.** Acceptance rate is low because the draft model does not match the domain. Monitor acceptance; disable or retrain the draft.
+- **Reading GPU utilization as "busy".** 100% utilization during decode can still mean memory-bound work. Look at tokens per second and batch size instead.
+
+## Likely follow-ups
+
+**Why is decode memory-bound even on a huge GPU?**
+Each decode step does about 2 FLOPs per parameter but must read every parameter. That is about 1 FLOP per byte at batch 1, far below the few hundred FLOPs per byte the hardware can sustain. Only batching or smaller weights change that ratio.
+
+**How does speculative decoding stay lossless?**
+The large model scores every drafted token in one pass. Each token is accepted with probability min(1, p_target / p_draft), and on rejection a token is resampled from the corrected residual distribution. The resulting samples follow the target model's distribution exactly.
+
+**How would you cut TTFT specifically?**
+TTFT is queueing plus prefill. Cache shared prefixes, shorten the prompt, cap long-context requests, add capacity so requests do not queue, and use chunked prefill so long prompts do not block others.
+
+**Why does continuous batching help so much?**
+Output lengths vary widely. With static batching, the GPU waits for the longest sequence while finished slots sit empty. Iteration-level scheduling fills those slots immediately.
+
+## Common wrong answers
+
+- "Inference is compute-bound, so buy more FLOPs." Decode is bandwidth-bound; memory bandwidth and bytes per weight set the ceiling.
+- "Speculative decoding trades quality for speed." It is exact when the verification rule is used.
+- "Throughput and latency improve together." Bigger batches raise throughput and usually raise per-user latency.
+- "TTFT measures the whole response." It only covers queueing and prefill. Long answers are dominated by TPOT.
+
+## Takeaway
+
+Prefill sets TTFT and is compute-bound; decode sets TPOT and is bandwidth-bound. Serving engines win by batching continuously, paging the KV cache and moving fewer bytes per token.
+
+## Further reading
+
+- [Kwon et al., Efficient Memory Management for LLM Serving with PagedAttention (vLLM)](https://arxiv.org/abs/2309.06180)
+- [Leviathan et al., Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192)
+- [vLLM documentation](https://docs.vllm.ai/)

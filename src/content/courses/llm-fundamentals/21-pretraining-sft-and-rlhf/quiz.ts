@@ -1,0 +1,97 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-pretraining-sft-and-rlhf-bradley-terry",
+    lectures: [21],
+    tags: ["pretraining-sft-and-rlhf"],
+    type: "number",
+    prompt: "A Bradley–Terry reward model scores response A at 1.5 and response B at −0.5 for the same prompt. What probability does it assign to A being preferred? Use σ(z) = 1 / (1 + e^(−z)) and answer as a percentage rounded to the nearest whole number.",
+    answer: 88,
+    unit: "%",
+    explanation: "The reward gap is 1.5 − (−0.5) = 2. σ(2) = 1 / (1 + e^(−2)) ≈ 0.881, which rounds to 88%.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "llmf-pretraining-sft-and-rlhf-dpo-vs-ppo",
+    lectures: [21],
+    tags: ["pretraining-sft-and-rlhf"],
+    type: "mcq",
+    prompt: "A three-person team has 40,000 human preference pairs for a 7B open model, a fixed GPU budget, and no RL infrastructure. They want better helpfulness than their SFT model. Which approach fits best?",
+    answer: "DPO on the preference pairs, with the SFT model as the frozen reference",
+    options: [
+      "DPO on the preference pairs, with the SFT model as the frozen reference",
+      "Train a reward model, then run PPO with a KL penalty against the SFT model",
+      "Run more SFT epochs on only the chosen responses",
+      "Continue pretraining the base model on the chosen responses",
+    ],
+    explanation: "DPO optimizes the same KL-regularized preference objective with one classification loss and two models, no reward model or sampling loop. PPO needs four models and RL tuning, and SFT on chosen responses throws away the signal in the rejected ones.",
+    lessonAnchor: "trade-offs",
+  },
+  {
+    id: "llmf-pretraining-sft-and-rlhf-reward-hacking",
+    lectures: [21],
+    tags: ["pretraining-sft-and-rlhf"],
+    type: "scenario",
+    prompt: "During PPO, the reward-model score climbs steadily. Average response length has doubled, KL to the reference model keeps rising, and a weekly human side-by-side shows the new checkpoint losing to the SFT model.",
+    fields: [
+      {
+        label: "Most likely cause",
+        options: [
+          "The policy is exploiting the reward model, which over-rewards long answers",
+          "The learning rate is too low for PPO to make progress",
+          "The SFT model was trained on too few examples",
+        ],
+        answer: "The policy is exploiting the reward model, which over-rewards long answers",
+      },
+      {
+        label: "Best next step",
+        options: [
+          "Raise the KL coefficient β and roll back to an earlier checkpoint, then check the reward model for length bias",
+          "Remove the KL penalty so the policy can optimize reward faster",
+          "Train longer, since reward is still increasing",
+        ],
+        answer: "Raise the KL coefficient β and roll back to an earlier checkpoint, then check the reward model for length bias",
+      },
+    ],
+    explanation: "Rising proxy reward with falling human preference and growing length is the signature of reward hacking. A stronger KL anchor and an earlier checkpoint limit drift, and the reward model needs fixing for its length bias.",
+    lessonAnchor: "failure-modes",
+  },
+  {
+    id: "llmf-pretraining-sft-and-rlhf-what-dpo-removes",
+    lectures: [21],
+    tags: ["pretraining-sft-and-rlhf"],
+    type: "multiple",
+    prompt: "Which statements about DPO are correct?",
+    answers: [
+      "It does not train a separate reward model",
+      "It still needs pairwise preference data",
+      "It keeps a frozen reference model in the loss",
+    ],
+    options: [
+      "It does not train a separate reward model",
+      "It still needs pairwise preference data",
+      "It keeps a frozen reference model in the loss",
+      "It removes the need for human or AI preference labels",
+      "It samples new responses from the policy at every training step",
+    ],
+    explanation: "DPO turns the KL-regularized RLHF objective into a loss on log-probability ratios between policy and reference over chosen and rejected responses. It removes the reward model and RL sampling, but still needs preference pairs.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "llmf-pretraining-sft-and-rlhf-order-the-pipeline",
+    lectures: [21],
+    tags: ["pretraining-sft-and-rlhf"],
+    type: "order",
+    prompt: "An interviewer asks you to walk through the classic RLHF pipeline. Put the stages in order.",
+    steps: [
+      "Pretrain on next-token prediction over a large text corpus",
+      "Supervised fine-tune on curated prompt and response pairs",
+      "Collect pairwise human comparisons of model responses",
+      "Train a reward model with a Bradley–Terry loss on the comparisons",
+      "Optimize the policy with PPO against the reward model, with a KL penalty to the SFT model",
+    ],
+    explanation: "The SFT model produces the responses that people compare and also serves as the KL reference. The reward model must exist before PPO can score samples.",
+    lessonAnchor: "what-it-means",
+  },
+];

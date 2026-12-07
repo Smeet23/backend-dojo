@@ -41,6 +41,16 @@ import L18Lesson from "./19-distillation/lesson.mdx";
 import { quiz as L18Quiz } from "./19-distillation/quiz";
 import L19Lesson from "./20-open-vs-closed-models/lesson.mdx";
 import { quiz as L19Quiz } from "./20-open-vs-closed-models/quiz";
+import L20Lesson from "./21-pretraining-sft-and-rlhf/lesson.mdx";
+import { quiz as L20Quiz } from "./21-pretraining-sft-and-rlhf/quiz";
+import L21Lesson from "./22-llm-serving-and-latency/lesson.mdx";
+import { quiz as L21Quiz } from "./22-llm-serving-and-latency/quiz";
+import L22Lesson from "./23-positional-encodings-and-long-context/lesson.mdx";
+import { quiz as L22Quiz } from "./23-positional-encodings-and-long-context/quiz";
+import L23Lesson from "./24-tool-calling-and-prompt-injection/lesson.mdx";
+import { quiz as L23Quiz } from "./24-tool-calling-and-prompt-injection/quiz";
+import L24Lesson from "./25-scaling-laws-and-training-memory/lesson.mdx";
+import { quiz as L24Quiz } from "./25-scaling-laws-and-training-memory/quiz";
 
 /** Lesson bodies and quizzes for each available lecture, keyed by slug. */
 export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }> = {
@@ -64,4 +74,9 @@ export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }
   "quantization": { Lesson: L17Lesson, quiz: L17Quiz },
   "distillation": { Lesson: L18Lesson, quiz: L18Quiz },
   "open-vs-closed-models": { Lesson: L19Lesson, quiz: L19Quiz },
+  "pretraining-sft-and-rlhf": { Lesson: L20Lesson, quiz: L20Quiz },
+  "llm-serving-and-latency": { Lesson: L21Lesson, quiz: L21Quiz },
+  "positional-encodings-and-long-context": { Lesson: L22Lesson, quiz: L22Quiz },
+  "tool-calling-and-prompt-injection": { Lesson: L23Lesson, quiz: L23Quiz },
+  "scaling-laws-and-training-memory": { Lesson: L24Lesson, quiz: L24Quiz },
 };

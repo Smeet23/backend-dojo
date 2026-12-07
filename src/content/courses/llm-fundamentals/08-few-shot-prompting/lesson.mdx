@@ -1,36 +1,121 @@
+Sometimes the fastest way to explain a task is to show it. A few worked examples in the prompt can teach a label policy or an output format that would take paragraphs to describe, with no training run.
+
 ## Teaching a ticket classifier what your team means
 
-A support team labels password complaints **Account**, duplicate charges **Billing**, and stuck exports **Technical**. The labels sound obvious until a customer writes “I can’t log in to download my invoice.” Different reviewers could focus on different parts. You can give the model a few examples of how your team makes that call.
+A support team labels password complaints **Account**, duplicate charges **Billing**, and stuck exports **Technical**. Then a customer writes "I can't log in to download my invoice." Reviewers disagree. Is that Account or Billing? A few examples in the prompt can show the model how your team makes that call.
 
 ## What it means
 
-**Few-shot prompting** puts a small number of example inputs and outputs into the prompt. These demonstrations show the expected format and how the task handles typical cases or edge cases. The examples are context for the current request. The trained weights stay the same.
+**Few-shot prompting** puts a small number of input-output examples, called demonstrations, into the prompt before the real input. **Zero-shot** gives only the instruction. **One-shot** gives one example.
 
-A useful starting point is an instruction that names the job and label choices. Add demonstrations if the model struggles with the team’s interpretation of a label or returns outputs in an unexpected format.
+The model's ability to pick up a task from demonstrations is called **in-context learning** (ICL). The GPT-3 paper named it in 2020. No weights change. The examples only condition the forward pass for this one request, and they are gone on the next call.
+
+**Dynamic few-shot** picks the demonstrations per request, usually the labeled examples most similar to the incoming input, retrieved by embedding similarity (kNN).
 
 ## Example
 
-Tell the classifier to label the issue that blocks the customer’s next step, then show examples.
+Instruction: label the issue that blocks the customer's next step.
 
-| Example shown to the model | Expected label |
+| Demonstration | Label |
 | --- | --- |
 | I forgot my password. | Account |
 | I was charged twice for one renewal. | Billing |
 | The report export stays at 0%. | Technical |
 | I need my invoice but I am locked out. | Account |
 
-Now give it “The login link is expired and I need my receipt.” The last demonstration shows why **Account** is a good fit even though the ticket mentions a receipt. The blocker is access to the account.
+New input: "The login link is expired and I need my receipt." The last demonstration shows the policy. The blocker is access, so the label is Account, even though the ticket mentions a receipt.
 
-## Where it shows up
+Notice two risks in this table. Two of four labels are Account, and the last example is Account. Both nudge the model toward Account regardless of input. That is majority-label bias and recency bias, and it is why order and balance matter.
 
-Try examples for support routing, writing in a product’s tone, or converting messy names into a consistent format. Choose examples that represent the task’s actual differences. Four examples of billing issues leave account and technical boundaries underrepresented.
+## Interview answer
 
-Compare the prompt with and without demonstrations on tickets you kept out of the prompt. If examples help, keep the ones that teach useful distinctions. Each also consumes input tokens.
+Few-shot prompting is in-context learning: I put a handful of labeled demonstrations in the prompt, and the model infers the task and format without any weight update. Demonstrations mainly teach the format, the label space and the input distribution. Results are sensitive to which examples I pick, their order and their label balance, because models show majority-label and recency bias. In production I use dynamic few-shot: embed a labeled pool, retrieve the k nearest examples to each input, and balance labels. Each demonstration costs input tokens on every call, and per-request examples break prefix caching. If I have thousands of labeled examples and high volume, I fine-tune instead.
+
+## Under the hood
+
+The prompt looks like a document the model has seen many times in pretraining:
+
+```text
+[instruction]
+Input: x_1   Label: y_1
+Input: x_2   Label: y_2
+...
+Input: x_k   Label: y_k
+Input: x_query   Label:  ← model predicts the next tokens
+```
+
+The model computes P(y | instruction, demos, x_query). Attention lets the query position look at every demonstration. Induction-style circuits copy the "input, then label" pattern forward. Nothing is stored after the request ends.
+
+What the demonstrations actually teach, from Min et al. (2022): on many classification tasks, replacing gold labels with random labels from the same label set hurt accuracy far less than expected. Format, label space and input distribution carried most of the gain. Larger models follow flipped labels more readily (Wei et al., 2023), so do not rely on this. Still use correct labels.
+
+Known biases (Zhao et al., 2021, "Calibrate Before Use"):
+
+- **Majority-label bias.** The model over-predicts whichever label appears most among the demos.
+- **Recency bias.** It over-predicts the label of the last few demos.
+- **Common-token bias.** It favors label words that are frequent in pretraining text.
+
+Their fix, contextual calibration, measures the model's output for a content-free input such as "N/A", then rescales label probabilities to cancel that prior. Lu et al. (2021) showed that simply reordering the same demonstrations could move accuracy from near state of the art to near chance on some tasks.
+
+Dynamic few-shot selection (Liu et al., 2021):
+
+```text
+offline:  e_i = embed(x_i) for every labeled example i
+online:   q = embed(x_query)
+          demos = top-k by cosine(q, e_i), then balance labels
+          order demos, most similar last
+```
+
+Placing the most similar demo last exploits recency in your favor, but check that it does not starve minority labels.
+
+## Numbers to know
+
+- **Typical k.** 3 to 8 demonstrations for classification and formatting. Gains usually flatten after that.
+- **Token cost.** Each demo is typically 50 to 200 tokens. Eight demos of 150 tokens add 1,200 input tokens to every call.
+- **Worked estimate.** 1,200 extra tokens × 2M calls per month = 2.4B tokens. At an illustrative $0.40 per million input tokens, that is $960 a month for the examples alone.
+- **Caching.** Static demos placed in a fixed prefix can be prompt-cached. Dynamic kNN demos change per request, so everything after the first changed token misses the cache.
+- **Many-shot.** With long context windows, hundreds of demos can keep improving some tasks (Agarwal et al., 2024), at matching token cost.
+- **Fine-tune break-even.** With a few thousand labeled examples and steady high volume, a fine-tuned smaller model usually beats long few-shot prompts on cost and latency.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Zero-shot | Cheapest, cacheable, no labeled data | Ambiguous policies and formats drift | Clear tasks, strong instruction-following model |
+| Static few-shot | Easy, cacheable prefix | Fixed examples miss rare cases; bias from order and balance | Stable task, small label set |
+| Dynamic few-shot (kNN) | Relevant examples per input, handles long tail | Embedding call, retrieval latency, breaks prefix cache | Many labels, varied inputs, labeled pool available |
+| Fine-tuning | Shortest prompt, lowest per-call cost, consistent | Training data, training runs, redeploy to change policy | Thousands of examples, high volume, stable labels |
+
+## Failure modes
+
+- **Label skew.** Predictions over-represent one class. Check the label mix and position of demos. Balance and shuffle, or interleave labels.
+- **Format copying.** The model copies surface details from demos: lengths, names, even specific values. Vary non-essential details across examples.
+- **Leakage into eval.** Demonstrations were drawn from the test set, so accuracy looks inflated. Keep the demo pool and the eval set disjoint.
+- **Cache misses after adding kNN.** Cost and TTFT jump after switching to dynamic demos. Put static instructions first and dynamic demos after, so the prefix still caches.
+- **Stale policy.** The team changed a label rule but old demos still teach the old rule. Version demos with the policy.
+
+## Likely follow-ups
+
+**Does the model learn from the examples?** Not in the training sense. Weights are frozen. The demos condition one forward pass, and the next request starts fresh unless you send them again.
+
+**How do you choose which examples to include?** Retrieve the nearest labeled examples by embedding similarity, then enforce label balance and diversity. Include boundary cases the model gets wrong. Measure each change on a fixed eval set.
+
+**Why might accuracy drop when you add more examples?** More demos can shift the label balance, push the instruction far from the query, or add near-duplicates that over-weight one pattern. Order also changes. Gains are not monotonic.
+
+**Few-shot or fine-tune?** Few-shot when the policy changes often, labeled data is scarce or volume is low. Fine-tune when you have thousands of examples, stable labels and enough volume that prompt tokens dominate the bill.
+
+## Common wrong answers
+
+- "Few-shot fine-tunes the model on the examples." Weights never change.
+- "Order doesn't matter because attention sees all tokens." Order measurably changes outputs through recency bias.
+- "More examples always help." Gains plateau, and skewed or redundant demos can hurt.
+- "Pick random examples from the training set." Random choices waste tokens on easy cases. Pick nearest neighbors and boundary cases.
 
 ## Takeaway
 
-Demonstrate the behaviors the model has to distinguish. Evaluate on new examples to see whether it learned the pattern for this request.
+Few-shot is in-context learning: demos teach format and policy without training, but cost tokens on every call and carry order and label biases. Retrieve, balance and order them deliberately.
 
 ## Further reading
 
-- [Google Gemini prompt design strategies](https://aistudio.google.com/docs/prompting-strategies)
+- [Brown et al., Language Models are Few-Shot Learners](https://arxiv.org/abs/2005.14165)
+- [Zhao et al., Calibrate Before Use](https://arxiv.org/abs/2102.09690)
+- [Liu et al., What Makes Good In-Context Examples for GPT-3?](https://arxiv.org/abs/2101.06804)

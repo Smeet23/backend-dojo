@@ -1,12 +1,18 @@
 ## Turn a follow-up into a searchable question
 
-The customer first asks about expired export links. After reading the answer they ask, “Can a member do that too?” A search engine sees the phrase “do that” and has little idea what to find. The conversation contains the missing reference.
+The customer first asks about expired export links. After reading the answer they ask, “Can a member do that too?” A search engine sees “do that” and has nothing to match. The missing reference lives in the conversation, not in the query.
 
 ## What it means
 
-**Query rewriting** turns the user’s wording into another search query. It can resolve a reference from the conversation, shorten an overly long request, or add useful terms already implied by the question. The goal is to improve retrieval while keeping the original intent.
+**Query rewriting** uses a model (usually a small LLM) to transform the user's raw input into one or more queries that retrieve better. The user's question stays the standard for the answer. Only the search input changes.
 
-A rewrite can help keyword search by introducing terminology used in the documents. It can also help vector search by giving the embedding model a clearer standalone input. Keep the original question so you can check whether the rewrite still captures what the user asked.
+Five patterns cover most interview questions:
+
+- **Conversational rewrite.** Resolve pronouns and ellipsis from chat history into one standalone query.
+- **Multi-query with fusion (RAG-Fusion).** Generate several paraphrases, retrieve for each, and merge the ranked lists with Reciprocal Rank Fusion.
+- **Decomposition.** Split a multi-hop question into sub-questions, retrieve for each, then answer from the union.
+- **Step-back prompting.** Generate a more general question about the underlying concept, retrieve for both the general and the original question.
+- **Routing.** Classify the query and send it to the right index, tool, or no retrieval at all.
 
 ## Example
 
@@ -14,22 +20,104 @@ A rewrite can help keyword search by introducing terminology used in the documen
 | --- | --- |
 | Earlier turn | “How do I regenerate an expired report export link?” |
 | User follow-up | “Can a member do that too?” |
-| Search rewrite | “Can a workspace member regenerate an expired report export link?” |
+| Conversational rewrite | “Can a workspace member regenerate an expired report export link?” |
+| Multi-query (3 variants) | “member permissions export link”, “who can regenerate download links”, “workspace roles report exports” |
+| Step-back query | “What can each workspace role do with report exports?” |
 
-The rewrite carries over the action and the object from the earlier turn. A rewrite such as “Admin permissions for creating reports” changes both the role and the task. It might fetch a useful-looking page that can’t answer the actual request.
+The good rewrite carries over the action (regenerate) and the object (export link). A rewrite such as “Admin permissions for creating reports” changes both the role and the task. It fetches a plausible page that cannot answer the question.
 
-For specific identifiers, keep the original string. Turning **E-14** into “export error” makes the request less specific.
+Identifiers must survive verbatim. Turning error code **E-14** into “export error” destroys the one token that BM25 could have matched exactly.
 
-## Where it shows up
+A decomposition example: “Is the export limit on our plan higher than the Pro plan's?” becomes “Which plan is this workspace on?” plus “What are the daily export limits per plan?”. No single chunk answers the original question, but each sub-question has a direct answer.
 
-Use rewriting for follow-ups, chatty requests, or clear differences between customer vocabulary and documentation vocabulary. If the question is ambiguous and the conversation gives no way to resolve it, ask for clarification. If you run both original and rewritten searches, compare which relevant passages each finds.
+## Interview answer
 
-During debugging, log the original and rewritten query. Verify the returned passages against the user’s original goal.
+“Query rewriting puts a cheap LLM call before retrieval to fix the query, not the index. For chat, I always do a conversational rewrite into a standalone query, because follow-ups like ‘what about for members?’ embed terribly. For vocabulary mismatch I use multi-query: three to five paraphrases, retrieve for each, fuse with RRF at k = 60. For multi-hop questions I decompose into sub-questions; for very specific questions I add a step-back query. A router decides which index to hit, or whether to retrieve at all. The cost is one extra LLM call, roughly 200–800 ms, so I use a small model, run the variant searches in parallel, cache rewrites, and skip rewriting for first-turn queries that are already standalone. I log original and rewritten queries side by side so I can see when a rewrite drifts.”
+
+## Under the hood
+
+The conversational rewrite is a single prompt: chat history plus the latest message in, one standalone query out. Instruct the model to keep names, codes, versions and plan names verbatim, and to output only the query.
+
+Multi-query fuses the per-variant ranked lists with Reciprocal Rank Fusion (see the Hybrid search lesson):
+
+```text
+RRF(d) = Σ_{q ∈ Q}  1 / (k + rank_q(d))
+```
+
+- `Q` is the set of query variants (usually the original plus 3–5 rewrites).
+- `rank_q(d)` is the 1-based rank of document `d` in the list for variant `q`. A document missing from a list contributes 0 for it.
+- `k` is a smoothing constant, conventionally 60. It flattens the gap between rank 1 and rank 5.
+
+A chunk that shows up in many variant lists outranks a chunk that is first in only one. That rewards consensus and dampens a single bad paraphrase.
+
+The expected latency added by the rewrite step, with a cache in front of it:
+
+```text
+added_latency ≈ (1 − h) × t_rewrite + t_fanout
+```
+
+- `h` is the cache hit rate for rewrites (keyed on normalized query plus relevant history).
+- `t_rewrite` is the LLM call time: time to first token plus output tokens ÷ decode speed.
+- `t_fanout` is the extra retrieval time. With variants searched in parallel it is roughly the slowest single search, not the sum.
+
+Decomposition runs sub-queries either in parallel (independent parts) or sequentially (the answer to one feeds the next, as in “who leads the team that owns export?”). Sequential decomposition is the start of agentic RAG (see the Agentic RAG lesson).
+
+Routing is a classifier. It can be an LLM with a fixed label set, structured output, or a small fine-tuned model. Labels look like `{product_docs, billing_db, no_retrieval, clarify}`. The `clarify` route matters: if history cannot resolve “does that work for guests?”, ask the user instead of guessing.
+
+## Numbers to know
+
+| Quantity | Typical value |
+| --- | --- |
+| Multi-query variants | 3–5 plus the original |
+| RRF constant | k = 60 |
+| Rewrite output length | 10–40 tokens, so cost is dominated by input history |
+| Added latency, small model | ≈ 200–800 ms per rewrite call (depends on model and provider) |
+| History passed to the rewriter | last 3–6 turns; older turns rarely help |
+| Worked estimate | 30% cache hits, 500 ms rewrite: (1 − 0.3) × 500 = 350 ms average added |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Conversational rewrite | Fixes pronouns and ellipsis; one call | Can drop constraints or invent context | Any multi-turn chat |
+| Multi-query + RRF | Recall on vocabulary mismatch; robust to one bad variant | N× retrieval load; one LLM call | Short or ambiguous queries; user vocabulary differs from docs |
+| Decomposition | Answers multi-hop and comparison questions | More calls; sequential hops add latency | Questions no single chunk can answer |
+| Step-back | Pulls in principles and background | General query can retrieve generic noise | Specific questions that depend on a broader rule |
+| Routing | Searches the right source; can skip retrieval | Misroutes fail silently | Several indexes or tools; many chit-chat turns |
+| No rewrite | Zero added latency | Follow-ups and mismatched wording miss | Single-turn search with well-formed queries |
+
+## Failure modes
+
+- **Constraint drop.** The rewrite loses “Free plan” or the version. Symptom: correct topic, wrong plan answered. Fix: tell the prompt to copy constraints verbatim; diff entities between original and rewrite in logs.
+- **Identifier mangling.** Codes like `E-14` get paraphrased or truncated. Symptom: exact-code queries regress after launch. Fix: also run the original query through BM25, or extract identifiers with a regex and append them.
+- **Intent drift.** The rewriter answers the question, or narrows it to a wrong guess. Symptom: retrieved passages are on-topic but do not address what was asked. Fix: log both queries; measure recall@k for original vs rewritten on a labeled set.
+- **Unresolvable reference.** No history supplies the referent, and the rewriter invents one. Fix: route to a clarifying question.
+- **Latency creep.** Rewrite plus decomposition plus multi-query stack up to seconds. Fix: smaller model, parallel retrieval, cache, and skip rewriting when the query has no pronouns and no history.
+- **Stale cache.** Caching on the raw message alone returns the wrong rewrite for “what about members?” in a different conversation. Fix: include resolved history (or a hash of it) in the cache key.
+
+## Likely follow-ups
+
+**How is multi-query different from HyDE?** Multi-query generates more questions; HyDE generates a fake answer document and embeds that. Multi-query fuses ranked lists with RRF, while HyDE averages embeddings into one vector. Multi-query works for BM25 too; HyDE is a dense-retrieval trick (see the HyDE lesson).
+
+**How do you evaluate a rewriter?** Run the same labeled queries with and without the rewrite and compare recall@k and MRR at the retrieval stage, not just final answer quality. Also sample rewrites and check that entities, codes and constraints survive. Track added p50 and p95 latency.
+
+**When would you not rewrite?** First-turn queries that already contain the key terms, exact-identifier lookups, and latency-critical paths. A cheap heuristic gate (history present, pronouns, very short query) avoids paying for a call that changes nothing.
+
+**Why RRF rather than averaging scores across variants?** Scores from different queries are not on the same scale, and RRF only uses ranks. It needs no tuning beyond k, and documents that appear in many lists rise naturally.
+
+## Common wrong answers
+
+- “Rewriting replaces the user's question.” It replaces only the search input. The answer must still address the original question, and you keep it for evaluation.
+- “Just pass the whole chat history to the embedder.” Long, mixed-topic input dilutes the embedding and may exceed the model's max input. A focused standalone query embeds better.
+- “Generate more variants for better recall.” Past about 5 variants, gains flatten while retrieval load and drift grow. Measure before raising N.
+- “Rewriting is free.” It adds an LLM call to the critical path. Name the latency and how you would cache or skip it.
 
 ## Takeaway
 
-Rewrite to make the question searchable. Preserve its constraints, identifiers, and meaning.
+Rewrite the query, not the corpus: standalone rewrite for chat, multi-query plus RRF for vocabulary gaps, decomposition for multi-hop, routing to pick the source. Preserve identifiers and constraints, and pay for the extra call only where it moves recall.
 
 ## Further reading
 
-- [LangGraph agentic RAG tutorial](https://docs.langchain.com/oss/python/langgraph/agentic-rag)
+- [Ma et al., Query Rewriting for Retrieval-Augmented Large Language Models (2023)](https://arxiv.org/abs/2305.14283)
+- [Zheng et al., Take a Step Back: Evoking Reasoning via Abstraction in LLMs (2023)](https://arxiv.org/abs/2310.06117)
+- [Rackauckas, RAG-Fusion: a New Take on Retrieval-Augmented Generation (2024)](https://arxiv.org/abs/2402.03367)

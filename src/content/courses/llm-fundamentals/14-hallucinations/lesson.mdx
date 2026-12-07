@@ -2,37 +2,123 @@ import { LgSupportCheck } from "@/components/widgets/LgSupportCheck";
 
 ## A support reply that confidently makes up a deadline
 
-Your workspace guide says that only admins can restore deleted folders. A customer asks how long a folder can be recovered. The assistant replies “Admins have 60 days to restore it.” That deadline sounds plausible. The guide never gave it.
+Your workspace guide says only admins can restore deleted folders. A customer asks how long recovery is possible. The assistant replies "Admins have 60 days to restore it." That sounds plausible, but the guide never gives a deadline.
 
 ## What it means
 
-A **hallucination** is a claim that is false or unsupported by the evidence the answer should use. A language model can generate a plausible answer even when the information required to answer is missing. This can show up as an invented number, a citation that leads to the wrong place, or a conclusion that combines two real facts in an unsupported way.
+A **hallucination** is fluent model output that is false, or not supported by the source it should rely on. The model is not lying. It is producing a likely-sounding continuation where it lacks the information.
 
-**Grounding** means tying the answer to evidence, such as the right policy excerpt or a verified tool response. Check important claims against that evidence.
+Interviewers expect two distinctions:
+
+- **Intrinsic vs extrinsic.** An intrinsic hallucination contradicts the source ("30 days" when the page says 14). An extrinsic one adds something the source cannot confirm or refute (the invented "60 days").
+- **Faithfulness vs factuality.** Faithfulness asks whether the answer is consistent with the context you gave it, which is the RAG question. Factuality asks whether it is true about the world, which is the closed-book question. An answer can be faithful to a stale document and still be false.
+
+**Grounding** ties each claim to evidence: a retrieved passage, a database row or a tool result.
 
 ## Example
 
-Read this reply as two separate claims.
+Split the reply into atomic claims and check each one against the guide.
 
-| Claim | What the guide supports |
-| --- | --- |
-| Only admins can restore a folder. | The guide says so. |
-| Admins can restore it for 60 days. | The guide provides no deadline. |
+| Claim | Guide says | Label |
+| --- | --- | --- |
+| Only admins can restore a folder. | Stated | Supported |
+| Recovery lasts 60 days. | No deadline given | Extrinsic, unsupported |
 
-A grounded reply could say “Only workspace admins can restore it. The guide doesn’t specify a recovery deadline.” That answer gives the customer what you know and marks the missing part.
+A grounded reply says "Only workspace admins can restore it. The guide doesn't give a recovery deadline." It answers what is known and flags what is missing.
 
-The lab uses an employee leave policy. Compare answers that contain the right number, answers that invent a detail, and answers that stay grounded but leave the question unanswered.
+The lab below uses a leave policy with three context sentences, C1 to C3. Pick an answer to see which claims the context supports. Answer B joins two real facts with an invented link. Answer C contradicts C1, an intrinsic hallucination, and adds carry-forward, an extrinsic one. Answer D is fully grounded but does not answer the question.
 
 <LgSupportCheck />
 
-## Where it shows up
+## Interview answer
 
-When an assistant answers from policies, product docs, or live data, log which evidence it used so you can investigate errors. If the right paragraph never reached the model, inspect evidence retrieval. If the paragraph reached it and the answer still added a false claim, test instructions and answer verification. Include questions with missing evidence when evaluating whether the assistant knows when to abstain.
+"A hallucination is fluent output that is unsupported or false. It happens because pretraining rewards the most plausible next token, not 'I don't know'. And most benchmarks score a wrong guess the same as an abstention, so guessing wins. The risk is highest for rare facts, facts after the knowledge cutoff, and exact details like numbers, dates and citations. I separate faithfulness to the provided context from world factuality. I reduce hallucinations with retrieval, tools for exact data, instructions that allow 'not found', and a verification step. I measure them by splitting answers into atomic claims and checking each against the evidence with an NLI model or an LLM judge, validated against human labels."
+
+## Under the hood
+
+**Cause 1: the objective rewards plausible guessing.** Pretraining minimizes next-token cross-entropy. The model learns to put probability on likely continuations. A sentence like "Her birthday is ___" always gets a date, even when the model has no real knowledge of the fact.
+
+**Cause 2: grading rewards guessing.** Suppose an eval gives 1 point for a correct answer and 0 for both a wrong answer and "I don't know". Any guess with confidence p > 0 has positive expected score, so a model tuned on such scores learns to always answer. Add a penalty λ for wrong answers:
+
+```text
+E[score | answer]  = p × 1 − (1 − p) × λ
+E[score | abstain] = 0
+answer only if  p > λ / (1 + λ)
+```
+
+- `p` is the model's probability of being right.
+- `λ` is the penalty for a wrong answer. With λ = 0, any guess beats abstaining. With λ = 1, answer only above 50% confidence. With λ = 3, answer only above 75%.
+
+Kalai et al. (2025) argue this is why hallucinations persist after post-training. Leaderboards mostly use accuracy, where λ = 0.
+
+**Cause 3: rare facts and the cutoff.** A fact seen many times in training is stored reliably. A fact seen once or never is a guess. The same paper links hallucination on arbitrary facts to how many such facts appear only once in the training data. Anything after the **knowledge cutoff** is unknown to the model, but it will still answer in the same confident style.
+
+**Cause 4: fine-tuning on unknown facts.** Training a model to state facts it did not learn in pretraining can teach it to answer confidently beyond its knowledge. Gekhman et al. (2024) found this increases hallucination.
+
+**Measuring the hallucination rate:**
+
+```text
+claim-level rate    = unsupported claims ÷ total claims
+response-level rate = responses with ≥ 1 unsupported claim ÷ total responses
+P(response has an error) = 1 − (1 − q)^c
+```
+
+- `q` is the chance that one claim is unsupported, and `c` is the number of claims per answer.
+- Steps: split each answer into atomic claims (as in FActScore). Label each claim against the evidence as entailed, neutral or contradicted, using an NLI model or an LLM judge. Count neutral as extrinsic and contradicted as intrinsic.
+- **Validate the checker.** Label a few hundred claims by hand and measure agreement with the judge before trusting its numbers.
+- **No reference available?** SelfCheckGPT samples several answers to the same question. Claims that do not appear consistently across samples are likely hallucinated.
+
+## Numbers to know
+
+- **Abstention threshold:** answer only if p > λ / (1 + λ). λ = 1 gives 50%, λ = 3 gives 75%.
+- **Claims compound:** with a 2% unsupported rate per claim and 10 claims per answer, about 18% of answers contain an error (1 − 0.98¹⁰ ≈ 0.18).
+- **FActScore on biographies (2023 paper):** ChatGPT scored 58% supported facts, and the retrieval-backed PerplexityAI scored 71%. Retrieval helps but does not remove the problem.
+- **NLI labels:** three classes, entailment, neutral and contradiction.
+- **Highest-risk content:** numbers, dates, names, citations, URLs, and anything after the knowledge cutoff.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Retrieval grounding (RAG) | Fresh, citable evidence | Retrieval misses cause wrong or empty answers | Answers depend on your documents |
+| Tools for exact data (DB, calculator, API) | Exact values, no recall from memory | Integration work, tool errors | Prices, balances, dates, math |
+| Allow abstention ("not found") | Fewer confident errors | Lower answer rate, users may see more refusals | High-stakes answers |
+| Post-hoc claim verification (NLI or judge) | Catches unsupported claims before users see them | Extra latency and cost per answer | Regulated or customer-facing output |
+| Sampling consistency (SelfCheckGPT) | Works without a reference | N times the generation cost | Closed-book answers without sources |
+| Lower temperature | Removes some random low-probability tokens | Does not fix missing knowledge | As a default, not as the fix |
+
+## Failure modes
+
+- **Retrieval miss read as a model problem.** The right passage never reached the model, so it guessed. Check the trace for the passage before changing prompts.
+- **Unfaithful despite good context.** The passage said 14 days and the answer said 30. That is a generation failure. Strengthen the instructions, quote spans or add verification.
+- **Invented joins.** Two real facts linked by an unsupported cause ("the plan change caused the higher invoice"). Claim-level checking catches it, but response-level spot checks often miss it.
+- **Fabricated citations.** The URL or section number looks real but does not exist. Verify every citation against the actual source list.
+- **Stale knowledge.** Correct as of the training cutoff, wrong today. Ground time-sensitive facts in live data.
+- **Unvalidated judge.** The LLM judge marks paraphrases as unsupported, or accepts plausible additions. Calibrate it on human labels.
+
+## Likely follow-ups
+
+**Why don't models just say "I don't know"?** Pretraining rewards plausible continuations, and most evals score abstaining the same as a wrong answer. So guessing maximizes the score. Penalizing wrong answers more than abstentions, in both evals and training, changes the incentive.
+
+**Does RAG eliminate hallucinations?** No. It changes the main risk from factuality to faithfulness. The model can ignore, misread or go beyond the passages, and retrieval can return the wrong passage. You still need faithfulness checks and an abstain path.
+
+**How would you measure hallucination rate in production?** Sample traffic, split answers into atomic claims, and check each against the retrieved evidence with an NLI model or LLM judge. Report claim-level and response-level rates. Validate the judge on a few hundred human-labelled claims first.
+
+**Does lowering temperature fix it?** Only a little. Temperature changes how often low-probability tokens are sampled. If the model's top choice is a wrong guess, greedy decoding gives you that wrong guess every time.
+
+## Common wrong answers
+
+- **"Hallucinations are random bugs that more data or a bigger model will remove."** They follow from the objective and the grading incentives. Scale reduces them on common facts, not on rare ones.
+- **"Temperature 0 stops hallucinations."** It makes outputs more repeatable, not more correct.
+- **"Adding citations proves the answer is grounded."** Models can cite a real source for a claim it does not contain. Verify claim against source.
+- **"Fine-tuning on our facts will fix it."** Fine-tuning teaches format and behavior well. Teaching new facts this way is unreliable and can increase confident errors. Use retrieval for knowledge.
 
 ## Takeaway
 
-Check each important claim against evidence. Fluency tells you how the answer reads. Grounding tells you which parts the evidence supports.
+Models hallucinate because plausible guessing is rewarded and rare or new facts are weakly stored. Ground the answers, allow abstention, and measure unsupported claims one by one.
 
 ## Further reading
 
-- [OpenAI research on hallucinations](https://openai.com/index/why-language-models-hallucinate/)
+- [Why Language Models Hallucinate (Kalai et al., 2025)](https://arxiv.org/abs/2509.04664)
+- [FActScore: Fine-grained Atomic Evaluation of Factual Precision](https://arxiv.org/abs/2305.14251)
+- [SelfCheckGPT: Zero-Resource Black-Box Hallucination Detection](https://arxiv.org/abs/2303.08896)

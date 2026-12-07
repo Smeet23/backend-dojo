@@ -1,35 +1,116 @@
 import { RagSearchLab } from "@/components/widgets/RagSearchLab";
 
+An embedding turns text into a fixed-length list of numbers so that texts with related meaning land near each other. Almost every RAG system starts here, and interviewers expect you to know how these vectors are trained, sized and stored.
+
 ## Find the article the customer meant
 
-A customer types “I forgot my password.” The help center’s best article is titled “Recover access to your account” and explains how to request a sign-in link. Those phrases share very little wording. An exact term search may show the password rules page first, even though the rules won’t help the customer sign in.
+A customer types “I forgot my password.” The best help article is titled “Recover access to your account” and explains how to request a sign-in link. The two share almost no words, so keyword search ranks the password-rules page first. An embedding model puts the question and the right article close together anyway.
 
 ## What it means
 
-An **embedding** is a list of numbers that represents an input, such as a piece of text. An **embedding model** learns to place related inputs in nearby parts of a vector space. A search system can compare the vector for a question with vectors for help articles and rank likely matches.
+An **embedding** is a dense vector, for example 768 floats, that represents a piece of text. An **embedding model** is trained so that texts with related meaning get vectors that point in similar directions. Search then becomes geometry: embed the query, find the stored vectors closest to it, and return the text behind them.
 
-This is one way to build the retrieval step in **retrieval-augmented generation**, or **RAG**. The retriever finds evidence, and a language model uses that evidence to answer. The embedding helps find a passage. The original passage supplies the words and facts needed for the answer.
+In RAG, embeddings power the retrieval step. The vector finds the passage. The original passage text, not the vector, is what the answer model reads and cites.
 
 ## Example
 
-1. Before any customer asks, encode each help article or passage and store its vector with a reference to the text.
-2. When the customer searches, encode the question using the same embedding space. Some models specify different query and document modes designed to work together.
-3. Compare the question vector with the stored vectors. Fetch the text behind the best candidates.
-4. If this is a RAG assistant, pass the relevant text to the answer model with the original question.
+1. Offline, split each article into chunks, embed each chunk with the **document** encoder, and store the vector with the chunk ID and text.
+2. At query time, embed the question with the **query** side of the same model. Asymmetric models expect a prefix such as `query: ` versus `passage: ` (E5) or `search_query: ` versus `search_document: ` (Nomic).
+3. Rank stored vectors by cosine similarity to the query vector and fetch the top k chunks.
+4. Pass those chunks plus the question to the answer model.
 
-Try the two search modes below. Compare the paraphrased sign-in request with the case that contains an exact export error code. The lab uses hand-built vectors and simple keyword overlap so you can see both signals.
+The lab below uses hand-built 3-dimensional vectors, cosine similarity and a simple keyword-overlap count. Compare the paraphrased password question with the exact error code `E-14`. Vectors win the paraphrase. Keyword matching wins the exact identifier, which is why production systems add BM25 (see the hybrid search lesson).
 
 <RagSearchLab />
 
-## Where it shows up
+## Interview answer
 
-Use embeddings for paraphrases, related help articles, and search where customers describe a problem in their own words. Keep an exact lookup or keyword search available for identifiers, error codes, and product names. Evaluate both types of query before choosing how to retrieve.
+“I use a bi-encoder: query and document are encoded independently, so the whole corpus is embedded once offline and a query costs one forward pass plus a nearest-neighbor lookup. The model is trained contrastively with in-batch negatives, pulling each query toward its positive passage and away from the rest of the batch. I pick a shortlist from MTEB’s retrieval tab, then choose on my own labeled queries by Recall@10, latency and cost. I check the max input length, because text past it is usually truncated silently, and I budget storage as vectors × dims × 4 bytes. Changing the model means re-embedding the whole corpus.”
+
+## Under the hood
+
+A **bi-encoder** runs a transformer over the text and pools the token outputs (mean pooling or the first token) into one vector. The query and the document never see each other inside the model. That is what makes it fast and indexable. A **cross-encoder** reads query and document together and is more accurate, but must run once per pair, so it is used for reranking, not for searching millions of documents.
+
+Training uses a contrastive loss (InfoNCE, called MultipleNegativesRankingLoss in Sentence Transformers):
+
+```text
+L = −log( exp(s(q, d⁺) / τ) / Σ_j exp(s(q, d_j) / τ) )
+```
+
+- `q` is the query vector and `d⁺` its positive passage.
+- `d_j` runs over the positive plus every other passage in the batch. Those other passages are the **in-batch negatives**, free negatives that need no extra labeling.
+- `s` is cosine similarity and `τ` is a temperature, often around 0.01–0.05.
+
+Larger batches give more negatives per step, which is why embedding models are trained with very large batches. **Hard negatives** are passages that look relevant but are not, for example BM25 hits that are wrong. Adding them teaches the fine distinctions that random negatives never test.
+
+**Matryoshka representation learning** applies the loss to several prefixes of the vector at once (for example the first 64, 128, 256, 512 dims and the full vector). The first dims then carry most of the meaning, so you can truncate a 1024-dim vector to 256 and re-normalize it. OpenAI’s `text-embedding-3` models expose this as a `dimensions` parameter. Truncating a model not trained this way loses much more quality.
+
+**Max input length** is a hard limit. Many BERT-sized models accept 512 tokens, and `all-MiniLM-L6-v2` defaults to 256. Sentence Transformers truncates anything longer without an error, so the tail of a long chunk is simply never represented. Some hosted APIs reject over-long input instead. This is why chunk size must fit the embedder (see the chunking lesson).
+
+Storage is simple arithmetic:
+
+```text
+bytes = N × d × b
+10,000,000 × 1,536 × 4 B = 61,440,000,000 B ≈ 61 GB
+```
+
+- `N` is the number of vectors, `d` the dimension, `b` bytes per value (4 for float32, 2 for float16, 1 for int8).
+- This is raw vectors only. The ANN index (for example HNSW neighbor lists) and metadata add more.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Common dimensions | 384 (MiniLM), 768 (BERT-base class), 1024 (BERT-large class, e5-large, bge-large), 1536 (`text-embedding-3-small`), 3072 (`text-embedding-3-large`) |
+| Typical max input | 512 tokens for many open models; 8,191 for OpenAI `text-embedding-3` |
+| Raw storage, 10M × 1536 float32 | ≈ 61 GB; float16 halves it, int8 quarters it, binary is 32× smaller |
+| Re-embedding 10M chunks × 500 tokens | 5B tokens; at $0.02 per 1M tokens that is about $100 (price as of 2025–2026, check the provider docs) |
+| Fine-tuning data | Thousands of (query, positive, hard negative) triples is a common starting size |
+| MTEB | 50+ datasets across 8 task types in the original paper; use the retrieval tab for RAG |
+
+The dollar cost of re-embedding is rarely the hard part. The hard part is throughput (rate limits, GPU hours) and running two indexes during the migration.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Small open model (384 dims) | Fast, cheap, self-hostable, small index | Lower recall on hard queries | High QPS, tight memory, simple domains |
+| Large hosted model (1536–3072 dims) | Strong out-of-box quality, long input | Per-token cost, vendor lock-in, data leaves your network | Quick start, varied domains |
+| Matryoshka truncation | Cuts memory and compute 2–6× with one model | Some recall loss; must re-normalize | Memory-bound index, model trained for it |
+| Fine-tuned model | Learns your jargon and hard distinctions | Needs labeled triples, retraining, re-embedding | Domain terms the base model confuses |
+| Cross-encoder | Highest pair accuracy | One forward pass per pair | Reranking the top 50–100 only |
+
+## Failure modes
+
+- **Silent truncation.** Questions about the end of long chunks never match. Compare chunk token counts with the model’s max input and re-chunk.
+- **Missing or wrong prefix.** An asymmetric model gets no `query: ` prefix, or the wrong one. Recall drops a few points with no error. Check the model card and test both sides.
+- **Mixed embedding spaces.** The query encoder is upgraded but the index is not. Dimensions match, scores look normal, results are noise. Version the model name with every vector.
+- **Exact identifiers.** Error codes, SKUs and names embed poorly. Add BM25 or exact lookup.
+- **Domain drift.** A general model treats “claim” in insurance and in patents the same way. Fine-tune on hard negatives.
+
+## Likely follow-ups
+
+**Why not use a cross-encoder for retrieval?** It must score every query-document pair at query time, so 10M documents means 10M forward passes per query. A bi-encoder embeds documents once offline and searches with an ANN index in milliseconds. Use the cross-encoder only to rerank the top 50–100.
+
+**How do in-batch negatives work, and why do batch sizes matter?** For each query, every other positive in the batch acts as a negative in the softmax denominator. A batch of 1,024 gives 1,023 negatives at no labeling cost. More negatives make the task harder and the learned space sharper.
+
+**How would you fine-tune for your domain?** Collect (query, positive) pairs from logs or synthetic questions, mine hard negatives from BM25 or the current model’s top results, and filter out false negatives. Train with MultipleNegativesRankingLoss and compare Recall@10 against the base model. Then re-embed the corpus.
+
+**How do you migrate to a new embedding model?** Build a second index with the new model while the old one keeps serving. Dual-write new documents to both. Switch the query encoder and the index together, then delete the old index.
+
+## Common wrong answers
+
+- “Same dimension means I can swap models.” Different models define different spaces. You must re-embed everything.
+- “Pick the top MTEB model.” MTEB averages many tasks and domains. Shortlist from it, then decide on your own queries, latency and cost.
+- “Bigger dimension is always better.” Storage and search cost grow linearly with dims. A good 768-dim model often beats a weak 3072-dim one.
+- “The model will warn me if text is too long.” Most local libraries truncate silently.
 
 ## Takeaway
 
-An embedding helps you find text with related meaning. Read the retrieved passage to check that it answers the actual question.
+A bi-encoder trades some accuracy for the ability to embed the corpus once and search it fast. Know its training, its max input, its storage cost and that every model change means re-embedding.
 
 ## Further reading
 
-- [Google ML Crash Course on embeddings](https://developers.google.com/machine-learning/crash-course/embeddings)
+- [MTEB: Massive Text Embedding Benchmark (Muennighoff et al., 2022)](https://arxiv.org/abs/2210.07316)
+- [Matryoshka Representation Learning (Kusupati et al., 2022)](https://arxiv.org/abs/2205.13147)
 - [Sentence Transformers semantic search](https://www.sbert.net/examples/sentence_transformer/applications/semantic-search/README.html)

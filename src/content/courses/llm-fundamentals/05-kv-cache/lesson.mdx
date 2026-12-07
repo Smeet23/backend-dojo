@@ -1,31 +1,146 @@
+The KV cache is why LLM serving is a memory problem, not a compute problem. If you can compute its size per token for a real model, you can answer most serving and GPU-sizing questions.
+
 ## Why the server keeps data while it generates
 
-Two customers ask your assistant to explain how to export a report. The first wants one sentence. The second wants a page of steps. Both requests begin with similar text, but the second asks the server to generate many more tokens. The **KV cache** helps keep that repeated generation practical.
+Two customers ask your assistant how to export a report. One wants a sentence, the other a page of steps. Both start from similar prompts, but the second makes the server generate many more tokens. Without a cache, every new token would redo the attention work for the whole sequence so far. With it, the server keeps that work in GPU memory, and memory becomes the limit on how many users you can serve at once.
 
 ## What it means
 
-Attention uses **keys** and **values** for the tokens the model can see. As an ordinary causal transformer generates, adding a token at the end leaves the representations at earlier positions unchanged. Their keys and values can be stored and reused on the next step.
+In causal attention, the keys and values of earlier tokens never change when a new token is appended. The **KV cache** stores those keys and values for every layer, so each generation step only computes K and V for the one new token. It then attends over the cached entries.
 
-The usual way to picture a request is in two phases. First, the server processes the prompt and builds the initial cache. Then it generates the answer one token at a time, using the stored attention data and adding entries as the sequence grows.
+A request has two phases:
+
+1. **Prefill.** The server runs the whole prompt through the model in parallel, fills the cache and produces the first output token.
+2. **Decode.** The server generates one token per step. Each step computes the new token's K and V, appends them, and attends over everything cached.
+
+The cache lives in GPU memory, one per active sequence, and grows by a fixed number of bytes per token.
 
 ## Example
 
-Imagine a recipe assistant that begins a response with “Preheat the oven to”. It has already computed keys and values for that prefix. After it selects the next token, representing “ 180”, the next step can reuse the older entries while computing the data for the newly added token. The model can then use both the old and new context to choose a continuation such as “°C”.
+A recipe assistant has generated "Preheat the oven to". The cache holds K and V for the prompt and those four tokens in all layers. It picks " 180". The next step runs only " 180" through the model, appends its K and V, and attends over all cached positions to pick "°C".
 
-| Step | What is available for reuse |
-| --- | --- |
-| Process the prompt | Save keys and values for the prompt tokens |
-| Process the first generated token | Reuse the prompt cache entries and add entries for the new token |
-| Continue the answer | Reuse the entries for all prior positions still in use and extend the cache again |
+| Step | Computed this step | Read from cache |
+| --- | --- | --- |
+| Prefill | K, V for all prompt tokens | Nothing |
+| Decode step 1 | K, V for the first output token | All prompt entries |
+| Decode step t | K, V for one new token | All prompt entries plus t − 1 outputs |
 
-## Where it shows up
+Without the cache, step t would recompute K and V for every prior token in every layer, so total work across the reply would grow with the square of its length.
 
-If you use a hosted model, the server usually handles this for you. If you serve a model yourself, the trade-off matters. Long prompts and many simultaneous requests can occupy substantial GPU memory because active sequences each need attention data. If the server runs out of memory only during busy periods, check the combined effect of context lengths and concurrent requests.
+## Interview answer
+
+"The KV cache stores each layer's keys and values for past tokens, so decode computes K and V for one new token per step instead of re-running the prefix. Its size is 2 × layers × KV heads × head dim × bytes per element, per token, times sequence length and batch. For Llama-2-7B in fp16 that is 0.5 MB per token, so a 4K sequence is 2 GB. Llama-3-8B uses GQA with 8 KV heads, so it is 128 KB per token. Prefill is compute-bound and sets time to first token. Decode is memory-bandwidth bound: each step reads all weights plus the cache, which sets time per output token. KV memory caps batch size, which caps throughput. That's why GQA, KV quantization and PagedAttention exist."
+
+## Under the hood
+
+**Size formula:**
+
+```text
+KV bytes = 2 × L × n_kv_heads × d_head × bytes_per_elem × seq_len × batch
+```
+
+- `2` is one tensor for keys and one for values.
+- `L` is the number of layers.
+- `n_kv_heads` is the number of key/value heads: equal to the query heads for MHA, fewer for GQA, 1 for MQA.
+- `d_head` is the head dimension, usually 128.
+- `bytes_per_elem` is 2 for fp16 or bf16, 1 for fp8 or int8.
+- `seq_len × batch` is the total tokens held across active sequences.
+
+**Worked: Llama-2-7B (MHA).** L = 32, n_kv_heads = 32, d_head = 128, fp16.
+
+```text
+2 × 32 × 32 × 128 × 2 bytes = 524,288 bytes ≈ 0.5 MiB per token
+× 4,096 tokens               = 2 GiB per sequence
+```
+
+**Worked: Llama-3-8B (GQA).** Same L and d_head, but n_kv_heads = 8.
+
+```text
+2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes = 128 KiB per token
+× 8,192 tokens             = 1 GiB per sequence
+```
+
+GQA with 8 KV heads instead of 32 cuts the cache 4x. MQA (one KV head) would cut it 32x. See the Self-attention lesson for how heads are shared.
+
+**KV cache vs batch size.** GPU memory must hold weights plus every active sequence's cache:
+
+```text
+max tokens in flight ≈ (GPU memory − weights − overhead) / KV bytes per token
+```
+
+On an 80 GB GPU, Llama-2-7B in fp16 leaves about 66 GB after weights. At 0.5 MiB per token that is roughly 125K tokens, about 30 sequences of 4K. Llama-3-8B leaves about 64 GB, and at 128 KiB per token that is roughly 490K tokens, about 4x more sequences. These are upper bounds before activations and framework overhead.
+
+**Prefill vs decode.**
+
+- **Prefill** multiplies big matrices for all prompt tokens at once. Each weight loaded is reused across many tokens, so the GPU is **compute-bound**. Prefill time sets **time to first token (TTFT)** and grows with prompt length.
+- **Decode** processes one token per sequence per step. It does about 2 FLOPs per weight but must stream every weight and the whole KV cache from GPU memory (HBM). The GPU is **memory-bandwidth bound**. Step time sets **time per output token (TPOT)**.
+- Lower bound at batch 1: a 7B fp16 model is about 14 GB of weights. At about 3.35 TB/s (H100 SXM), one step takes at least about 4 ms, so at most about 240 tokens per second for one sequence.
+- Batching amortizes the weight read across many sequences, which is why throughput rises with batch size until the KV cache fills memory. At long contexts, reading the KV cache can cost more than reading the weights.
+
+This is also why output tokens are priced higher than input tokens (see the Token pricing lesson) and why weight quantization speeds up decode more than prefill (see the Quantization lesson).
+
+**PagedAttention (vLLM).** Naive servers reserve a contiguous cache for each request's maximum length. Kwon et al. (2023) measured existing systems using only about 20–38% of KV memory for actual token states, the rest lost to reservation and fragmentation. PagedAttention splits the cache into fixed-size blocks (16 tokens by default in vLLM) with a block table per sequence, like OS virtual memory pages. Blocks are allocated on demand, waste drops to under 4%, and sequences can share blocks for common prefixes or parallel samples. The paper reports 2–4x throughput over earlier systems at the same latency. Continuous batching and scheduling are covered in the Serving and latency lesson.
+
+## Numbers to know
+
+| Model | Layers | KV heads × d_head | KV per token (fp16) | 4K-token sequence |
+| --- | ---: | --- | ---: | ---: |
+| Llama-2-7B (MHA) | 32 | 32 × 128 | 512 KiB | 2 GiB |
+| Llama-3-8B (GQA) | 32 | 8 × 128 | 128 KiB | 0.5 GiB |
+| Llama-2-70B (GQA) | 80 | 8 × 128 | 320 KiB | 1.25 GiB |
+
+- **Weights:** about 2 bytes per parameter in fp16. 7B ≈ 14 GB, 70B ≈ 140 GB.
+- **FP8 or int8 KV cache:** halves KV memory versus fp16.
+- **Decode floor at batch 1:** weight bytes ÷ memory bandwidth. 7B fp16 on an H100 ≈ 4 ms per token.
+- **PagedAttention:** 16-token blocks by default, under 4% KV waste, 2–4x throughput in the paper.
+- **Rule of thumb:** concurrency × context length is what fills the GPU, not the model alone.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Full fp16 KV cache | No quality risk, simplest | Most memory per token | Short contexts, low concurrency |
+| GQA or MQA (model architecture) | 4–32x smaller cache, bigger batches | Chosen at training time, MQA loses some quality | Picking or training a model for serving |
+| FP8 or int8 KV cache | 2x smaller cache at runtime | Small accuracy risk, needs kernel support | Memory-bound serving at long context |
+| PagedAttention | Near-zero waste, prefix sharing | Needs a paged-aware server such as vLLM | Any multi-user self-hosted serving |
+| Sliding-window attention | Cache capped at the window size | Distant tokens only reachable indirectly | Models trained for it, such as Mistral 7B |
+| Offload KV to CPU memory | Holds more sessions | PCIe transfers add latency | Idle multi-turn sessions you expect to resume |
+
+## Failure modes
+
+- **OOM at peak.** Single requests work, but many long ones crash the server. Symptom: memory climbs with concurrency × length while weights stay constant. Fix: compute KV bytes per token, cap max model length and max concurrent sequences, use a paged server.
+- **Preemption storms.** vLLM evicts or recomputes sequences when blocks run out. Symptom: p99 latency spikes and throughput drops under load. Fix: lower concurrency, shorter max length, more GPU memory, FP8 KV.
+- **Tiny batch from static reservation.** Each request reserves its maximum length. Symptom: GPU memory is "full" but most of it is empty reservation, and throughput is low. Fix: paged allocation.
+- **Slow decode at long context.** Time per output token rises as conversations grow, because each step reads a bigger cache. Fix: GQA models, KV quantization, summarizing history.
+- **Cache reuse bugs.** Reusing a cache after changing earlier tokens (an edited system prompt) gives wrong outputs. A cache is valid only for an identical prefix.
+
+## Likely follow-ups
+
+**Why does decode get slower as the context grows?**
+Each step attends over every cached token, so it reads more KV bytes from memory each time. At short context the weight read dominates. At long context or large batch, the KV read can dominate, which is why GQA and KV quantization speed up long-context decode.
+
+**Why is prefill compute-bound and decode memory-bound?**
+Prefill reuses each loaded weight for every prompt token, so the arithmetic per byte is high. Decode handles one token per sequence, so it does about 2 FLOPs per weight read, far below the hundreds of FLOPs per byte a modern GPU needs to be compute-bound. Batching more sequences raises decode's arithmetic intensity.
+
+**How do you choose batch size for a self-hosted model?**
+Subtract weights and overhead from GPU memory, divide by KV bytes per token, and divide by your typical sequence length. That gives the concurrency ceiling. Then trade throughput (bigger batch) against TPOT (each step gets slower as the batch grows).
+
+**How does the KV cache relate to prompt caching?**
+Prompt caching keeps the KV cache of a shared prefix across requests, so a repeated system prompt or document skips prefill. It saves TTFT and input cost but only for byte-identical prefixes. See the Prompt caching lesson.
+
+## Common wrong answers
+
+- **"The KV cache stores the model's answers."** It stores per-layer keys and values for past tokens of the current sequence. It is not a response cache.
+- **"With the cache, each new token is free."** Each step still runs the full model for the new token and reads every weight and the whole cache.
+- **"Quantizing weights to 4-bit shrinks the KV cache."** Weight and KV precision are separate. KV stays fp16 unless you quantize it explicitly.
+- **"PagedAttention makes the cache smaller per token."** It removes reservation and fragmentation waste. Bytes per token are unchanged.
 
 ## Takeaway
 
-The KV cache trades memory for reduced repeated work during generation. Each new token still requires computation.
+KV bytes = 2 × L × n_kv_heads × d_head × bytes × tokens. That number, against free GPU memory, sets your batch size, your throughput and your cost.
 
 ## Further reading
 
+- [Kwon et al., Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180)
+- [Ainslie et al., GQA: Training Generalized Multi-Query Transformer Models](https://arxiv.org/abs/2305.13245)
 - [Raschka's KV cache lab](https://github.com/rasbt/LLMs-from-scratch/tree/main/ch04/03_kv-cache)

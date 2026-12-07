@@ -41,6 +41,16 @@ import L18Lesson from "./19-recall-at-k/lesson.mdx";
 import { quiz as L18Quiz } from "./19-recall-at-k/quiz";
 import L19Lesson from "./20-mrr-and-ndcg/lesson.mdx";
 import { quiz as L19Quiz } from "./20-mrr-and-ndcg/quiz";
+import L20Lesson from "./21-ann-index-families/lesson.mdx";
+import { quiz as L20Quiz } from "./21-ann-index-families/quiz";
+import L21Lesson from "./22-long-context-vs-rag-and-caching/lesson.mdx";
+import { quiz as L21Quiz } from "./22-long-context-vs-rag-and-caching/quiz";
+import L22Lesson from "./23-evaluating-rag-answers/lesson.mdx";
+import { quiz as L22Quiz } from "./23-evaluating-rag-answers/quiz";
+import L23Lesson from "./24-debugging-rag/lesson.mdx";
+import { quiz as L23Quiz } from "./24-debugging-rag/quiz";
+import L24Lesson from "./25-rag-system-design/lesson.mdx";
+import { quiz as L24Quiz } from "./25-rag-system-design/quiz";
 
 /** Lesson bodies and quizzes for each available lecture, keyed by slug. */
 export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }> = {
@@ -64,4 +74,9 @@ export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }
   "agentic-rag": { Lesson: L17Lesson, quiz: L17Quiz },
   "recall-at-k": { Lesson: L18Lesson, quiz: L18Quiz },
   "mrr-and-ndcg": { Lesson: L19Lesson, quiz: L19Quiz },
+  "ann-index-families": { Lesson: L20Lesson, quiz: L20Quiz },
+  "long-context-vs-rag-and-caching": { Lesson: L21Lesson, quiz: L21Quiz },
+  "evaluating-rag-answers": { Lesson: L22Lesson, quiz: L22Quiz },
+  "debugging-rag": { Lesson: L23Lesson, quiz: L23Quiz },
+  "rag-system-design": { Lesson: L24Lesson, quiz: L24Quiz },
 };

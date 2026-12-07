@@ -1,29 +1,113 @@
-## Teach a reusable model your team’s categories
+## Teach a reusable model your team's categories
 
-A support team routes tickets using dozens of internal categories. A few prompt examples helped at first, but the team now has thousands of labeled tickets and wants a model that follows the taxonomy consistently. LoRA gives it a way to train an adaptation of an existing model.
+A support team routes tickets into dozens of internal categories. Few-shot prompts helped, but accuracy has plateaued and every request now carries 2,000 tokens of examples. The team has 20,000 reviewed tickets. LoRA lets it train a model on them for the cost of a few million parameters instead of billions.
 
 ## What it means
 
-**Fine-tuning** continues training a pretrained model for a target task. **LoRA**, short for low-rank adaptation, freezes the original model weights and trains small sets of additional weights called **adapters**. These adapters learn updates for selected layers. The base model and adapter work together when you use the result.
+**Fine-tuning** continues training a pretrained model on task data. **Full fine-tuning** updates every weight. **LoRA** (low-rank adaptation) freezes the pretrained weights and learns a small update for selected weight matrices. The update is the product of two thin matrices, so it has far fewer parameters than the matrix it changes.
 
-The “low-rank” part means the method represents the update using smaller matrices. For this lesson, the useful picture is **base model + trained adapter → adapted behavior**. The base weights stay fixed during training.
+LoRA is not the same as the original **adapter layers** (Houlsby et al., 2019). Those insert new bottleneck layers in sequence with the network, so every token passes through extra layers at inference. A LoRA update runs in parallel with the frozen weight. After training you can add it into the base weight, and the merged model has exactly the original shape and speed.
 
 ## Example
 
-Your team labels tickets **Account**, **Billing**, **Export**, and several product-specific categories. Start by measuring a prompt-only classifier on examples kept aside for evaluation. Then train an adapter using other labeled tickets and compare the adapted model on the same evaluation set.
+Take one attention projection in a 7B Llama-style model: a 4096 × 4096 matrix with 16.8M weights.
 
-If people often disagree on whether “invoice export timed out” belongs to Billing or Export, improve the labeling guide and resolve those cases. An adapter learns patterns from the examples it receives. Inconsistent examples can teach an inconsistent policy.
+| Approach | Trainable params for this matrix | What you ship |
+| --- | ---: | --- |
+| Full fine-tuning | 16,777,216 | A new 13–14 GB checkpoint |
+| LoRA, r = 8 | 8 × (4096 + 4096) = 65,536 | A file of a few MB, plus the base model id |
 
-## Where it shows up
+Applied to the query and value projections in all 32 layers, r = 8 gives 2 × 32 × 65,536 ≈ 4.2M trainable parameters. That is about 0.06% of the model and about 8 MB in fp16.
 
-LoRA is useful when a repeated task has good training examples and the team can run or adapt a compatible base model. It can reduce the amount of trainable state and make the adapter smaller to store than a separate full model checkpoint.
+The data still matters more than the method. If reviewers disagree on whether "invoice export timed out" is Billing or Export, the model learns that disagreement. Fix the labeling guide before tuning ranks.
 
-Start with a prompt baseline. Consider training when persistent behavior gaps justify collecting and maintaining task-specific data. For changing facts such as the current refund policy, supply the latest policy at request time.
+## Interview answer
+
+LoRA freezes the pretrained weight W and learns a low-rank update ΔW = BA, where B is d × r and A is r × k with r around 8 to 64. That cuts trainable parameters per matrix from d·k to r(d + k), about 250 times fewer for a 4096 × 4096 matrix at r = 8. Because only A and B have gradients and optimizer state, training memory drops from about 16 bytes per parameter for the whole model to roughly the frozen weights plus a small overhead. B starts at zero, so training begins exactly at the base model. At deployment I merge BA into W for zero added latency, or keep adapters separate to serve many tasks on one base model.
+
+## Under the hood
+
+```text
+h = W0·x + ΔW·x = W0·x + (α / r) · B·A·x
+
+W0 : d × k   frozen pretrained weight
+B  : d × r   trainable, initialized to zero
+A  : r × k   trainable, random Gaussian init
+r  : rank, r ≪ min(d, k)
+α  : scaling constant (lora_alpha)
+
+trainable params per matrix = r · (d + k)
+full params per matrix      = d · k
+```
+
+- **Low rank.** The LoRA paper's hypothesis is that the weight change needed for adaptation has low intrinsic rank. Rank r caps how many independent directions the update can use.
+- **Zero init of B.** With B = 0, ΔW = BA = 0 at step zero. The model starts as the unmodified base model and the update grows from there. A is random so gradients for B are non-zero from the first step.
+- **α / r scaling.** The output of BA is multiplied by α / r. This keeps the update's size roughly stable when you change r, so you do not have to retune the learning rate for every rank. A common choice is α = 2r or a fixed α = 16. rsLoRA proposes α / √r for high ranks.
+- **Target modules.** The paper adapted only the query and value projections. The QLoRA paper later found that adapting all linear layers (q, k, v, o and the MLP's gate, up and down projections) was needed to match full fine-tuning quality. All-linear is the common default now.
+- **Merging.** W' = W0 + (α / r)·BA is a plain d × k matrix. After merging there is no extra matmul and no extra latency. Unmerged, each adapted layer does two small extra matmuls. That is what enables multi-LoRA serving: one base model in GPU memory, with a different adapter chosen per request (vLLM, S-LoRA).
+- **Why memory drops.** Full fine-tuning with Adam in mixed precision stores, per parameter: fp16/bf16 weight (2 bytes), gradient (2), fp32 master weight (4), Adam first moment (4) and second moment (4). That is 16 bytes. LoRA keeps only the 2-byte frozen weight for the base model and pays 16 bytes for the small A and B. Activations still scale with batch and sequence length.
+
+## Numbers to know
+
+| Quantity | Value |
+| --- | --- |
+| Trainable params, d = k = 4096, r = 8 | 8 × 8192 = 65,536 vs 16,777,216 (256× fewer) |
+| Full fine-tuning memory, mixed precision + Adam | ≈ 16 bytes/param, so 7B ≈ 112 GB before activations |
+| LoRA memory for 7B (bf16 base) | ≈ 14 GB of frozen weights + small adapter state + activations |
+| Typical rank | r = 8 to 64; r = 8 or 16 is a common start |
+| Typical scaling | α = 16, or α = 2r |
+| Typical learning rate | ≈ 1e-4 to 2e-4, about 10× higher than full fine-tuning |
+| LoRA paper, GPT-3 175B | Trainable params cut ≈ 10,000×, GPU memory ≈ 3×, checkpoint 350 GB → 35 MB |
+| All-linear LoRA on a 7B Llama, r = 8 | ≈ 20M params, about 0.3% of the model |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompting / few-shot | No training, instant iteration, easy rollback | Long prompts cost tokens on every call; behavior plateaus | First baseline; task changes often |
+| RAG | Fresh, citable facts; update by re-indexing | Retrieval quality limits answers; adds latency | Knowledge that changes or must be cited |
+| LoRA | Cheap to train, tiny artifacts, many adapters per base, merge for zero latency | Lower capacity than full fine-tuning; needs labeled data and an eval set | Stable format, style, classification or domain behavior |
+| Full fine-tuning | Highest capacity; best for large domain shifts | ≈ 16 bytes/param, multi-GPU, one full checkpoint per task, more forgetting | Large data, large shift, budget for it |
+| QLoRA | LoRA on a 4-bit base; fits big models on one GPU | Slower steps; small quality risk | GPU memory is the binding constraint (lesson 17) |
+
+The rule of thumb: fine-tune for **behavior** (format, tone, taxonomy, tool-call style), retrieve for **knowledge** (facts that change). Fine-tuning a refund policy into weights makes it stale the day the policy changes.
+
+## Failure modes
+
+- **Catastrophic forgetting.** The model gets better at the task and worse at general instructions or safety behavior. Notice it with a regression suite of general prompts next to the task eval. Fix with lower learning rate, fewer epochs, lower rank, or mixing general instruction data in. LoRA tends to forget less than full fine-tuning, but it is not immune.
+- **Overfitting a small set.** Training loss falls, validation loss rises after an epoch or two. Fix with early stopping, dropout on LoRA layers, or more data.
+- **Base model mismatch.** An adapter loaded onto a different base revision or tokenizer gives garbage or silently worse output. Version the adapter together with the exact base model id and chat template.
+- **Chat template drift.** Training data formatted with one template and inference with another. Symptom: good eval in the training script, poor results in serving. Use the tokenizer's chat template in both.
+- **Merging into a quantized base.** Merging into a 4-bit base and re-quantizing adds rounding error. Merge into the fp16/bf16 base, then quantize the merged model if needed.
+- **No measurable gain.** The task failure was really missing knowledge. Fine-tuning does not reliably teach new facts. Route that to RAG.
+
+## Likely follow-ups
+
+**Why initialize B to zero and not both matrices randomly?**
+With B = 0 the product BA is zero, so the adapted model starts exactly equal to the base model. Training cannot start by damaging the model with a random perturbation. A stays random so the gradient for B is non-zero and learning begins immediately.
+
+**How do you pick the rank?**
+Start at r = 8 or 16 on all linear layers and sweep upward only if validation quality is still improving. The LoRA paper showed very low ranks already work for many tasks. Larger ranks help when the task is far from pretraining, such as a new language or heavy code adaptation.
+
+**Does LoRA add inference latency?**
+Not if you merge. W0 + (α / r)·BA is a matrix of the original shape, so the forward pass is identical. You keep adapters unmerged only when serving many adapters on one base, and then the extra cost is two small matmuls per adapted layer.
+
+**When would you choose fine-tuning over RAG?**
+When the gap is behavior, not knowledge: a strict output format, a labeling taxonomy, a house style, or cutting a 2,000-token few-shot prompt down to nothing. If the answer depends on facts that change or must be cited, use RAG. Many production systems do both.
+
+## Common wrong answers
+
+- "LoRA adds small adapter layers to the network." That describes Houlsby adapters. LoRA adds a parallel low-rank update that can be merged, so it adds no layers and no latency.
+- "LoRA makes the model smaller or faster at inference." The merged model is the same size and speed. LoRA saves training memory and storage per task.
+- "Fine-tune the model on our documents so it knows our policies." Fine-tuning is unreliable for injecting facts and goes stale. Use RAG for knowledge.
+- "LoRA training needs almost no memory." The frozen base still sits in GPU memory, and activations still scale with batch × sequence length. LoRA removes the gradient and optimizer state for the base, not everything.
 
 ## Takeaway
 
-LoRA learns a reusable change from examples while keeping the base weights frozen. Keep track of the matching base model and test the adapted behavior on held-out cases.
+LoRA learns ΔW = BA with r(d + k) parameters per matrix, starting from zero and merging back in for free. Use it to change behavior cheaply. Use retrieval to change knowledge.
 
 ## Further reading
 
-- [Hugging Face PEFT LoRA guide](https://huggingface.co/docs/peft/main/package_reference/lora)
+- [LoRA: Low-Rank Adaptation of Large Language Models (Hu et al., 2021)](https://arxiv.org/abs/2106.09685)
+- [Hugging Face PEFT LoRA reference](https://huggingface.co/docs/peft/main/package_reference/lora)
+- [LoRA Learns Less and Forgets Less (Biderman et al., 2024)](https://arxiv.org/abs/2405.09673)

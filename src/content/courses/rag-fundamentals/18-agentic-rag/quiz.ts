@@ -2,100 +2,117 @@ import type { Question } from "@/lib/types";
 
 export const quiz: Question[] = [
   {
-    id: "ragf-agentic-rag-choose-a-purposeful-next-search",
+    id: "ragf-agentic-rag-worst-case-latency",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "number",
+    prompt:
+      "A corrective RAG loop runs up to 3 rounds. Each round is retrieve (200 ms) then grade (800 ms, documents graded in parallel). A query rewrite (600 ms) runs only before rounds 2 and 3. After the last round, the answer is generated (1,500 ms). There is no router. What is the worst-case latency, when all three rounds fail grading? Answer in whole milliseconds.",
+    answer: 5700,
+    unit: "ms",
+    explanation:
+      "3 × (200 + 800) = 3,000 ms for the rounds, 2 × 600 = 1,200 ms for the rewrites, plus 1,500 ms to generate: 5,700 ms. The one-shot path is 200 + 1,500 = 1,700 ms, so the worst case is about 3.4× slower.",
+    lessonAnchor: "under-the-hood",
+  },
+  {
+    id: "ragf-agentic-rag-choose-a-fallback",
     lectures: [18],
     tags: ["agentic-rag"],
     type: "mcq",
-    prompt: "Your first search returns instructions for scheduled exports. The question asks whether a member can renew a scheduled export link, and the role restriction is absent. What should the workflow do next?",
+    prompt:
+      "An internal HR assistant answers questions about confidential policies. No query may leave the company network, you cannot fine-tune the model, and p95 latency must stay under 4 seconds. First-pass retrieval sometimes misses. Which design fits?",
     options: [
-      "Answer from the general steps as if they applied to all roles",
-      "Search specifically for scheduled-link renewal permissions",
-      "Repeat the identical request indefinitely",
-      "Retrieve a higher number of unrelated setup guides",
+      "Corrective RAG with a web-search fallback when the grader rejects every document",
+      "A grader on retrieved documents; on failure, one rewritten internal search, then abstain with what was not found",
+      "Self-RAG, training the model to emit reflection tokens for retrieval and support",
+      "A ReAct agent with an internal search tool and no step limit, so it can keep searching until it finds the policy",
     ],
-    answer: "Search specifically for scheduled-link renewal permissions",
-    explanation: "A conditional search should target the precise missing fact.",
-    lessonAnchor: "example",
-  },
-  {
-    id: "ragf-agentic-rag-bound-the-workflow",
-    lectures: [18],
-    tags: ["agentic-rag"],
-    type: "multiple",
-    prompt: "Which controls belong in a conditional retrieval workflow?",
-    options: [
-      "A requirement to generate an answer even without support",
-      "A limit on retrieval attempts",
-      "Automatic retries without any limit",
-      "A check for whether the current evidence answers the question",
-      "A way to report insufficient evidence after reaching the limit",
-    ],
-    answers: [
-      "A check for whether the current evidence answers the question",
-      "A limit on retrieval attempts",
-      "A way to report insufficient evidence after reaching the limit",
-    ],
-    explanation: "The workflow needs a useful stopping rule and a graceful outcome when it cannot verify a fact.",
-    lessonAnchor: "what-it-means",
+    answer: "A grader on retrieved documents; on failure, one rewritten internal search, then abstain with what was not found",
+    explanation:
+      "Web fallback breaks the confidentiality rule, Self-RAG needs fine-tuning, and an unbounded loop breaks the latency budget. A graded, single internal retry with a defined abstain answer meets all three constraints.",
+    lessonAnchor: "trade-offs",
   },
   {
     id: "ragf-agentic-rag-follow-the-stop-rule",
     lectures: [18],
     tags: ["agentic-rag"],
     type: "scenario",
-    prompt: "The workflow has already used its two permitted searches. Both contain relevant product descriptions and neither states who can renew a link.",
+    prompt:
+      "18% of queries now hit the 3-round budget. Traces for one failure show the queries: \"member renew scheduled export link\", then \"export link permissions\", then \"export features overview\". The grader rejects all documents from rounds 2 and 3.",
     fields: [
       {
-        label: "What phase is it in?",
+        label: "Most likely cause",
         options: [
-          "The provided descriptions prove the permission rule",
-          "The retry budget is spent and the required fact remains unsupported",
-          "A third search is automatically permitted",
+          "Query drift: each rewrite drops constraints from the original question",
+          "The grader's thresholds are too loose, so it accepts irrelevant documents",
+          "The retrieval budget is too small for this kind of question",
         ],
-        answer: "The retry budget is spent and the required fact remains unsupported",
+        answer: "Query drift: each rewrite drops constraints from the original question",
       },
       {
-        label: "What should it say?",
+        label: "Best next step",
         options: [
-          "Explain that the available guides do not verify who can renew the link",
-          "Reply that anyone can renew",
-          "State the most likely role as policy",
+          "Rewrite from the original question each round and require its key entities to stay in the query",
+          "Raise the budget to 6 rounds so more rewrites can run",
+          "Skip the grader on later rounds so the loop ends sooner",
         ],
-        answer: "Explain that the available guides do not verify who can renew the link",
+        answer: "Rewrite from the original question each round and require its key entities to stay in the query",
       },
     ],
-    explanation: "A budget limits repeated retrieval. When the requested fact remains absent, report the gap.",
-    lessonAnchor: "where-it-shows-up",
+    explanation:
+      "The trace shows the query getting more generic each round, so later retrievals return generic pages the grader rightly rejects. Anchoring each rewrite to the original question fixes the cause. More rounds would only drift further.",
+    lessonAnchor: "failure-modes",
   },
   {
-    id: "ragf-agentic-rag-trace-a-useful-retry",
+    id: "ragf-agentic-rag-self-rag-vs-crag",
     lectures: [18],
     tags: ["agentic-rag"],
-    type: "order",
-    prompt: "Arrange a bounded workflow where one focused retry finds the missing policy.",
-    steps: [
-      "Run the initial search",
-      "Check the results and identify the missing permission rule",
-      "Use the remaining attempt to search for that rule",
-      "Verify the new evidence before answering",
+    type: "multiple",
+    prompt: "Which statements about Self-RAG and Corrective RAG are correct?",
+    options: [
+      "Self-RAG fine-tunes the generator to emit reflection tokens for retrieval, relevance, support and usefulness",
+      "CRAG uses a separate lightweight evaluator whose scores choose between Correct, Incorrect and Ambiguous actions",
+      "Self-RAG is a prompting pattern that works unchanged on any off-the-shelf model",
+      "Adding more retrieval rounds reliably increases answer accuracy",
+      "Because retrieval is cheap, each extra loop adds little latency",
     ],
-    explanation: "Check what is missing before using another attempt. Use the new evidence to justify the final answer.",
-    lessonAnchor: "example",
+    answers: [
+      "Self-RAG fine-tunes the generator to emit reflection tokens for retrieval, relevance, support and usefulness",
+      "CRAG uses a separate lightweight evaluator whose scores choose between Correct, Incorrect and Ambiguous actions",
+    ],
+    explanation:
+      "The Self-RAG paper trains Llama 2 models to emit reflection tokens; prompted graders only imitate it. Extra rounds often drift or add noise, and each loop adds serial LLM calls for grading and rewriting, not just a retrieval.",
+    lessonAnchor: "under-the-hood",
   },
   {
     id: "ragf-agentic-rag-compare-to-one-search",
     lectures: [18],
     tags: ["agentic-rag"],
-    type: "mcq",
-    prompt: "The adaptive workflow improves some complex cases but makes routine FAQs slower. How can you decide when it earns the extra work?",
-    options: [
-      "Keep the same workflow for all queries and ignore the extra calls",
-      "Measure only the shortest reply on a single easy question",
-      "Enable retries for every question because one difficult example improved",
-      "Compare both flows by query group, including correct answers, search calls, and latency",
+    type: "scenario",
+    prompt:
+      "An interviewer asks: \"Your agentic RAG beats one-shot RAG on accuracy. How do you show it is worth shipping?\"",
+    fields: [
+      {
+        label: "What should you log for every query?",
+        options: [
+          "The full trajectory: route, each query, documents, grader verdicts, tokens and time per step",
+          "Only the final answer and whether a judge marked it correct",
+          "Only the total latency and total cost",
+        ],
+        answer: "The full trajectory: route, each query, documents, grader verdicts, tokens and time per step",
+      },
+      {
+        label: "Which comparison decides where to use the loop?",
+        options: [
+          "Accuracy, p95 latency and cost per query, against the one-shot baseline, broken down by query type",
+          "Average accuracy over all queries, since a higher average means the loop should run on every query",
+          "The number of queries where the agent ran at least two rounds",
+        ],
+        answer: "Accuracy, p95 latency and cost per query, against the one-shot baseline, broken down by query type",
+      },
     ],
-    answer: "Compare both flows by query group, including correct answers, search calls, and latency",
-    explanation: "Use measurements to identify the cases that benefit from conditional retrieval and the costs on routine queries.",
-    lessonAnchor: "where-it-shows-up",
+    explanation:
+      "Trajectories show why the loop helped or wasted steps. A per-type comparison with latency and cost shows which queries earn the loop, so a router can send the rest down the cheap path.",
+    lessonAnchor: "likely-follow-ups",
   },
 ];

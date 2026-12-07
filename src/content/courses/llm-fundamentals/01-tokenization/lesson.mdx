@@ -1,33 +1,128 @@
 import { LlmTokenizationLab } from "@/components/widgets/LlmTokenizationLab";
 
+The model never sees text. It sees a list of integers, and the tokenizer decides what those integers are. That one step explains odd costs, broken counts and why models struggle to spell.
+
 ## Why two short tickets can cost different amounts
 
-You are building a support assistant. Most customers type “Please reset my password.” A few paste a request ID like “AUTH-8472-X” or an error message from their phone. The prompts can look equally short on screen, yet the model may count them differently. To see why, follow what happens before the model starts answering.
+You are building a support assistant. Most customers type "Please reset my password." A few paste a request ID like "AUTH-8472-X" or a stack trace. Both look short on screen, yet the second can use several times more tokens. The difference is decided before the model runs.
 
 ## What it means
 
-A large language model, or **LLM**, receives a sequence of numbers. The **tokenizer** turns text into pieces called **tokens** and looks up a numeric ID for each piece in its vocabulary. For example, it might represent “unhelpful!” as “un”, “helpful”, and “!”. Each piece gets its own ID. Spaces can be separate pieces or attached to adjacent text.
+A **tokenizer** turns text into **tokens** and maps each token to an integer ID in a fixed **vocabulary**. The model reads IDs and generates IDs. The tokenizer decodes the output IDs back into text.
 
-Models can keep common pieces in their vocabularies and use smaller pieces to represent unfamiliar words. One way to build such a vocabulary is **byte-pair encoding**, which learns to combine frequently adjacent pieces. Different training data and vocabulary choices can lead to different splits. When the model generates output IDs, the tokenizer decodes the sequence back into text.
+Modern tokenizers use **subword** units. Common words become one token. Rare words, codes and typos split into several pieces. "unhelpful!" might become "un", "helpful", "!". A leading space is usually part of the token, so " reset" and "reset" have different IDs.
+
+The vocabulary is learned once, before the model is trained, and is frozen with the model. Changing it means retraining the embedding table at minimum.
 
 ## Example
 
-In the lab, compare a common support message with an error code. Look for pieces that include a leading space, and look for the same piece receiving the same ID in both examples. These splits and IDs are illustrative. A model’s own tokenizer is the tool to use for an exact count.
+The lab uses a toy vocabulary with three messages: an everyday request, an error code and repeated punctuation. The IDs are illustrative (they start at 100), and the ␣ symbol marks a space. Compare the space-separated word count with the token count.
 
 <LlmTokenizationLab />
 
-## Where it shows up
+The everyday request is 4 words and 5 tokens. The error code "AUTH-8472-X" alone becomes 6 tokens: " AUTH", "-", "847", "2", "-", "X". Codes, numbers and hyphens break into many pieces, so counting words underestimates length. A real model needs its own tokenizer (for example `tiktoken` for OpenAI models) for an exact count.
 
-- **Before sending a long prompt.** Count the full input, including instructions, previous messages, and pasted text. Leave room for the reply.
-- **When investigating cost.** Compare your estimate against the actual input and output usage the API reports.
-- **When changing models or supporting more languages.** Measure representative examples again. A budget that works with one tokenizer can behave differently with another.
+## Interview answer
 
-Start with a rough estimate while sketching an idea. Switch to model-specific counting when you need to accept or reject requests near a limit.
+"Tokenization maps text to integer IDs from a fixed subword vocabulary, usually learned with byte-pair encoding. BPE starts from bytes and repeatedly merges the most frequent adjacent pair until it hits a target vocabulary size, typically 32k to 200k. Byte-level BPE means nothing is ever out of vocabulary. For English, one token is about 4 characters or 0.75 words. Code, numbers and non-English text cost more tokens. Tokenization also explains classic failures: the model can't count letters in 'strawberry' because it never sees the letters, and arithmetic is hard because digits are chunked inconsistently."
+
+## Under the hood
+
+**BPE training loop** (Sennrich et al., 2016):
+
+```text
+vocab  = all 256 byte values        (byte-level BPE)
+corpus = training text split into byte sequences
+repeat until |vocab| = V:
+    count every adjacent pair (a, b) in the corpus
+    pick the most frequent pair
+    add merged token "ab" to vocab
+    replace every (a, b) in the corpus with "ab"
+    record the merge rule in order
+```
+
+To **encode** new text, the tokenizer splits it with a pre-tokenization regex (words, numbers, punctuation, spaces), then applies the learned merges in the order they were learned. Encoding is deterministic.
+
+**Variants you should name:**
+
+- **Byte-level BPE** (GPT-2 onward, Llama 3): the base alphabet is 256 bytes. Any UTF-8 string is encodable, so there is no unknown token.
+- **WordPiece** (BERT): chooses the merge that most increases likelihood, roughly `score(a, b) = count(ab) / (count(a) × count(b))`. Continuation pieces carry a `##` prefix. Encoding is greedy longest match.
+- **SentencePiece** (Llama 1 and 2, T5): treats the input as a raw character stream, encodes spaces as `▁`, and needs no language-specific pre-tokenizer. It supports BPE or a **Unigram** model, which starts with a large vocabulary and prunes pieces that least reduce corpus likelihood.
+
+**Vocabulary size costs parameters.** The model has an embedding matrix and an output (unembedding) matrix:
+
+```text
+embedding params = V × d_model
+```
+
+- `V` is the vocabulary size.
+- `d_model` is the hidden size.
+
+The output layer has the same shape unless the weights are tied. A larger vocabulary means shorter sequences (cheaper attention, more text per context window) but bigger matrices and a larger softmax at every step.
+
+**Chat templates** add special tokens that mark roles and turn boundaries, such as `<|im_start|>` (ChatML) or `<|start_header_id|>` and `<|eot_id|>` (Llama 3). They are single IDs that ordinary text should never produce. Sending a fine-tuned chat model the wrong template is a silent quality bug.
+
+## Numbers to know
+
+| Tokenizer | Type | Vocabulary |
+| --- | --- | ---: |
+| BERT (uncased) | WordPiece | 30,522 |
+| Llama 2 | SentencePiece BPE | 32,000 |
+| GPT-2 | Byte-level BPE | 50,257 |
+| `cl100k_base` (GPT-3.5, GPT-4) | Byte-level BPE | about 100k |
+| Llama 3 | Byte-level BPE (tiktoken-based) | 128,256 |
+| `o200k_base` (GPT-4o) | Byte-level BPE | about 200k |
+
+- **English rule of thumb:** 1 token ≈ 4 characters ≈ 0.75 words. 1,000 tokens ≈ 750 words.
+- **Embedding cost:** Llama 3 with `V` = 128,256 and `d_model` = 4,096 has about 525M parameters in the input embedding alone.
+- **Numbers:** Llama 2 splits digits one at a time. `cl100k_base` and Llama 3 group digits into chunks of up to 3.
+- **Other languages and code:** usually more tokens per word than English, so they cost more and fit less into the same window.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Small vocabulary (32k) | Small embedding and output matrices | Longer sequences, worse multilingual coverage | Small models, narrow domain |
+| Large vocabulary (128k–200k) | Fewer tokens per text, better multilingual and code efficiency | Large embedding and softmax, rare tokens undertrained | General-purpose frontier models |
+| Byte-level BPE | No unknown tokens, any input encodes | Odd splits on rare Unicode | Default choice today |
+| Character or byte models | No tokenizer artifacts, can spell | Sequences about 4x longer, attention cost grows | Research, spelling-heavy tasks |
+
+## Failure modes
+
+- **Budget overflow.** The app estimates length by words or characters and the API rejects the request. Symptom: context-length errors on pasted logs or code. Fix: count with the target model's tokenizer on the full request.
+- **Tokenizer mismatch.** You switch models but keep the old tokenizer for budgeting. Counts drift, sometimes a lot for code or non-English text. Fix: re-measure representative traffic per model.
+- **Wrong chat template.** A self-hosted fine-tune gets plain text instead of its template. Symptom: rambling, role confusion, never stopping. Fix: use the tokenizer's built-in `apply_chat_template`.
+- **Special-token injection.** User text containing `<|eot_id|>` is encoded as the real special token. Symptom: the turn ends early or roles get spoofed. Fix: encode user text with special tokens disallowed.
+- **Trailing whitespace.** A prompt ending in a space forces an unusual split, because spaces normally attach to the next word. Symptom: worse completions. Fix: strip trailing spaces.
+- **Glitch tokens.** Tokens that were common in tokenizer data but rare in training (the "SolidGoldMagikarp" case) produce erratic output.
+
+## Likely follow-ups
+
+**Why can't the model count the r's in "strawberry"?**
+The model sees something like "str", "aw", "berry", not ten letters. It has to have memorized the spelling of each token. Asking it to spell the word out letter by letter first, or using a tool, fixes most cases.
+
+**Why does vocabulary size matter for cost?**
+A bigger vocabulary packs more text into each token, so the same document uses fewer tokens. That lowers per-token billing and attention cost. The price is a bigger embedding and output matrix, which is a large share of parameters in small models.
+
+**Why is arithmetic hard for LLMs?**
+Numbers get split inconsistently. "12345" may be "123" + "45" while "12346" splits differently, so digit positions don't line up. Single-digit tokenization helps. Most production systems call a calculator or code tool instead.
+
+**Can you change a model's tokenizer after training?**
+Not cheaply. Every embedding row is tied to an ID. Adding tokens means new randomly initialized rows that need training. Replacing the tokenizer effectively means continued pretraining.
+
+## Common wrong answers
+
+- **"A token is a word."** It is a subword piece. One word can be one to many tokens, and a leading space is usually part of the token.
+- **"Tokenization is just splitting on spaces and punctuation."** That is only pre-tokenization. The learned merges decide the final pieces.
+- **"Token counts are the same across models."** Each model family has its own vocabulary. The same text can produce noticeably different counts.
+- **"BPE has an unknown-token problem."** Byte-level BPE can encode any byte sequence, so it never needs an unknown token.
 
 ## Takeaway
 
-The tokenizer defines what the model counts. Inspect the token count for the whole request when length or cost matters.
+The tokenizer defines what the model counts, what it costs and what it can see. Know BPE's merge loop, the 4-characters-per-token rule, and that spelling and arithmetic failures start here.
 
 ## Further reading
 
+- [Sennrich et al., Neural Machine Translation of Rare Words with Subword Units (BPE)](https://arxiv.org/abs/1508.07909)
+- [Kudo and Richardson, SentencePiece](https://arxiv.org/abs/1808.06226)
 - [Hugging Face BPE lesson](https://huggingface.co/learn/llm-course/chapter6/5)

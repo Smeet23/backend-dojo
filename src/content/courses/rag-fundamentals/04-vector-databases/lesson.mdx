@@ -1,35 +1,119 @@
-## Search thousands of passages in one request
+A vector database stores embeddings and answers “which stored vectors are closest to this one?” fast enough for production. Interviewers probe what it does beyond the index: updates, deletes, freshness, sharding, memory, tenants, and when Postgres is enough.
 
-The prototype compares one query vector with twelve articles in memory. The help center is growing to hundreds of thousands of passages, and the team also needs to update and remove articles. It needs somewhere to store the vectors and search them.
+## Search hundreds of thousands of passages in one request
+
+The prototype compares one query vector with twelve articles in memory. The help center is growing to hundreds of thousands of passages, with articles edited and removed every day. Comparing against every vector on every request will soon be too slow, and a Python list has no way to update, filter or survive a restart.
 
 ## What it means
 
-A **vector database** stores vectors and helps you look up nearby ones. A typical record keeps a vector, a stable ID, and metadata such as the source section, language, or plan. The record can also carry the passage itself or a pointer to it. The database uses your chosen similarity or distance measure to rank candidates.
+A **vector database** stores records made of a vector, a stable ID and metadata (source document, section, locale, tenant). It answers top-k nearest-neighbor queries under a chosen metric, usually with metadata filters, and handles inserts, updates and deletes.
 
-A **vector index** is the structure that speeds up searching the stored vectors. A vector database may use an index internally and also handle record updates, filters, and other operations. An exact search compares against all eligible vectors. An approximate index can reduce search work while sometimes missing a result an exact search would return.
+A **vector index** is the data structure inside it that makes search fast. **Exact (flat) search** compares the query with every vector. **Approximate nearest neighbor (ANN)** indexes visit only a small fraction of vectors and sometimes miss a true neighbor. Their quality is measured as **recall@k against exact search**: the share of the true top k that the index returns.
 
 ## Example
 
-For a passage titled **Expired export links**, store its embedding alongside a record like this.
+For a passage titled **Expired export links**, store the embedding alongside a record like this.
 
 ```text
 id             exports-expiry-v3
+tenant         acme
 document       Export reports
 section        Expired links
 locale         en
 source version 3
+embedding      [0.012, -0.087, ... 768 floats]
 ```
 
-When the user asks “Can I renew an old download link?”, encode their question, search the relevant collection, and request the top five candidates. For each hit, use the ID or source reference to retrieve the current text and cite it. If the article changes, update the stored text and regenerate its vector from the new content.
+A query embeds “Can I renew an old download link?”, filters on `tenant = acme` and `locale = en`, and asks for the top 5. Each hit’s ID fetches the current text for the prompt and the citation. When the article changes, the pipeline **upserts** the same ID with new text and a new vector. When it is deleted, the pipeline deletes the ID, so the vector stops matching.
 
-## Where it shows up
+## Interview answer
 
-Use a vector-capable store when many queries need a repeatable way to search a changing corpus. A small collection can start with exact comparisons. Measure the latency and the quality of candidates before changing the search method. Also plan how records are removed, replaced, or rebuilt when you change the embedding model.
+“A vector database is an ANN index plus the database parts: upserts and deletes by ID, metadata filtering, persistence, sharding and replication. For the index I default to HNSW in RAM, which gets high recall at low latency, and move to IVF-PQ or DiskANN when vectors don’t fit in memory. I size memory as N × dims × 4 bytes plus graph overhead. 10M 768-dim vectors are about 31 GB raw plus about 1.3 GB of HNSW links. Deletes are usually tombstones cleaned up by compaction, and new writes become searchable after a short lag. I shard when the data won’t fit one node and replicate for QPS. If the data already lives in Postgres and is under roughly tens of millions of vectors, I start with pgvector.”
+
+## Under the hood
+
+**Index families.** The ANN index families lesson (lesson 21) covers these in depth. In short:
+
+| Family | Idea | Key knobs |
+| --- | --- | --- |
+| Flat | Compare with every vector; exact | None; cost is N × d per query |
+| IVF | k-means into `nlist` clusters; search only the `nprobe` nearest clusters | `nlist` on the order of √N; `nprobe` trades recall for speed |
+| PQ / quantization | Compress vectors: int8 is 4× smaller, binary 32×, PQ stores m bytes per vector | Compression ratio versus recall; rerank with full vectors |
+| HNSW | Layered proximity graph; greedy descent then beam search | `M` (links per node, often 16), `ef_construction`, `ef_search` |
+| DiskANN | Graph on SSD, compressed vectors in RAM | Fits billions of vectors per node at higher latency |
+
+**Upserts and deletes.** Most engines do not rewrite the index in place. A delete sets a **tombstone**, a flag that hides the record at query time. An update is a delete plus an insert. Lucene-based engines mark deletes in each segment and drop them during segment merges. Graph indexes do the same: the tombstoned node is skipped as a result but may still be traversed. **Compaction** (merge, vacuum or optimize, depending on the engine) rebuilds segments without the dead records. Until it runs, deleted records still use memory and search work. After heavy deletes, graph recall can also drop.
+
+**Freshness lag.** New writes usually land in a small in-memory buffer or segment, which becomes searchable after a refresh or flush. Elasticsearch refreshes every 1 second by default. Many managed stores are eventually consistent, so a read right after a write may miss it. If your product needs read-your-writes, test it explicitly.
+
+**Sharding and replication.** **Sharding** splits vectors across nodes, usually by ID hash. Each query is sent to every shard, each returns its local top k, and a coordinator merges them (scatter-gather). Latency follows the slowest shard. **Replication** copies each shard so more nodes serve reads and a node can fail. Shard for size, replicate for throughput and availability.
+
+**Memory sizing.**
+
+```text
+raw vectors  = N × d × b
+HNSW links   ≈ N × 2M × 4 B        (layer 0 keeps up to 2M neighbor IDs of 4 bytes)
+total        ≈ (raw + links + metadata) × replicas
+```
+
+- `N` vectors, `d` dimensions, `b` bytes per value (4 for float32), `M` HNSW links per node.
+- Example: 10M × 768 × 4 B = 30.7 GB raw, plus 10M × 32 × 4 B = 1.3 GB links, about 32 GB per replica before metadata.
+
+**Namespaces and multi-tenancy.** A **namespace** (or partition, or tenant shard) is a slice of a collection that queries are restricted to. Options, from most to least isolated: a collection per tenant, a namespace or partition per tenant, or one shared collection with a tenant ID filter. Per-collection isolation is strongest but adds overhead per tenant. A shared collection is cheapest but relies on every query carrying the filter. The metadata filtering lesson covers filter mechanics.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Raw float32 size | 4 bytes × dims: 3 KB per 768-dim vector, 6 KB per 1536-dim |
+| 10M × 768 float32 | ≈ 31 GB raw; ≈ 32 GB with HNSW (M = 16) links |
+| Compression | float16 2×, int8 4×, binary 32×; PQ with m = 96 on 768 dims is 3,072 → 96 bytes (32×) |
+| HNSW defaults (common) | M = 16, ef_construction = 64–200, ef_search ≥ k |
+| IVF rule of thumb | nlist ≈ √N to a few × √N; start nprobe at a few percent of nlist |
+| Elasticsearch refresh interval | 1 second by default |
+| pgvector comfort zone | Up to roughly tens of millions of vectors if the index fits in RAM; measure your own |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Managed vector DB (Pinecone, Qdrant Cloud, others) | No ops, autoscaling, built-in namespaces | Per-vector and per-query cost, data in another system, vendor limits | Small team, fast start, spiky load |
+| Self-hosted vector DB (Qdrant, Milvus, Weaviate) | Control over index, quantization, cost at scale | You run upgrades, backups, sharding, compaction | Large scale, strict data residency |
+| pgvector | Same transactions, joins and permissions as your data; one system | Fewer index options; heavy vector load competes with OLTP | Data already in Postgres, up to tens of millions of vectors |
+| Search engine with vectors (Elasticsearch, OpenSearch) | BM25 and vectors in one place | Heavier JVM memory, vector features lag specialists | You already run it for keyword search |
+| In-process library (FAISS, hnswlib) | Fastest, no network | No persistence, updates or filters out of the box | Batch jobs, static corpora, prototypes |
+
+## Failure modes
+
+- **Deleted content still retrieved.** The source page was removed but ingestion never sent the delete. Track every vector by source ID and propagate deletes, not only inserts.
+- **Latency creeps up after bulk deletes.** Tombstones pile up and searches walk dead records. Trigger compaction or rebuild, and schedule it after large deletes.
+- **Just-written document not found.** The write is still inside the refresh or flush window. Document the freshness lag and test read-after-write.
+- **p99 spikes after sharding.** One hot or slow shard holds up every scatter-gather query. Monitor per-shard latency and rebalance.
+- **Out of memory after an index switch.** Graph overhead or a second index during migration was not budgeted. Size for raw + links + metadata, times replicas, plus migration headroom.
+- **Cross-tenant leak.** A code path forgot the tenant filter in a shared collection. Enforce the tenant in a namespace or a server-side filter, not only in application code.
+
+## Likely follow-ups
+
+**How does a delete actually work?** Usually it sets a tombstone that hides the record at query time. The space and the graph links stay until compaction rebuilds the segment. So deletes are cheap to issue, but heavy deletes cost latency and recall until compaction runs.
+
+**How do you shard a vector index, and what does a query cost?** Hash IDs across shards so each holds a similar share. A query goes to all shards, each returns its local top k, and a coordinator merges them. More shards add parallelism but also fan-out overhead, and the slowest shard sets latency.
+
+**How much memory for 100M 768-dim vectors?** Raw float32 is 100M × 768 × 4 B ≈ 307 GB, plus about 13 GB of HNSW links, so it does not fit one typical node. Options: shard across nodes, quantize to int8 (about 77 GB raw), or use DiskANN or IVF-PQ with full vectors on disk.
+
+**When is pgvector enough?** When the data and permissions already live in Postgres, the vector count is in the low tens of millions or less, and the index fits in RAM. You get transactions, joins and one system to operate. Move to a dedicated store when vector load hurts OLTP or you need features like built-in quantization or very large scale.
+
+## Common wrong answers
+
+- “The vector DB makes retrieval accurate.” It finds nearest neighbors. Relevance comes from the embedding model, chunking and filters.
+- “Delete removes the vector immediately.” Usually it writes a tombstone. Space and some search cost remain until compaction.
+- “Replication lets me store more vectors.” Replicas copy data. Sharding splits it.
+- “ANN returns the exact top k.” It trades recall for speed. Measure recall@k against a flat search.
 
 ## Takeaway
 
-The database retrieves nearby candidates. Your embedding model, source data, and search settings determine whether those candidates are useful.
+A vector database is an ANN index plus lifecycle: upserts, tombstoned deletes and compaction, freshness lag, sharding, replication and tenants. Size it with N × d × bytes and pick managed, self-hosted or pgvector by where your data and team already are.
 
 ## Further reading
 
-- [Qdrant quickstart](https://qdrant.tech/documentation/quickstart/)
+- [Faiss: index types and guidelines](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes)
+- [Qdrant documentation](https://qdrant.tech/documentation/)

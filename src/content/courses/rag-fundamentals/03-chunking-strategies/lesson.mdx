@@ -1,33 +1,115 @@
 import { RagChunkingLab } from "@/components/widgets/RagChunkingLab";
 
+Chunking decides what a single retrievable unit of text is. It is the most common RAG interview question, and the one candidates most often answer without numbers. Come in with a starting size, an overlap, a reason, and a way to tune both.
+
 ## A passage that drops the important exception
 
-The help center has an export article with separate paragraphs for supported plans and expired links. One paragraph reads “Only workspace admins can generate a new link.” The next sentence says “Existing links expire after 24 hours.” If a split removes the surrounding section, a search result might give the time limit without saying who can act.
+An export article says “Only workspace admins can renew links.” The next sentence says “Existing links expire after 24 hours.” If a split lands between them, a search for “who can renew an expired link?” returns the time limit without saying who can act. The answer model then answers half the question with full confidence.
 
 ## What it means
 
-A **chunk** is a piece of source text you index and retrieve. Small chunks can target a specific question and leave room for more evidence in the prompt. Large chunks preserve surrounding explanations, conditions, and examples, but can pack unrelated topics together.
+A **chunk** is a piece of source text that you embed, index and retrieve as one unit. Chunk size sets a trade-off. Small chunks give sharp, specific vectors and leave room for more evidence in the prompt. Large chunks keep conditions, definitions and examples together, but one vector must then summarize several topics, which blurs it.
 
-A fixed-size splitter works by length and is easy to apply consistently. An overlapping split repeats a little text across adjacent chunks, which can preserve an idea near a boundary. A structure-aware split follows meaningful boundaries such as paragraphs, headings, or sections and can still split sections that exceed a safe length.
+**Overlap** repeats the last part of one chunk at the start of the next, so a fact near a boundary appears whole in at least one chunk. Sizes are measured in **tokens** of the embedding model’s tokenizer, not characters or words, because the embedder’s limit is in tokens.
 
 ## Example
 
-An export guide has a section called **Expired links** with two facts about who can renew links and when they expire. It also has a separate section called **Delivery** about where downloads arrive.
+The export guide has three short sections: **Delivery**, **Expired links** (who can renew, when links expire) and **Large exports**. The lab below splits the same text three ways.
 
-If you index one paragraph per chunk and carry its heading along, a search for “Who can renew a link after it expires?” can return the complete expired-link section. If a fixed split lands between the condition and the action, the answer model may need both chunks. An overlap can bridge some splits and may repeat evidence in the results.
+- **Fixed 12 words** cuts every 12 words with no overlap.
+- **12 words with overlap** uses 12-word windows that start every 4 words, so neighbors share 8 words (67% overlap, far more than you would use in production).
+- **By section** follows the headings.
 
-Try the different splits below. Look for a chunk that answers both parts of the expired-link question and watch how often the same words appear twice.
+Look for one chunk that answers both “who can renew” and “when do links expire.” The section split keeps them together. The fixed split can separate them. The overlap split recovers them but repeats the same words across several chunks.
 
 <RagChunkingLab />
 
-## Where it shows up
+## Interview answer
 
-Choose chunk boundaries when ingesting manuals, transcripts, support articles, and policies. Inspect a few actual chunks and check them against both single-fact and exception-heavy questions. Carry a stable source reference with each chunk so the answer can cite the original section.
+“I start with recursive, structure-aware splitting at about 512 tokens with 10–15% overlap, and I make sure every chunk fits under the embedder’s max input, or the tail gets truncated. I keep the section heading on every chunk and store a source ID and offsets for citations. Code, tables and transcripts get their own splitters: by function, by table with headers repeated, and by speaker turn or time window. Then I sweep chunk sizes like 256, 512 and 1,024 on a labeled query set and pick by Recall@k and answer quality, not by intuition. If small chunks retrieve well but lack context, I retrieve small and expand to the parent section.”
+
+## Under the hood
+
+**Fixed-size (token) chunking.** Slide a window of `S` tokens with overlap `O`. The step between chunk starts is `S − O`. It is simple and predictable, but it ignores sentence and section boundaries.
+
+```text
+chunks per document ≈ ceil( (T − O) / (S − O) )
+corpus chunks       ≈ total tokens / (S − O)
+index growth from overlap = S / (S − O)
+```
+
+- `T` is document length in tokens, `S` chunk size, `O` overlap.
+- With `S` = 512 and `O` = 64, the step is 448 and the index grows by 512 / 448 ≈ 1.14× compared with no overlap.
+
+**Recursive chunking.** Try the coarsest separator first (blank line between paragraphs), then line breaks, then sentences, then words, until each piece fits under `S`. LangChain’s `RecursiveCharacterTextSplitter` is the common reference. It keeps paragraphs whole whenever they fit.
+
+**Structure-aware chunking.** Split on the document’s own structure: Markdown or HTML headings, PDF layout blocks, code syntax (functions and classes). Prepend the heading path, such as “Exports › Expired links,” to each chunk so it makes sense on its own. This needs a good parser (see the document parsing lesson).
+
+**Semantic chunking.** Embed each sentence, compute similarity between neighbors, and cut where it drops below a threshold (often a percentile of all gaps). It costs one embedding per sentence at ingest. Published comparisons have not found it consistently better than well-tuned fixed or recursive splitting, so treat it as a candidate to test, not a default.
+
+**Late chunking.** Run a long-context embedding model over the whole document first, then mean-pool the token embeddings inside each chunk’s span. Each chunk vector is computed with attention over the full document, so a chunk that says “it expires after 24 hours” still carries what “it” refers to. It needs a long-context embedder and does not change what text you store. The contextual retrieval lesson covers a different fix for the same problem: prepending an LLM-written summary to each chunk.
+
+**Per document type.**
+- **Code:** split by function or class using the syntax tree. Keep the signature and docstring together.
+- **Tables:** never cut mid-row. Keep small tables whole, and repeat the header row on every chunk of a large table, or turn each row into a “column: value” sentence.
+- **Transcripts:** split by speaker turn or a time window, such as 1–2 minutes, and keep speaker names and timestamps.
+- **FAQs:** one question and its answer per chunk.
+
+## Numbers to know
+
+| Rule of thumb | Value |
+| --- | --- |
+| Common starting chunk size | 256–512 tokens |
+| Common overlap | 10–20% of chunk size, for example 50–100 tokens on 512 |
+| Hard ceiling | The embedder’s max input: often 512 tokens for open models, 8,191 for OpenAI `text-embedding-3` |
+| English tokens per word | About 1.3 (about 4 characters per token) |
+| Prompt budget | top-k × chunk size: 5 × 512 = 2,560 tokens of evidence |
+| Size sweep | At least 3 sizes, for example 256 / 512 / 1,024, on a few hundred labeled queries |
+
+Worked estimate: a 100M-token corpus with 512-token chunks and 64 tokens of overlap has a step of 448, giving about 100,000,000 / 448 ≈ 223,000 chunks.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Small chunks (128–256 tokens) | Precise vectors, more distinct hits in the prompt | Lose surrounding conditions; more vectors to store | Short factual lookups, FAQs |
+| Large chunks (1,024+ tokens) | Keep context and exceptions together | Blurry vectors, fewer hits per prompt, may exceed embedder limit | Long-form reasoning, narrative text |
+| Fixed token windows | Simple, predictable, fast | Cut sentences, tables and code mid-unit | Baseline, unstructured text |
+| Recursive / structure-aware | Respects paragraphs and headings | Needs clean parsing; uneven sizes | Most documentation and policies |
+| Semantic | Cuts at topic shifts | Embedding cost at ingest; gains not consistent | Long unstructured text without headings |
+| Late chunking | Chunk vectors see document context | Needs long-context embedder | Pronoun-heavy text, references across chunks |
+| Small-to-big (parent-child) | Precise match, full context to the LLM | Extra parent store and lookup | Small chunks retrieve well but answers lack context |
+
+## Failure modes
+
+- **Truncated chunks.** Chunks longer than the embedder’s input lose their tail silently. Log token counts at ingest and alert on any chunk over the limit.
+- **Exception split from its rule.** Answers are confident and half right. Inspect failing queries’ retrieved chunks, then keep paragraphs and their headings together.
+- **Near-duplicate hits.** Heavy overlap fills the top 5 with three copies of the same passage. Reduce overlap or deduplicate hits by overlapping offsets.
+- **Headerless table rows.** A row like “Pro | 30 days | Yes” retrieves with no column names. Repeat headers or serialize rows.
+- **Orphan chunks.** A chunk says “this setting” with no subject. Prepend the heading path, or use late chunking or contextual retrieval.
+
+## Likely follow-ups
+
+**How do you pick the chunk size?** Build a labeled set of a few hundred real queries with their relevant passages. Index the corpus at several sizes, keeping everything else fixed, and measure Recall@k and end-to-end answer quality. Choose the smallest size that keeps recall, because smaller chunks leave more room in the prompt.
+
+**Why overlap at all, and why not 50%?** Overlap makes sure a fact near a boundary appears whole in at least one chunk. Past about 20% you mostly pay for a bigger index and duplicate hits. Structure-aware splitting reduces the need for overlap, because cuts already fall at paragraph ends.
+
+**What is late chunking?** Embed the whole document with a long-context model, then pool token vectors per chunk span. Chunk vectors then carry document context, such as what a pronoun refers to. The stored text is unchanged.
+
+**Does one chunk size fit all document types?** No. Code splits by function, tables by row with headers, transcripts by speaker turn. Route each document type to its own splitter and evaluate each group separately.
+
+## Common wrong answers
+
+- “Use 1,000 characters.” Embedders count tokens, and the limit is in tokens. Give sizes in tokens and check them against the model’s max input.
+- “Bigger chunks are safer because they have more context.” One vector must then represent several topics, so it matches none of them well. Fewer chunks also fit in the prompt.
+- “Semantic chunking is always best.” It costs more at ingest, and gains are not consistent. Test it against recursive splitting.
+- “Chunk size is set once.” It is a tuned parameter. Re-sweep when the corpus, embedder or query mix changes.
 
 ## Takeaway
 
-Ask whether a retrieved passage makes sense on its own and whether it keeps the conditions that change the answer.
+Start at about 512 tokens with 10–20% overlap, split on structure, keep every chunk under the embedder limit, then let a size sweep on labeled queries make the final call.
 
 ## Further reading
 
+- [Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models (Günther et al., 2024)](https://arxiv.org/abs/2409.04701)
 - [Pinecone chunking guide](https://www.pinecone.io/learn/chunking-strategies/)
