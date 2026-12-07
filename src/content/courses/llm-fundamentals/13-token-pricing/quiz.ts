@@ -1,0 +1,90 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-token-pricing-estimate-the-daily-workload",
+    lectures: [13],
+    tags: ["token-pricing"],
+    type: "number",
+    prompt: "You expect 2,000 requests per day. Each uses 1,000 uncached input tokens and 250 output tokens. Rates are $2 per million input tokens and $8 per million output tokens. Estimate the daily model token charge.",
+    answer: 8,
+    unit: "US dollars",
+    explanation: "Daily input is 2 million tokens and costs $4. Daily output is 500,000 tokens and also costs $4. The total is $8.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-token-pricing-choose-the-right-meters",
+    lectures: [13],
+    tags: ["token-pricing"],
+    type: "multiple",
+    prompt: "Support traffic is steady, but model charges rose after a release. Which metrics would help you distinguish longer prompts from longer replies?",
+    answers: [
+      "Average input tokens per request, with cached and uncached usage separated",
+      "Average output tokens per request",
+    ],
+    options: [
+      "Total sign-ups since launch",
+      "Average output tokens per request",
+      "Average input tokens per request, with cached and uncached usage separated",
+      "The model’s advertised context window alone",
+    ],
+    explanation: "Both token categories can drive cost at different rates. Their reported usage lets you see which part grew.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-token-pricing-4",
+    lectures: [13],
+    tags: ["token-pricing"],
+    type: "scenario",
+    prompt: "Your usage report shows 2,000 input tokens, of which 1,500 are cached, plus 500 output tokens. Hypothetical rates per million are $2 uncached, $0.50 cached, and $8 output.",
+    fields: [
+      {
+        label: "How many tokens should be charged at the uncached rate?",
+        options: [
+          "1,500",
+          "2,000",
+          "500",
+        ],
+        answer: "500",
+      },
+      {
+        label: "What is the total request cost?",
+        options: [
+          "$0.00875",
+          "$0.00575",
+          "$0.00400",
+        ],
+        answer: "$0.00575",
+      },
+    ],
+    explanation: "The three charges are $0.001 for uncached input, $0.00075 for cached input, and $0.004 for output.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-token-pricing-find-the-better-cost-cut",
+    lectures: [13],
+    tags: ["token-pricing"],
+    type: "mcq",
+    prompt: "A request is priced at $2 per million input tokens and $8 per million output tokens. Two equally good changes each remove 200 tokens per request. Which saves more under these rates?",
+    answer: "Removing 200 output tokens",
+    options: [
+      "Removing 200 output tokens",
+      "Removing 200 input tokens",
+      "The savings are identical because the token count changes by the same amount",
+      "The savings depend only on the maximum context window",
+    ],
+    explanation: "Each output token costs four times as much in this example. Removing the same count of output tokens saves four times as much.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-token-pricing-estimate-a-decimal-charge",
+    lectures: [13],
+    tags: ["token-pricing"],
+    type: "number",
+    prompt: "A request uses 800 output tokens at $15 per million output tokens. Calculate the output portion of its charge in dollars.",
+    answer: 0.012,
+    unit: "US dollars",
+    explanation: "Divide 800 by 1,000,000 and multiply by $15. The result is $0.012, or 1.2 cents.",
+    lessonAnchor: "what-it-means",
+  },
+];

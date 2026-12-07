@@ -1,0 +1,35 @@
+## Turn a follow-up into a searchable question
+
+The customer first asks about expired export links. After reading the answer they ask, “Can a member do that too?” A search engine sees the phrase “do that” and has little idea what to find. The conversation contains the missing reference.
+
+## What it means
+
+**Query rewriting** turns the user’s wording into another search query. It can resolve a reference from the conversation, shorten an overly long request, or add useful terms already implied by the question. The goal is to improve retrieval while keeping the original intent.
+
+A rewrite can help keyword search by introducing terminology used in the documents. It can also help vector search by giving the embedding model a clearer standalone input. Keep the original question so you can check whether the rewrite still captures what the user asked.
+
+## Example
+
+| Input | Text |
+| --- | --- |
+| Earlier turn | “How do I regenerate an expired report export link?” |
+| User follow-up | “Can a member do that too?” |
+| Search rewrite | “Can a workspace member regenerate an expired report export link?” |
+
+The rewrite carries over the action and the object from the earlier turn. A rewrite such as “Admin permissions for creating reports” changes both the role and the task. It might fetch a useful-looking page that can’t answer the actual request.
+
+For specific identifiers, keep the original string. Turning **E-14** into “export error” makes the request less specific.
+
+## Where it shows up
+
+Use rewriting for follow-ups, chatty requests, or clear differences between customer vocabulary and documentation vocabulary. If the question is ambiguous and the conversation gives no way to resolve it, ask for clarification. If you run both original and rewritten searches, compare which relevant passages each finds.
+
+During debugging, log the original and rewritten query. Verify the returned passages against the user’s original goal.
+
+## Takeaway
+
+Rewrite to make the question searchable. Preserve its constraints, identifiers, and meaning.
+
+## Further reading
+
+- [LangGraph agentic RAG tutorial](https://docs.langchain.com/oss/python/langgraph/agentic-rag)

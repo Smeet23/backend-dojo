@@ -1,0 +1,36 @@
+import { LgSelfRagStepper } from "@/components/widgets/LgSelfRagStepper";
+
+## Decide what to do after the first search
+
+A customer asks whether a workspace member can renew a scheduled export. Your first search finds how scheduled exports work. The text never says who can renew a link. A single search-and-answer pipeline would have to stop or try answering with incomplete evidence.
+
+## What it means
+
+In **agentic RAG**, a workflow can choose which retrieval step to run next based on what it finds. It might search a different collection, rewrite the query, or split a question into separate searches. The workflow may use a model to make some decisions within rules set by the application.
+
+A simple starting workflow is **retrieve → check evidence → answer or search again**. Define what counts as enough evidence, a limit on retries, and what to say when the workflow reaches the limit. Use the result of each step to decide what comes next.
+
+## Example
+
+1. Search the help center for scheduled exports.
+2. Check the results for link renewal permissions. The first search gives the feature overview only.
+3. Search again for “scheduled export link renewal member permissions.”
+4. If the permissions guide is found, answer from it with a citation. If the evidence is still insufficient at the retry limit, explain what could not be verified.
+
+The second query focuses on the missing fact. Searching repeatedly with the same wording can spend time and tokens without improving the result.
+
+In the stepper, choose a question with missing or weak evidence. Follow the decisions the workflow makes before returning an answer.
+
+<LgSelfRagStepper />
+
+## Where it shows up
+
+Test a conditional flow when difficult questions regularly need another lookup or a different source. Compare it with a simpler one-search baseline on the same queries. Look at successful answers, tool calls, latency, and how often the workflow reaches its limit. Give each search tool permission to access only the appropriate corpus.
+
+## Takeaway
+
+Use another retrieval step when it can resolve a specific evidence gap. Stop when the evidence is sufficient or the budget is spent.
+
+## Further reading
+
+- [LangGraph agentic RAG tutorial](https://docs.langchain.com/oss/python/langgraph/agentic-rag)

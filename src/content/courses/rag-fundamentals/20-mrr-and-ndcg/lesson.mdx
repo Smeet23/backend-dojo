@@ -1,0 +1,33 @@
+## Score which useful result appears first
+
+Two retrievers return the same passages. One leads with the exact export policy. The other leads with an overview that is relevant but less useful. If you only count the number of relevant hits, the two systems can look identical.
+
+## What it means
+
+**Reciprocal rank** for one query is 1 divided by the rank of the first result judged relevant. Score it as zero when none is found within the evaluation cutoff. **Mean reciprocal rank**, or **MRR**, averages that result across queries.
+
+**Normalized discounted cumulative gain**, or **nDCG**, uses graded relevance and gives more weight to early positions. Compute the discounted gains of the returned results, then divide by the gain of the ideal ranking for that query at the same cutoff. A simple version uses the relevance grade as its gain and divides each gain by log base 2 of rank plus one. Some libraries use other gain conventions. Keep the convention and judged set fixed when comparing runs.
+
+## Example
+
+The exact policy has grade 3 and an overview has grade 1. Treat both as relevant for reciprocal rank. Each ranking starts with a relevant result and has reciprocal rank 1.
+
+| Top two results | Discounted gain at 2 | nDCG@2 |
+| --- | ---: | ---: |
+| Exact policy, then overview | 3 + 1 × 0.63 = 3.63 | 1.00 |
+| Overview, then exact policy | 1 + 3 × 0.63 = 2.89 | About 0.80 |
+
+The ideal list places the exact policy first. Its gain, 3.63, is the denominator for both examples. The second-position discount is approximately 0.63.
+
+## Where it shows up
+
+Use MRR when getting the first good result near the top matters, such as looking up an error code. Use nDCG when several results are useful to different degrees and their order matters. Pair either with a coverage measure if important passages can be missing entirely.
+
+## Takeaway
+
+MRR measures how early the first relevant hit appears. nDCG rewards putting the strongest evidence near the top.
+
+## Further reading
+
+- [Sentence Transformers retrieval evaluator](https://sbert.net/docs/package_reference/sentence_transformer/evaluation.html#informationretrievalevaluator)
+- [BEIR metric reference](https://github.com/beir-cellar/beir/wiki/Metrics-available)

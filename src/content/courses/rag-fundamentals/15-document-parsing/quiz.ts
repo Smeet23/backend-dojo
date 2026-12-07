@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-document-parsing-diagnose-a-swapped-column",
+    lectures: [15],
+    tags: ["document-parsing"],
+    type: "mcq",
+    prompt: "The PDF pairs Basic with 2 seats and Plus with 10 seats. The extracted passage pairs Basic with 10. Search returns that extracted passage, and the answer repeats it. Which layer introduced the error?",
+    options: [
+      "The ranking order of the retrieved pages",
+      "The answer’s citation format",
+      "Document parsing or extraction",
+      "The maximum number of returned chunks",
+    ],
+    answer: "Document parsing or extraction",
+    explanation: "The value was already wrong before search. Fix the extracted representation and reindex it.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-document-parsing-verify-the-extraction",
+    lectures: [15],
+    tags: ["document-parsing"],
+    type: "multiple",
+    prompt: "Which checks would you run on a sample of multi-column PDF pages?",
+    options: [
+      "Check whether values stay attached to the right table labels",
+      "Judge the parse by how smoothly the answer reads without viewing the source",
+      "Confirm sentences follow the intended reading order",
+      "Use file size alone as the quality metric",
+      "Check heading and page metadata against the original",
+    ],
+    answers: [
+      "Confirm sentences follow the intended reading order",
+      "Check whether values stay attached to the right table labels",
+      "Check heading and page metadata against the original",
+    ],
+    explanation: "Read the source beside the extraction. Layout problems can look plausible in an answer.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-document-parsing-recover-a-scanned-page",
+    lectures: [15],
+    tags: ["document-parsing"],
+    type: "scenario",
+    prompt: "A policy PDF consists of scanned pages. The extraction returns blank text even though the policy is visible when opened.",
+    fields: [
+      {
+        label: "What would you try?",
+        options: [
+          "Change the reranker’s candidate count",
+          "Use a larger context window with the same blank chunks",
+          "Use OCR on the scanned pages",
+        ],
+        answer: "Use OCR on the scanned pages",
+      },
+      {
+        label: "What should be verified afterward?",
+        options: [
+          "Trust the first generated answer as proof that all numbers are correct",
+          "Check only that OCR produced a longer file",
+          "Compare the recognized text and important numbers with the scan",
+        ],
+        answer: "Compare the recognized text and important numbers with the scan",
+      },
+    ],
+    explanation: "OCR turns the page image into text. Check its content before storing it as evidence.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-document-parsing-go-from-pdf-to-index",
+    lectures: [15],
+    tags: ["document-parsing"],
+    type: "order",
+    prompt: "Arrange an ingestion check for a PDF with an important rate table.",
+    steps: [
+      "Extract the text and table structure",
+      "Verify row labels and values against the source",
+      "Make chunks with page or section references",
+      "Index the verified passages for search",
+    ],
+    explanation: "The earlier structure check prevents table errors from propagating into a searchable corpus.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-document-parsing-keep-the-footnote",
+    lectures: [15],
+    tags: ["document-parsing"],
+    type: "mcq",
+    prompt: "A policy number has a footnote that restricts it to monthly plans. The extractor keeps the number and drops the footnote. Which change protects answer quality?",
+    options: [
+      "Increase the top-k count while the footnote is missing everywhere",
+      "Return the number only if the cosine score is high",
+      "Raise output length so the model can infer the missing restriction",
+      "Preserve the footnote with the rule it qualifies and check the extracted passage",
+    ],
+    answer: "Preserve the footnote with the rule it qualifies and check the extracted passage",
+    explanation: "The restriction has to be available as evidence. Preserve its relationship to the number during extraction.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

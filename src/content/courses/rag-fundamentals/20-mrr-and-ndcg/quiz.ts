@@ -1,0 +1,92 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-mrr-and-ndcg-calculate-mrr-with-a-miss",
+    lectures: [20],
+    tags: ["mrr-and-ndcg"],
+    type: "number",
+    prompt: "For three queries, the first relevant result is at rank 1, at rank 4, and missing from the cutoff. Calculate MRR as a decimal rounded to two places.",
+    answer: 0.42,
+    unit: "decimal units",
+    explanation: "The reciprocal ranks are 1, 0.25, and 0. Their mean is 1.25 ÷ 3, about 0.42.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-mrr-and-ndcg-spot-a-difference-mrr-misses",
+    lectures: [20],
+    tags: ["mrr-and-ndcg"],
+    type: "mcq",
+    prompt: "Two engines place a relevant passage first. One starts with an exact policy of grade 3, and the other with a broad overview of grade 1. Both return the same passages. Which measure distinguishes that ranking difference?",
+    options: [
+      "nDCG using the graded relevance judgments",
+      "Reciprocal rank with both passages labeled relevant",
+      "The total number of returned passages",
+      "Recall at a cutoff that includes both passages",
+    ],
+    answer: "nDCG using the graded relevance judgments",
+    explanation: "Reciprocal rank sees a relevant result first in both. nDCG gives more credit to placing the higher-grade result at the top.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-mrr-and-ndcg-pick-a-metric-for-two-tasks",
+    lectures: [20],
+    tags: ["mrr-and-ndcg"],
+    type: "scenario",
+    prompt: "One feature looks up the single best reference for an exact error code. Another presents a ranked list of related policies with several degrees of usefulness.",
+    fields: [
+      {
+        label: "What metric fits the first-hit goal?",
+        options: [
+          "Total number of documents",
+          "MRR",
+          "Mean response length",
+        ],
+        answer: "MRR",
+      },
+      {
+        label: "What metric fits graded ordering?",
+        options: [
+          "Recall alone at a cutoff containing all the same results",
+          "nDCG",
+          "The first raw cosine score averaged across questions",
+        ],
+        answer: "nDCG",
+      },
+    ],
+    explanation: "MRR tracks how quickly the first relevant result appears. nDCG is suited to graded positions in the ranking.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-mrr-and-ndcg-normalize-discounted-gain",
+    lectures: [20],
+    tags: ["mrr-and-ndcg"],
+    type: "number",
+    prompt: "A ranking’s discounted gain is 2.89. The ideal ranking’s gain under the same cutoff is 3.63. Calculate nDCG rounded to two decimal places.",
+    answer: 0.8,
+    unit: "decimal units",
+    explanation: "Divide the observed gain by the ideal gain. 2.89 ÷ 3.63 is about 0.80.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-mrr-and-ndcg-keep-ranking-settings-comparable",
+    lectures: [20],
+    tags: ["mrr-and-ndcg"],
+    type: "multiple",
+    prompt: "Which choices should stay fixed when you compare two nDCG runs?",
+    options: [
+      "The relevance judgments and grading convention",
+      "The wording of an unrelated generation prompt as the sole requirement",
+      "The cutoff k",
+      "The ordering of each retriever’s results",
+      "The way ideal gain is computed for the judged set",
+    ],
+    answers: [
+      "The relevance judgments and grading convention",
+      "The cutoff k",
+      "The way ideal gain is computed for the judged set",
+    ],
+    explanation: "The ranking can change. The grades, cutoff, and ideal comparison should stay consistent across runs.",
+    lessonAnchor: "what-it-means",
+  },
+];

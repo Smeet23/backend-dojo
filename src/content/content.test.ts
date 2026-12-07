@@ -102,6 +102,17 @@ for (const courseId of courseIds) {
               expect(q.options).toContain(q.answer);
               expect(new Set(q.options).size).toBe(q.options.length);
             }
+            if (q.type === "multiple") {
+              expect(q.answers.length).toBeGreaterThanOrEqual(2);
+              expect(q.options.length).toBeGreaterThan(q.answers.length);
+              expect(new Set(q.answers).size).toBe(q.answers.length);
+              expect(new Set(q.options).size).toBe(q.options.length);
+              for (const answer of q.answers) expect(q.options).toContain(answer);
+            }
+            if (q.type === "number") {
+              expect(Number.isFinite(q.answer)).toBe(true);
+              expect(q.unit.trim().length).toBeGreaterThan(0);
+            }
             if (q.type === "order") {
               expect(q.steps.length).toBeGreaterThanOrEqual(3);
               expect(new Set(q.steps).size).toBe(q.steps.length);

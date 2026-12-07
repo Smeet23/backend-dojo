@@ -1,0 +1,31 @@
+## Make a calculation easy to check
+
+A shop assistant needs to quote a total for three replacement parts plus shipping. A bare answer gives the customer a number. An answer with the item subtotal and the shipping charge gives the customer a way to check where the number came from.
+
+## What it means
+
+**Chain of thought** refers to intermediate reasoning steps used to reach an answer. Early studies prompted models with examples that included those steps and found improvements on some tasks. The size of the benefit varies with the model and problem.
+
+There are two things you may want from an assistant. You want it to solve the problem correctly, and you may want a short explanation you can verify. A visible calculation can help with the second goal. Some reasoning models perform internal steps and return a final answer or a summary, depending on the interface.
+
+## Example
+
+A customer wants three brackets at **$12** each, with **$5** shipping. A useful response can show these figures.
+
+1. Parts cost **3 × $12 = $36**.
+2. Shipping adds **$5**.
+3. The order total is **$41**.
+
+Now imagine the explanation is fluent but uses **$15** per bracket. The arithmetic may be correct for the wrong input. A reviewer checks both the quantities that went into the calculation and the arithmetic that followed.
+
+## Where it shows up
+
+Ask for concise, checkable work when evaluating estimates, tracing how a dependency was chosen, or explaining a recommendation. Request the specific evidence the user can verify, such as a calculation, a test result, or a cited passage. Use code or a calculator when the system needs a reliable exact total. The model can explain the result using the values the application computed.
+
+## Takeaway
+
+A clear explanation makes verification easier. Check whether the explanation uses the right inputs and whether each important step holds up.
+
+## Further reading
+
+- [Wei et al. paper](https://arxiv.org/abs/2201.11903)

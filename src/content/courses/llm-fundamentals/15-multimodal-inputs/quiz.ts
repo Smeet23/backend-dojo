@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-multimodal-inputs-start-with-trusted-data",
+    lectures: [15],
+    tags: ["multimodal-inputs"],
+    type: "mcq",
+    prompt: "A screenshot of your own export dashboard is blurry. Your authenticated API already returns the exact status and error code for that export. Which input is best for troubleshooting the precise code?",
+    answer: "Use the trusted structured API result",
+    options: [
+      "Include unrelated screenshots so the model can average them",
+      "Use the trusted structured API result",
+      "Upload the blurry screenshot and use its guessed code",
+      "Use the title of the screenshot file as the code",
+    ],
+    explanation: "Use an authoritative structured value when it is available. Image reading helps when the evidence exists only in the image.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-multimodal-inputs-improve-the-visual-request",
+    lectures: [15],
+    tags: ["multimodal-inputs"],
+    type: "multiple",
+    prompt: "A customer sends a clear error screenshot with unrelated chat in another panel. You only need the export code. Which changes would help focus the request?",
+    answers: [
+      "Crop to the readable error area",
+      "Ask for the exact code and have the model flag uncertain characters",
+      "Keep the nearby label showing that the number is an export error code",
+    ],
+    options: [
+      "Ask for a broad summary of every panel instead of identifying the code",
+      "Shrink the image until the code is harder to read",
+      "Crop to the readable error area",
+      "Keep the nearby label showing that the number is an export error code",
+      "Ask for the exact code and have the model flag uncertain characters",
+    ],
+    explanation: "Choose the image region that carries the evidence and define the observation you need.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-multimodal-inputs-use-an-extracted-code",
+    lectures: [15],
+    tags: ["multimodal-inputs"],
+    type: "order",
+    prompt: "Assume you have a readable screenshot and are using an image-capable model. Trace the workflow before sending the customer a troubleshooting guide.",
+    steps: [
+      "Send the relevant image and ask for the exact error code",
+      "Receive the extracted code or an uncertainty report",
+      "Verify the code against the known list or ask for confirmation if unclear",
+      "Use the confirmed code to select the troubleshooting guide",
+    ],
+    explanation: "Extraction gives you a candidate. Verify it because a single wrong character can send the user down the wrong path.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-multimodal-inputs-4",
+    lectures: [15],
+    tags: ["multimodal-inputs"],
+    type: "scenario",
+    prompt: "A customer sends a blurry screenshot of an export error. Acting on a guessed error code would take them through the wrong troubleshooting flow.",
+    fields: [
+      {
+        label: "What should the app provide to an image-capable model?",
+        options: [
+          "The screenshot and a precise question about the error code",
+          "The file name and an instruction to guess the cause",
+          "A word count of the text in the customer’s message",
+        ],
+        answer: "The screenshot and a precise question about the error code",
+      },
+      {
+        label: "How should it handle an unclear digit?",
+        options: [
+          "Pick the most common code and continue",
+          "Ask the model to repeat the same digits confidently",
+          "Request a clearer crop or ask the customer to paste the code",
+        ],
+        answer: "Request a clearer crop or ask the customer to paste the code",
+      },
+    ],
+    explanation: "The screenshot provides the evidence. A precise prompt narrows the task, and a better input helps resolve ambiguous details.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-multimodal-inputs-check-media-capabilities",
+    lectures: [15],
+    tags: ["multimodal-inputs"],
+    type: "mcq",
+    prompt: "Your existing model accepts screenshots. The next feature needs to use the audio from a recorded support call. What should you verify first?",
+    answer: "Whether the chosen model and API accept audio or the app needs a transcript first",
+    options: [
+      "Whether the audio filename contains the name of the caller",
+      "Whether the chosen model and API accept audio or the app needs a transcript first",
+      "Whether image token pricing is lower than text pricing",
+      "Whether the chat window can display a waveform",
+    ],
+    explanation: "Support for one media type does not establish support for another. Check the input interface and plan a transcription step if needed.",
+    lessonAnchor: "what-it-means",
+  },
+];

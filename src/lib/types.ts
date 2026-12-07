@@ -32,21 +32,35 @@ export type OrderQuestion = QuestionBase & {
   steps: string[];
 };
 
-export type Question = ScenarioQuestion | McqQuestion | OrderQuestion;
+export type MultipleQuestion = QuestionBase & {
+  type: "multiple";
+  options: string[];
+  answers: string[];
+};
+
+export type NumberQuestion = QuestionBase & {
+  type: "number";
+  answer: number;
+  unit: string;
+};
+
+export type Question = ScenarioQuestion | McqQuestion | OrderQuestion | MultipleQuestion | NumberQuestion;
 
 /** What the learner submitted, per question type. */
 export type Response =
   | { type: "scenario"; values: string[] }
   | { type: "mcq"; value: string }
-  | { type: "order"; sequence: string[] };
+  | { type: "order"; sequence: string[] }
+  | { type: "multiple"; values: string[] }
+  | { type: "number"; value: string };
 
 export type Lecture = {
   id: number;
   slug: string;
   title: string;
   summary: string;
-  /** Source video; null when the lesson was written from the topic alone (e.g. members-only video). */
-  videoUrl: string | null;
+  /** Source video, null for an unavailable video, or omitted for standalone lessons. */
+  videoUrl?: string | null;
   /** True when the lesson was written from the topic even though a video exists (it's linked as related). */
   writtenFromTopic?: boolean;
   minutes: number;
@@ -58,11 +72,14 @@ export type Course = {
   id: string;
   title: string;
   summary: string;
-  /** Creator of the source playlist. */
-  author: string;
-  playlistUrl: string;
-  /** What the source is; defaults to "playlist". */
-  sourceKind?: "playlist" | "course";
   /** Built from non-public material, so its pages need the passcode. */
   private?: boolean;
-};
+} & (
+  | {
+      /** Creator of the source playlist or course. */
+      author: string;
+      playlistUrl: string;
+      sourceKind?: "playlist" | "course";
+    }
+  | { author?: never; playlistUrl?: never; sourceKind?: never }
+);

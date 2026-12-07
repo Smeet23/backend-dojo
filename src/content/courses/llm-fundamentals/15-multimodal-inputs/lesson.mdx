@@ -1,0 +1,29 @@
+## Troubleshooting from a screenshot
+
+A customer says “Export is broken” and attaches a screenshot. The screenshot shows an error code and which plan they are on. Those details would be hard to recover from the text alone. A model with image input can examine the screenshot and answer a question about it.
+
+## What it means
+
+A **multimodal** model accepts more than one kind of input, such as text and images. Other models or interfaces may accept audio or video. The application sends the supported media with a task in text or another supported form. The text can tell the model what to inspect and how to report it.
+
+There are two decisions to make when sending an image. Choose a model and interface that support image input, then choose which image or crop provides readable evidence. An image may contain useful details as well as unrelated material.
+
+## Example
+
+Send the screenshot and ask “Read the error code next to the Export button. If a character is unclear, mark it as unclear.” A reply might identify **E-14**. Your app can look up that code in a known list and fetch the corresponding troubleshooting steps.
+
+Suppose the screenshot is compressed and the dash and final digit are blurry. The app can ask for a clearer crop or have the customer paste the code. That is a better input for looking up an exact match.
+
+## Where it shows up
+
+Use multimodal input for chart questions, receipt extraction, or troubleshooting with screenshots. Ask for a specific observation and verify values when the output will update billing or another record. If the information is already available in trusted structured data, such as a report’s export status, use that data directly.
+
+Check any provider-specific image size and usage rules when you move from a demonstration to a real workload.
+
+## Takeaway
+
+The media supplies observations and the instruction defines the task. Choose a readable input and verify details that need to be exact.
+
+## Further reading
+
+- [Google Gemini image understanding](https://aistudio.google.com/docs/image-understanding)

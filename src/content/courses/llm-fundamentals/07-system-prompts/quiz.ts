@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-system-prompts-diagnose-the-wrong-layer",
+    lectures: [7],
+    tags: ["system-prompts"],
+    type: "mcq",
+    prompt: "An assistant answers one question from an approved article. On the next turn, it starts guessing. The trace shows the app attached its evidence rules only on the first call. What would you change first?",
+    answer: "Ensure the evidence rules are supplied with each request through the supported instructions interface",
+    options: [
+      "Change the schema to require a longer answer",
+      "Ensure the evidence rules are supplied with each request through the supported instructions interface",
+      "Copy the first answer into the next user question",
+      "Move the evidence rules into the article title",
+    ],
+    explanation: "Standing instructions need to reach the model on the current request, whether the application sends them directly or the provider carries them by design.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-system-prompts-assign-the-right-responsibility",
+    lectures: [7],
+    tags: ["system-prompts"],
+    type: "multiple",
+    prompt: "You are setting up a support assistant. Which requests belong in its standing model instructions?",
+    answers: [
+      "Ask for the report type when the question is ambiguous",
+      "Explain when the approved article gives insufficient evidence",
+      "Use the product terms defined in the supplied glossary",
+    ],
+    options: [
+      "Allocate the user’s remaining API quota",
+      "Verify the signed-in user has permission to open an invoice",
+      "Explain when the approved article gives insufficient evidence",
+      "Use the product terms defined in the supplied glossary",
+      "Ask for the report type when the question is ambiguous",
+    ],
+    explanation: "Instructions guide response behavior. Permissions and quotas are rules the application must enforce.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-system-prompts-4",
+    lectures: [7],
+    tags: ["system-prompts"],
+    type: "scenario",
+    prompt: "Your company builds a help assistant that should answer from approved docs. Some documents are available only to managers.",
+    fields: [
+      {
+        label: "Where should the answer-from-docs instruction live?",
+        options: [
+          "In the last response from the assistant",
+          "In the user’s profile name",
+          "In the application’s standing instructions",
+        ],
+        answer: "In the application’s standing instructions",
+      },
+      {
+        label: "Where should manager-only document access be enforced?",
+        options: [
+          "In a reminder appended after sending all documents",
+          "In trusted application code before retrieval results reach the model",
+          "In the model’s answer style",
+        ],
+        answer: "In trusted application code before retrieval results reach the model",
+      },
+    ],
+    explanation: "The standing instruction guides answer behavior. Authorization determines which information the app can send for the request.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-system-prompts-secure-support-request",
+    lectures: [7],
+    tags: ["system-prompts"],
+    type: "order",
+    prompt: "A customer asks about a private invoice. Trace the request from access checking to the visible model reply.",
+    steps: [
+      "Verify the requester can access the requested invoice",
+      "Retrieve the permitted invoice record",
+      "Send that record and the question with the application’s standing instructions",
+      "Present the resulting reply to the customer",
+    ],
+    explanation: "Authorization comes before private data reaches the model. The permitted record and instructions supply different parts of the model request.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-system-prompts-make-the-policy-testable",
+    lectures: [7],
+    tags: ["system-prompts"],
+    type: "mcq",
+    prompt: "Your assistant instruction says “Be helpful.” Customers get confident guesses about unsupported plan features. Which replacement gives you the clearest behavior to test?",
+    answer: "Answer from the provided plan guide and say when it gives insufficient information",
+    options: [
+      "Use the plan guide whenever it is convenient",
+      "Answer from the provided plan guide and say when it gives insufficient information",
+      "Give a concise answer with a confident tone",
+      "Show an example of the response format but leave evidence policy unspecified",
+    ],
+    explanation: "The rule specifies both which evidence to use and how to handle a missing answer. You can test each with representative questions.",
+    lessonAnchor: "example",
+  },
+];

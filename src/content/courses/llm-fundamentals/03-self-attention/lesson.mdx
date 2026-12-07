@@ -1,0 +1,33 @@
+## How the model connects a word to earlier clues
+
+Read “Asha took the tablet out of the case because the case was cracked.” To understand “cracked”, you need to connect it to the case. Language models face this kind of dependency everywhere, from interpreting a pronoun to using a booking ID mentioned several sentences earlier.
+
+## What it means
+
+**Self-attention** lets positions in the same sequence exchange information. Imagine one token position asking which earlier pieces matter for representing it here. Each position produces three vectors.
+
+| Vector | Job |
+| --- | --- |
+| Query | Represents what the current position is looking for |
+| Key | Helps other positions score how relevant this position is |
+| Value | Carries information that can be added to another position’s representation |
+
+The mechanism compares the current query with allowed keys, converts the scores into attention weights, and uses those weights to mix the corresponding values. The resulting information helps update the representation at the current position. A typical text-generating model uses **causal attention**, so a position can use itself and positions earlier in the sequence.
+
+## Example
+
+A support transcript says “Order 482 shipped today. Order 517 was cancelled. What happened to order 517?” To answer, the representation near the end can gather information from the earlier mention of **517** and **cancelled**.
+
+Imagine an illustrative attention step assigning 70% weight to a relevant position, 20% to another, and 10% to a third. The new representation receives more of the first position’s value. Actual models use many attention heads and layers, so a single set of weights is only a picture of one step.
+
+## Where it shows up
+
+When you give a model several similar records, make the relevant ID and evidence easy to identify. If it mixes up two orders, try providing just the matching order and its key fields. You control the information and its layout in the input. The model learns how to compute attention from that input.
+
+## Takeaway
+
+The query and keys help decide what gets weight. The values carry the information that gets combined.
+
+## Further reading
+
+- [3Blue1Brown attention walkthrough](https://www.youtube.com/watch?v=eMlx5fFNoYc)

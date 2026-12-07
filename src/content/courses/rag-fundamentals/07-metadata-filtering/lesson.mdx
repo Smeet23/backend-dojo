@@ -1,0 +1,35 @@
+## Find the right policy for the right customer
+
+A customer uses version 3 of your app in English. The two most similar passages describe the same feature, but one is an old version 1 policy and the other is a partner-only guide. The result can be close in meaning and still be ineligible for this request.
+
+## What it means
+
+**Metadata** is structured information attached to a passage. Common fields include locale, product version, source status, and the organization that owns it. A **metadata filter** restricts which records can appear in search results. Similarity then helps rank the eligible candidates.
+
+Some engines apply constraints while searching. Others can filter the candidates found by an approximate index and return fewer hits if many candidates get removed. Read the engine’s behavior and measure final result counts and relevance for selective filters.
+
+## Example
+
+A workspace admin asks “How do I replace an expired export link?” The application knows which workspace and version the person is using.
+
+| Candidate | Metadata | What to do |
+| --- | --- | --- |
+| Export links for version 3 | Current, English, public | Eligible |
+| Export links for version 1 | Archived, English, public | Exclude from current-policy search |
+| Partner export operations | Current, English, partner-only | Exclude for a requester without access |
+
+The first result can rank well among the permitted records. The model should only receive evidence the requester can access. Use the authenticated identity and trusted application rules to establish access before passing any passage to the model.
+
+## Where it shows up
+
+Filter by language and version when different answers apply to different products or customers. Use validated document permissions when evidence is private. Keep filter fields consistent during ingestion so a new document is searchable by the same rules.
+
+If good results disappear after adding a filter, inspect the stored metadata and rerun the query against an exact, filtered baseline. The issue could be a bad label or the engine’s handling of narrow filters.
+
+## Takeaway
+
+Eligibility and relevance answer different questions. Enforce which passages may be used, then rank the ones that qualify.
+
+## Further reading
+
+- [Qdrant filtering](https://qdrant.tech/documentation/search/filtering/)

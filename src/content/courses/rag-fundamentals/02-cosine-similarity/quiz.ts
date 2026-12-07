@@ -1,0 +1,95 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-cosine-similarity-cosine-from-coordinates",
+    lectures: [2],
+    tags: ["cosine-similarity"],
+    type: "number",
+    prompt: "The question vector is [1, 0]. A candidate is [4, 3], with length 5. The question has length 1. Calculate their cosine similarity.",
+    answer: 0.8,
+    unit: "similarity units",
+    explanation: "The dot product is 4. Divide by 1 × 5 to get 0.8.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-cosine-similarity-scaling-a-vector",
+    lectures: [2],
+    tags: ["cosine-similarity"],
+    type: "mcq",
+    prompt: "Two nonzero article vectors point in the same direction as the query. One is three times as long as the other. How do their cosine scores compare?",
+    options: [
+      "They both have cosine similarity zero",
+      "The longer vector gets three times the similarity",
+      "They have the same cosine similarity to the query",
+      "The shorter vector automatically ranks higher",
+    ],
+    answer: "They have the same cosine similarity to the query",
+    explanation: "Cosine divides by the vector lengths. Positive scaling preserves direction.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-cosine-similarity-spot-the-reversed-order",
+    lectures: [2],
+    tags: ["cosine-similarity"],
+    type: "scenario",
+    prompt: "Your database returns cosine distance. The closest-looking article has distance 0.08. The results page puts an article with distance 0.69 first.",
+    fields: [
+      {
+        label: "Which value represents the closer article?",
+        options: [
+          "Both values are tied",
+          "0.08",
+          "0.69",
+        ],
+        answer: "0.08",
+      },
+      {
+        label: "What should you check?",
+        options: [
+          "Whether the page sorts distance in ascending order",
+          "Whether the query is shorter than both articles",
+          "Whether the results are sorted by title",
+        ],
+        answer: "Whether the page sorts distance in ascending order",
+      },
+    ],
+    explanation: "With cosine distance defined as 1 minus similarity, the lower distance represents the closer direction.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-cosine-similarity-avoid-score-interpretation-errors",
+    lectures: [2],
+    tags: ["cosine-similarity"],
+    type: "multiple",
+    prompt: "Which are useful checks before exposing a cutoff based on cosine scores?",
+    options: [
+      "Assume a cutoff learned from a different embedding system transfers as-is",
+      "Use the same scoring convention when comparing experiments",
+      "Test the cutoff on queries with labeled relevant results",
+      "Verify whether your API returns similarity or distance",
+      "Treat 0.8 as proof that the article has an 80% chance of containing the answer",
+    ],
+    answers: [
+      "Test the cutoff on queries with labeled relevant results",
+      "Verify whether your API returns similarity or distance",
+      "Use the same scoring convention when comparing experiments",
+    ],
+    explanation: "Scores rank candidates. Their scale and the appropriate cutoff depend on the system and query set.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-cosine-similarity-compute-cosine",
+    lectures: [2],
+    tags: ["cosine-similarity"],
+    type: "order",
+    prompt: "Trace a hand calculation from vector coordinates to a normalized score.",
+    steps: [
+      "Multiply corresponding coordinates",
+      "Add those products to get the dot product",
+      "Divide the dot product by the product of both vector lengths",
+    ],
+    explanation: "The dot product combines coordinates. The division makes the score depend on direction.",
+    lessonAnchor: "what-it-means",
+  },
+];

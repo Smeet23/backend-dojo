@@ -1,0 +1,35 @@
+import { EvRetrievalMetricsLab } from "@/components/widgets/EvRetrievalMetricsLab";
+
+## Did the search find the evidence it needed?
+
+You label four passages as useful for “How do I download more than one report?” The search sends its top five passages to the answer model, but only two of the four useful passages appear. You want to measure that coverage consistently.
+
+## What it means
+
+**Recall@k** is the fraction of all known relevant results that appear in the first **k** positions. To compute it, divide the number of relevant results in the top k by the total number labeled relevant for the query. Compare systems using the same queries, relevance labels, and cutoff.
+
+**Precision@k** answers a related question. It divides the number of relevant results in the top k by k when the results contain k positions. That tells you how much of the returned list is useful.
+
+## Example
+
+For one question, two of the four labeled relevant passages are in the top five. Recall@5 is **2 ÷ 4 = 50%**. Precision@5 is **2 ÷ 5 = 40%**.
+
+If increasing the cutoff to ten brings a third relevant passage into view, Recall@10 becomes **3 ÷ 4 = 75%**. The answer model now has access to more evidence, and you should also inspect how much extra text the larger list contains.
+
+In the lab, change **k** and the count of relevant passages the retriever never finds. Watch the recall numerator and denominator change independently.
+
+<EvRetrievalMetricsLab />
+
+## Where it shows up
+
+Use Recall@k to test chunking, embedding models, query rewrites, and approximate indexes. Choose k for the stage you care about, such as top 20 candidates for reranking or top 5 passages for answer generation. Label evidence against real user questions and state how you handle cases with no labeled relevant passages.
+
+Measure evidence coverage separately from the final answer. A model can miss a fact even when the evidence reaches it.
+
+## Takeaway
+
+Recall@k tells you how much of the known relevant evidence your cutoff captures.
+
+## Further reading
+
+- [BEIR evaluation repository](https://github.com/beir-cellar/beir)

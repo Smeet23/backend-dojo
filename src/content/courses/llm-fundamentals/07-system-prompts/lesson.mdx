@@ -1,0 +1,33 @@
+## The support policy every request should inherit
+
+A support assistant gets hundreds of questions a day. Each customer asks something different, but the product owner has the same standing rules for every answer. The assistant should use current help articles, cite the relevant section, and say when the articles leave a gap. The application can send those rules without asking customers to repeat them.
+
+## What it means
+
+A **system prompt** is application-level guidance that tells the model what job it has and how it should respond. Provider interfaces may call this a system message, a developer message, or an instructions field. The user message supplies the specific request to handle.
+
+Keep the instruction tied to observable behavior. “Be a good support agent” leaves a lot to interpret. “Answer from the help excerpts and surface missing information” describes behavior you can test. The provider governs how instruction roles are interpreted, so check its conventions when changing APIs.
+
+## Example
+
+A customer asks, “Can I export a report from the free plan?” The request might contain three pieces.
+
+| Supplied by | Content |
+| --- | --- |
+| Application instructions | Answer from the supplied help article. If the article leaves the answer unclear, say so. |
+| Customer | Can I export a report from the free plan? |
+| Help article | Reports can be exported on Pro and Enterprise plans. |
+
+An answer can state the supported plans and cite the article. If the excerpt only described where the export button is, the standing instructions would guide the assistant to explain that plan eligibility is unclear from the available information.
+
+## Where it shows up
+
+Use standing instructions for a product’s response style, evidence policy, or default behavior when a user request is unclear. Test the same instructions across ordinary requests and edge cases. For rules that require enforcement, use application controls. For example, authorize a user before fetching their billing records, then pass only the records they can access.
+
+## Takeaway
+
+The application’s instructions set the job and response policy. The user message gives the current task. Application code enforces permissions and other hard requirements.
+
+## Further reading
+
+- [OpenAI prompting guide](https://developers.openai.com/api/docs/guides/prompt-engineering)

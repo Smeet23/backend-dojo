@@ -1,0 +1,32 @@
+## Search with what a relevant passage might sound like
+
+A customer asks “How can I get my export email again?” Your help center uses language such as “regenerate an expired download link” and “request a replacement export.” The user’s short question gives the encoder little context. HyDE tries another way to create a search vector.
+
+## What it means
+
+**HyDE** is short for **Hypothetical Document Embeddings**. Given a question, a language model drafts a short passage that resembles a possible answer. The system embeds that draft and uses the vector to retrieve real documents from the corpus. The draft can contain useful search language and may contain guesses.
+
+This changes how the system forms the search input. You compare the draft vector with real passage embeddings, then read the actual passages. The final response should be supported by sources you retrieved.
+
+## Example
+
+1. The user asks “How can I get my export email again?”
+2. The model drafts “A user can request a replacement download link when the previous email link expires.”
+3. Embed that draft and search the export help corpus for related passages.
+4. The real guide says only workspace admins can generate a replacement. Use that rule in the answer.
+
+The draft used the words “replacement” and “expires,” which may help retrieve the right article. The actual guide supplies the role restriction. If the draft guessed “all members can renew,” that guess would still be a poor basis for the answer.
+
+## Where it shows up
+
+Try HyDE when short or vague questions consistently miss passages that use substantially different vocabulary, and you can afford the extra model call. Compare it with embedding the original query or rewriting it directly. Evaluate relevant hits, latency, and failures caused by incorrect guesses in the generated passage.
+
+A precise error code has search value of its own. Carry it through the request or try an exact lookup before reaching for a generated passage.
+
+## Takeaway
+
+Use the hypothetical document to search. Use the real retrieved documents to establish what you can say.
+
+## Further reading
+
+- [HyDE paper](https://arxiv.org/abs/2212.10496)

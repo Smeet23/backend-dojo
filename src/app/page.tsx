@@ -6,8 +6,7 @@ export default function Home() {
     id: course.id,
     title: course.title,
     summary: course.summary,
-    author: course.author,
-    sourceKind: course.sourceKind ?? "playlist",
+    source: course.author ? `From ${course.author}'s ${course.sourceKind ?? "playlist"}` : undefined,
     private: course.private ?? false,
     lectureKeys: lectures.filter((l) => l.available).map((l) => `${course.id}:${l.id}`),
   }));

@@ -1,0 +1,40 @@
+## When software needs to read the answer
+
+A human can understand “Looks urgent to me.” Your ticket-routing code needs a value it can reliably compare with **urgent**. If the answer arrives as free-form text, the code has to guess how the model phrased its decision.
+
+## What it means
+
+**Structured outputs** use a schema to specify what a successful model response looks like. A schema can require named fields, give them types, and restrict a field to an allowed list. Providers that support schema-constrained output use the schema during generation. Check what types and rules your chosen interface supports.
+
+There are three useful questions to ask about a result.
+
+1. Can my program read it as JSON?
+2. Does it match the schema?
+3. Do its values make sense for this request?
+
+Each check addresses a different failure.
+
+## Example
+
+A routing service requires a priority of **low**, **normal**, or **urgent**, plus a text summary. This response can go through schema validation.
+
+```json
+{
+  "priority": "urgent",
+  "summary": "Multiple users are unable to log in."
+}
+```
+
+A priority of **high** would be valid JSON and fail the allowed-values check. The response above could also misclassify a ticket about a single password reset. The schema allows the word **urgent**, so the team still needs a policy and an evaluation for classification quality.
+
+## Where it shows up
+
+Request a schema when a result will fill a form, update a database, or hand work to another service. Make field names and allowed values specific. In code, handle incomplete responses and refusals, then apply your business rules. For example, a numeric refund amount can pass schema validation and still exceed the original payment. The billing service should verify the limit before acting.
+
+## Takeaway
+
+Structured output gives software a predictable response shape. Validate business rules and important facts before using the values.
+
+## Further reading
+
+- [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)

@@ -1,0 +1,36 @@
+## Choose a model your team can actually operate
+
+One team wants a simple API for a prototype. Another needs to run the same type of assistant on its own infrastructure and adapt it for a specialized task. Model quality matters to both teams. Access to the model and the terms of its release affect what they can do with it.
+
+## What it means
+
+A model with **private weights** may be usable through the provider’s hosted API. An **open-weight** release allows you to obtain the trained weights under published terms. The term **open-source AI** is used for releases meeting broader requirements. The Open Source Initiative’s definition includes freedoms to use, study, modify, and share, with access to the information and artifacts needed to exercise those freedoms.
+
+Hosting is a separate choice. A service can host a model whose weights are also downloadable. You can compare the hosted version with running compatible weights yourself.
+
+## Example
+
+Your support team is choosing between a managed API and hosting a downloadable model.
+
+| Question | What to check |
+| --- | --- |
+| Where will requests run? | The provider’s service or your own infrastructure |
+| Can we run it ourselves? | Availability of weights and a compatible runtime |
+| Can we tune or redistribute it? | The license for the specific release and intended use |
+| Can we inspect how it was produced? | Which code, data information, and documentation are available |
+
+An API can remove the day-to-day work of serving the model. Self-hosting gives the team control over the runtime and adds responsibility for capacity, monitoring, and upgrades.
+
+## Where it shows up
+
+Use this checklist when shortlisting models. Test quality on your task, then inspect access, release artifacts, terms, and operational costs. A download button is the starting point for checking what the team can do with the model.
+
+## Takeaway
+
+Compare the model’s capabilities, how you can access it, and what its release terms allow as three distinct parts of the decision.
+
+## Further reading
+
+- [OSI Open Source AI Definition](https://opensource.org/ai/open-source-ai-definition)
+- [OLMo model release](https://github.com/allenai/OLMo)
+- [OpenAI hosted models](https://developers.openai.com/api/docs/models)

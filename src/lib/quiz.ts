@@ -1,10 +1,23 @@
 import type { Question, Response } from "./types";
 
+export function parseNumericAnswer(input: string): number | null {
+  const text = input.trim();
+  if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+)$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", ""));
+  return Number.isFinite(value) ? value : null;
+}
+
 /** Score between 0 and 1. Scenario and order questions earn partial credit. */
 export function grade(question: Question, response: Response): number {
   switch (question.type) {
     case "mcq":
       return response.type === "mcq" && response.value === question.answer ? 1 : 0;
+    case "number":
+      return response.type === "number" && parseNumericAnswer(response.value) === question.answer ? 1 : 0;
+    case "multiple":
+      return response.type === "multiple" &&
+        response.values.length === question.answers.length &&
+        question.answers.every((answer) => response.values.includes(answer)) ? 1 : 0;
     case "scenario": {
       if (response.type !== "scenario") return 0;
       const correct = question.fields.filter((f, i) => response.values[i] === f.answer).length;
@@ -65,6 +78,10 @@ export function answerKey(q: Question): string {
       return q.fields.map((f) => `${f.label}: ${f.answer}`).join("\n");
     case "mcq":
       return q.answer;
+    case "multiple":
+      return q.answers.join("\n");
+    case "number":
+      return `${q.answer} ${q.unit}`;
     case "order":
       return q.steps.map((s, i) => `${i + 1}. ${s}`).join("\n");
   }
@@ -77,6 +94,10 @@ export function questionText(q: Question): string {
       return `${q.prompt}\n\n${q.fields.map((f) => `${f.label} — options: ${f.options.join(" | ")}`).join("\n")}`;
     case "mcq":
       return `${q.prompt}\n\nOptions:\n${q.options.map((o) => `- ${o}`).join("\n")}`;
+    case "multiple":
+      return `${q.prompt}\n\nSelect all that apply:\n${q.options.map((o) => `- ${o}`).join("\n")}`;
+    case "number":
+      return `${q.prompt}\n\nEnter a number in ${q.unit}.`;
     case "order":
       return `${q.prompt}\n\nSteps to put in order:\n${q.steps.map((s) => `- ${s}`).join("\n")}`;
   }
@@ -86,6 +107,8 @@ export function questionText(q: Question): string {
 export function responseText(q: Question, r: Response): string {
   if (q.type === "scenario" && r.type === "scenario") return q.fields.map((f, i) => `${f.label}: ${r.values[i] || "(blank)"}`).join("\n");
   if (q.type === "mcq" && r.type === "mcq") return r.value;
+  if (q.type === "multiple" && r.type === "multiple") return r.values.join("\n");
+  if (q.type === "number" && r.type === "number") return `${r.value} ${q.unit}`;
   if (q.type === "order" && r.type === "order") return r.sequence.map((s, i) => `${i + 1}. ${s}`).join("\n");
   return "";
 }

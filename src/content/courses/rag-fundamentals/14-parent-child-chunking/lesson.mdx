@@ -1,0 +1,35 @@
+## Match a sentence and read the policy around it
+
+A sentence reads “Create a replacement from the Reports page.” It matches a customer asking how to renew an expired link. The next sentence says only workspace admins can do this. A good answer needs the instruction and the restriction.
+
+## What it means
+
+**Parent-child chunking** uses two sizes of text for two different jobs. A **child** is a small searchable piece. A **parent** is the section or document that contains it. The index can match a precise child and return its broader parent to the answer model.
+
+Each child keeps a parent ID. After finding nearby children, the retriever loads those parents and can combine hits that share one parent. This prevents the same section from taking up several copies in the input.
+
+## Example
+
+The parent section is **Expired export links**. It contains these three child passages.
+
+1. Existing links expire after 24 hours.
+2. Create a replacement from the Reports page.
+3. Only workspace admins can create a replacement.
+
+A search for “where can I renew an expired export link?” matches child 2. Returning the parent gives the model the location and the permission restriction. If children 1 and 2 both match, fetch the parent once and retain which passages matched for review or citations.
+
+Returning the entire guide could bury the key policy under unrelated details. A section makes a useful parent here because it groups the facts a customer might need together.
+
+## Where it shows up
+
+Use this pattern if short chunks are easy to find but too thin to answer consistently. Choose parent boundaries that preserve surrounding rules without overwhelming the context window. Verify that an expanded parent is eligible for the requester and keep the child-to-parent reference current when documents change.
+
+For short articles that already answer one question well, indexing and returning the same section may be sufficient.
+
+## Takeaway
+
+Search the precise child. Return the useful parent, and include each parent only once.
+
+## Further reading
+
+- [LangChain ParentDocumentRetriever reference](https://reference.langchain.com/python/langchain-classic/retrievers/parent_document_retriever/ParentDocumentRetriever)

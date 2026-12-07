@@ -1,0 +1,31 @@
+## Why the server keeps data while it generates
+
+Two customers ask your assistant to explain how to export a report. The first wants one sentence. The second wants a page of steps. Both requests begin with similar text, but the second asks the server to generate many more tokens. The **KV cache** helps keep that repeated generation practical.
+
+## What it means
+
+Attention uses **keys** and **values** for the tokens the model can see. As an ordinary causal transformer generates, adding a token at the end leaves the representations at earlier positions unchanged. Their keys and values can be stored and reused on the next step.
+
+The usual way to picture a request is in two phases. First, the server processes the prompt and builds the initial cache. Then it generates the answer one token at a time, using the stored attention data and adding entries as the sequence grows.
+
+## Example
+
+Imagine a recipe assistant that begins a response with “Preheat the oven to”. It has already computed keys and values for that prefix. After it selects the next token, representing “ 180”, the next step can reuse the older entries while computing the data for the newly added token. The model can then use both the old and new context to choose a continuation such as “°C”.
+
+| Step | What is available for reuse |
+| --- | --- |
+| Process the prompt | Save keys and values for the prompt tokens |
+| Process the first generated token | Reuse the prompt cache entries and add entries for the new token |
+| Continue the answer | Reuse the entries for all prior positions still in use and extend the cache again |
+
+## Where it shows up
+
+If you use a hosted model, the server usually handles this for you. If you serve a model yourself, the trade-off matters. Long prompts and many simultaneous requests can occupy substantial GPU memory because active sequences each need attention data. If the server runs out of memory only during busy periods, check the combined effect of context lengths and concurrent requests.
+
+## Takeaway
+
+The KV cache trades memory for reduced repeated work during generation. Each new token still requires computation.
+
+## Further reading
+
+- [Raschka's KV cache lab](https://github.com/rasbt/LLMs-from-scratch/tree/main/ch04/03_kv-cache)

@@ -1,0 +1,33 @@
+## Give the hard questions more time
+
+Your incident assistant handles two requests. One asks it to format a known timestamp. Another asks why invoices are duplicated only when a webhook times out after a successful database write. The first is a straightforward transformation. The second requires comparing several events and considering how they interact.
+
+## What it means
+
+A **reasoning model** is designed to spend computation working through a problem before producing the final answer. Some providers let you choose how much effort it spends. The amount of work and how that work appears in usage depend on the model and interface.
+
+Think of effort as something you can budget per request. A task that needs comparison or planning may benefit from more work. Extra reasoning can also add latency and cost. You still need to evaluate the result with evidence.
+
+## Example
+
+Here are the facts you give the incident assistant.
+
+1. The database creates the invoice successfully.
+2. The server times out before the provider receives an acknowledgment.
+3. The provider retries the webhook using the same event ID.
+4. The duplicate invoice appears after the retry.
+
+A plausible diagnosis is that the handler treats the retry as a new event. Ask the assistant to identify the evidence for that hypothesis and the next thing it would verify, such as whether the two invoice writes share an event ID. Use logs to check the hypothesis before changing the handler.
+
+## Where it shows up
+
+Use the simplest reliable path for tasks such as formatting timestamps or looking up known IDs. Consider testing a reasoning model for cases that need diagnosis, planning, or multi-step comparisons. Build a small set of representative cases and compare correct diagnoses, response time, and cost at different effort levels. Check whether the gain is consistent enough to justify routing similar requests there.
+
+## Takeaway
+
+Choose reasoning effort based on the task and measured results. A better diagnosis earns its cost when it actually improves the outcome you care about.
+
+## Further reading
+
+- [Raschka's reasoning-model notebooks](https://github.com/rasbt/reasoning-from-scratch)
+- [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)

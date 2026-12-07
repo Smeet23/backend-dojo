@@ -1,0 +1,35 @@
+import { RagSearchLab } from "@/components/widgets/RagSearchLab";
+
+## Find the article the customer meant
+
+A customer types “I forgot my password.” The help center’s best article is titled “Recover access to your account” and explains how to request a sign-in link. Those phrases share very little wording. An exact term search may show the password rules page first, even though the rules won’t help the customer sign in.
+
+## What it means
+
+An **embedding** is a list of numbers that represents an input, such as a piece of text. An **embedding model** learns to place related inputs in nearby parts of a vector space. A search system can compare the vector for a question with vectors for help articles and rank likely matches.
+
+This is one way to build the retrieval step in **retrieval-augmented generation**, or **RAG**. The retriever finds evidence, and a language model uses that evidence to answer. The embedding helps find a passage. The original passage supplies the words and facts needed for the answer.
+
+## Example
+
+1. Before any customer asks, encode each help article or passage and store its vector with a reference to the text.
+2. When the customer searches, encode the question using the same embedding space. Some models specify different query and document modes designed to work together.
+3. Compare the question vector with the stored vectors. Fetch the text behind the best candidates.
+4. If this is a RAG assistant, pass the relevant text to the answer model with the original question.
+
+Try the two search modes below. Compare the paraphrased sign-in request with the case that contains an exact export error code. The lab uses hand-built vectors and simple keyword overlap so you can see both signals.
+
+<RagSearchLab />
+
+## Where it shows up
+
+Use embeddings for paraphrases, related help articles, and search where customers describe a problem in their own words. Keep an exact lookup or keyword search available for identifiers, error codes, and product names. Evaluate both types of query before choosing how to retrieve.
+
+## Takeaway
+
+An embedding helps you find text with related meaning. Read the retrieved passage to check that it answers the actual question.
+
+## Further reading
+
+- [Google ML Crash Course on embeddings](https://developers.google.com/machine-learning/crash-course/embeddings)
+- [Sentence Transformers semantic search](https://www.sbert.net/examples/sentence_transformer/applications/semantic-search/README.html)

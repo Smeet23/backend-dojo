@@ -1,8 +1,8 @@
 "use client";
 
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import type { Question, Response } from "@/lib/types";
-import { shuffle } from "@/lib/quiz";
+import { answerKey, parseNumericAnswer, shuffle } from "@/lib/quiz";
 
 type Props = {
   question: Question;
@@ -18,6 +18,10 @@ export function emptyResponse(q: Question): Response {
       return { type: "scenario", values: q.fields.map(() => "") };
     case "mcq":
       return { type: "mcq", value: "" };
+    case "multiple":
+      return { type: "multiple", values: [] };
+    case "number":
+      return { type: "number", value: "" };
     case "order":
       return { type: "order", sequence: [] };
   }
@@ -26,6 +30,8 @@ export function emptyResponse(q: Question): Response {
 export function isComplete(q: Question, r: Response): boolean {
   if (q.type === "scenario" && r.type === "scenario") return r.values.every(Boolean);
   if (q.type === "mcq" && r.type === "mcq") return r.value !== "";
+  if (q.type === "multiple" && r.type === "multiple") return r.values.length > 0;
+  if (q.type === "number" && r.type === "number") return parseNumericAnswer(r.value) !== null;
   if (q.type === "order" && r.type === "order") return r.sequence.length === q.steps.length;
   return false;
 }
@@ -104,7 +110,77 @@ export function QuestionView({ question, response, onChange, checked }: Props) {
     return <OrderInput question={question} sequence={response.sequence} checked={checked} onChange={(sequence) => onChange({ type: "order", sequence })} />;
   }
 
+  if (question.type === "number" && response.type === "number") {
+    return <NumberInput question={question} value={response.value} checked={checked} onChange={(value) => onChange({ type: "number", value })} />;
+  }
+
+  if (question.type === "multiple" && response.type === "multiple") {
+    return (
+      <fieldset disabled={checked} className="space-y-2">
+        <legend className="mb-2 text-sm text-muted">Select all that apply.</legend>
+        {question.options.map((option) => {
+          const selected = response.values.includes(option);
+          const expected = checked && question.answers.includes(option);
+          const incorrect = checked && selected && !expected;
+          const style = expected ? "border-good bg-good-soft" : incorrect ? "border-bad bg-bad-soft" : "border-border";
+          return (
+            <label key={option} className={`flex min-h-11 items-start gap-3 rounded-lg border px-3 py-2 text-sm ${style}`}>
+              <input
+                type="checkbox"
+                checked={selected}
+                onChange={(event) => onChange({
+                  type: "multiple",
+                  values: event.target.checked ? [...response.values, option] : response.values.filter((value) => value !== option),
+                })}
+                className="mt-1 h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>
+                {option}
+                {expected && <span className="block text-xs font-medium text-good">Correct choice</span>}
+                {incorrect && <span className="block text-xs font-medium text-bad">Incorrect choice</span>}
+              </span>
+            </label>
+          );
+        })}
+      </fieldset>
+    );
+  }
+
   return null;
+}
+
+function NumberInput({ question, value, checked, onChange }: {
+  question: Extract<Question, { type: "number" }>;
+  value: string;
+  checked: boolean;
+  onChange: (value: string) => void;
+}) {
+  const hintId = useId();
+  const parsed = parseNumericAnswer(value);
+  const invalid = value.trim() !== "" && parsed === null;
+  const right = parsed === question.answer;
+  const style = checked ? (right ? "border-good bg-good-soft" : "border-bad bg-bad-soft") : "border-border";
+
+  return (
+    <div>
+      <label className="block text-sm font-medium">
+        Answer in {question.unit}
+        <input
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          value={value}
+          disabled={checked}
+          aria-describedby={invalid ? hintId : undefined}
+          aria-invalid={invalid}
+          onChange={(event) => onChange(event.target.value)}
+          className={`mt-1 block min-h-11 w-full max-w-xs rounded-lg border bg-surface px-3 text-base ${style}`}
+        />
+      </label>
+      {invalid && <p id={hintId} className="mt-1 text-sm text-bad">Enter a number without the unit.</p>}
+      {checked && !right && <p className="mt-1 text-sm text-good">Correct answer · {answerKey(question)}</p>}
+    </div>
+  );
 }
 
 function OrderInput({

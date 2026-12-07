@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-contextual-retrieval-write-a-grounded-prefix",
+    lectures: [13],
+    tags: ["contextual-retrieval"],
+    type: "mcq",
+    prompt: "A chunk says “It expires after ten minutes.” Its section is about emailed one-time sign-in links. Which prefix supplies useful context without adding a new rule?",
+    options: [
+      "This is a helpful paragraph from the product documentation.",
+      "This feature applies exclusively to enterprise administrators.",
+      "All links and tokens expire after ten minutes, regardless of feature.",
+      "This passage describes the expiration of the one-time sign-in link sent by email.",
+    ],
+    answer: "This passage describes the expiration of the one-time sign-in link sent by email.",
+    explanation: "The first prefix identifies what “it” refers to using the section’s subject. It preserves the original fact.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-contextual-retrieval-decide-what-to-store",
+    lectures: [13],
+    tags: ["contextual-retrieval"],
+    type: "multiple",
+    prompt: "What should your index or linked document record retain when adding context to searchable text?",
+    options: [
+      "Only the generated prefix after deleting the passage",
+      "The searchable text with context attached",
+      "The original passage and its stable source reference",
+      "The source version used to derive that context",
+      "A new guessed deadline when the original leaves it unclear",
+    ],
+    answers: [
+      "The original passage and its stable source reference",
+      "The searchable text with context attached",
+      "The source version used to derive that context",
+    ],
+    explanation: "Search needs the enriched text. Verification, citations, and updates benefit from keeping the original source and version.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-contextual-retrieval-build-context-before-search",
+    lectures: [13],
+    tags: ["contextual-retrieval"],
+    type: "order",
+    prompt: "The team uses document-aware prefixes for all searchable chunks. Arrange the indexing steps.",
+    steps: [
+      "Read each chunk together with its source document",
+      "Create a short accurate prefix for the chunk",
+      "Combine the prefix and chunk text for indexing",
+      "Embed and keyword-index that combined text",
+    ],
+    explanation: "The prefix needs source context. It must be present in the search text before embedding or indexing.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-contextual-retrieval-use-a-heading-first",
+    lectures: [13],
+    tags: ["contextual-retrieval"],
+    type: "scenario",
+    prompt: "The docs already use descriptive headings. The team is deciding whether to generate a prefix for every chunk.",
+    fields: [
+      {
+        label: "What is a useful baseline?",
+        options: [
+          "Attach the real document and section titles to each chunk",
+          "Strip titles from the whole corpus",
+          "Ask the generator to invent titles without reading any sources",
+        ],
+        answer: "Attach the real document and section titles to each chunk",
+      },
+      {
+        label: "What would justify generating extra context?",
+        options: [
+          "Fewer characters in generated answers",
+          "More expensive indexing alone",
+          "Better retrieval on representative queries and accurate sampled prefixes",
+        ],
+        answer: "Better retrieval on representative queries and accurate sampled prefixes",
+      },
+    ],
+    explanation: "A documented heading can supply reliable context. Compare the more expensive option on the same queries.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-contextual-retrieval-correct-a-stale-prefix",
+    lectures: [13],
+    tags: ["contextual-retrieval"],
+    type: "mcq",
+    prompt: "A policy moves from the Beta product to the Standard product. The original text is updated, but the stored context still calls it a Beta policy. What should be refreshed?",
+    options: [
+      "Only the displayed result link",
+      "The derived context and the index entry together with the updated source",
+      "Only the question-answering model’s output limit",
+      "The stored version number while keeping the old searchable text",
+    ],
+    answer: "The derived context and the index entry together with the updated source",
+    explanation: "The contextual text is part of the searchable representation. Rebuild it from the version customers should receive.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

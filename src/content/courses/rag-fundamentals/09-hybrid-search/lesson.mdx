@@ -1,0 +1,33 @@
+import { RagSearchLab } from "@/components/widgets/RagSearchLab";
+
+## One search box for paraphrases and codes
+
+One customer types “I can’t get back into my account.” Another types “E-14”. The first is expressing a problem in everyday language. The second already has an exact identifier. You want the same help center to handle both.
+
+## What it means
+
+**Hybrid search** uses more than one retrieval signal. A common setup runs a keyword search and an embedding search on the same collection, then combines their ranked lists. Keyword matches can preserve exact wording. Embeddings can link paraphrases.
+
+Raw keyword scores and cosine scores use different scales. One way to combine their results is **reciprocal rank fusion**, or **RRF**. Give each hit a contribution based on where it ranked in each list, then add the contributions for the same document. Early positions contribute more than late positions. A document absent from a list receives no contribution from that list.
+
+## Example
+
+For an **E-14** query, suppose the keyword engine finds the expired-link article at rank 1. The vector engine places the failed-export article at rank 1 and the expired-link article at rank 2. The expired-link article has support from both retrieval paths, so a fusion rule can move it above the failed-export article.
+
+In the lab, select **Error code** and compare the three rankings. Then select **Forgot password**. A document can gain rank by appearing in both lists, even when its content still needs to be checked against the requested task.
+
+<RagSearchLab showHybrid />
+
+## Where it shows up
+
+Try hybrid search when query logs contain a mix of codes, product names, and paraphrased questions. Compare keyword-only, vector-only, and combined retrieval on the same test queries. Check each query group separately so an average does not hide a regression on identifiers.
+
+Two retrieval paths require more work than one. For a field with guaranteed exact identifiers, a direct lookup may be a simpler first step. For ambiguous queries, the merged result can feed a reranker in the next stage.
+
+## Takeaway
+
+Hybrid search brings complementary candidates together. The combined ranking still needs evaluation against the questions your product receives.
+
+## Further reading
+
+- [Elastic hybrid search guide](https://www.elastic.co/docs/solutions/search/hybrid-search)

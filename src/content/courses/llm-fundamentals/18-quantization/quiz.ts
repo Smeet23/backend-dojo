@@ -1,0 +1,95 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-quantization-estimate-raw-weight-savings",
+    lectures: [18],
+    tags: ["quantization"],
+    type: "number",
+    prompt: "A model has 6 billion weights. You move its stored weights from 16 bits each to 4 bits each. Ignoring metadata and all other memory, how many decimal GB of raw weight storage do you save? Eight bits make a byte. One GB is 1 billion bytes.",
+    answer: 9,
+    unit: "GB",
+    explanation: "The original weights take 12 GB. The low-bit weights take 3 GB. The difference is 9 GB.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-quantization-4",
+    lectures: [18],
+    tags: ["quantization"],
+    type: "scenario",
+    prompt: "A 4-bit version of your local model fits on the target laptop. The team is considering replacing the larger version for receipt extraction.",
+    fields: [
+      {
+        label: "What did weight quantization directly reduce?",
+        options: [
+          "Bits used to represent the weights",
+          "Number of transformer blocks",
+          "Number of input examples per receipt",
+        ],
+        answer: "Bits used to represent the weights",
+      },
+      {
+        label: "What would you compare before switching?",
+        options: [
+          "File size alone",
+          "The models’ output tone alone",
+          "Accuracy on receipts and runtime and memory on that laptop",
+        ],
+        answer: "Accuracy on receipts and runtime and memory on that laptop",
+      },
+    ],
+    explanation: "Quantization shrinks the representation. The intended device and actual extraction task are what matter for a deployment decision.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-quantization-choose-the-benchmarks",
+    lectures: [18],
+    tags: ["quantization"],
+    type: "multiple",
+    prompt: "A low-bit model has a smaller download. Which checks would help you decide whether it meets the product’s needs on a laptop?",
+    answers: [
+      "Run accuracy checks on representative inputs, including difficult cases",
+      "Measure latency and memory on the target laptop",
+    ],
+    options: [
+      "Measure latency and memory on the target laptop",
+      "Run accuracy checks on representative inputs, including difficult cases",
+      "Test quality only on the examples used to select the model",
+      "Treat a smaller archive as a measurement of response speed",
+    ],
+    explanation: "Storage, runtime, and answer quality are separate results. Check performance and accuracy where the model will be used.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-quantization-interpret-an-inference-benchmark",
+    lectures: [18],
+    tags: ["quantization"],
+    type: "mcq",
+    prompt: "A 4-bit model fits in memory and is slower than an 8-bit version on the same laptop. Why can this happen?",
+    answer: "The runtime or hardware may handle the 4-bit format less efficiently",
+    options: [
+      "The lower-bit format must have added transformer layers",
+      "A smaller format always reduces compute, so the test result is impossible",
+      "Lower precision can change storage size only when the model is retrained",
+      "The runtime or hardware may handle the 4-bit format less efficiently",
+    ],
+    explanation: "The size of stored weights is only one part of runtime. Hardware support and conversions can affect actual performance.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-quantization-find-what-can-stay-the-same",
+    lectures: [18],
+    tags: ["quantization"],
+    type: "mcq",
+    prompt: "A tool quantizes a pretrained model’s weights from 16 bits to 8 bits without changing its architecture. What should you expect?",
+    answer: "The same number of weights represented with fewer bits each",
+    options: [
+      "A shorter context window because the weights are smaller",
+      "An adapter with one trainable weight for every original weight",
+      "The same number of weights represented with fewer bits each",
+      "Half as many weights with the same precision",
+    ],
+    explanation: "Weight representation changes. The architecture and the number of weights can stay the same.",
+    lessonAnchor: "what-it-means",
+  },
+];

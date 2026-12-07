@@ -1,0 +1,96 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-hnsw-indexes-measure-exact-overlap",
+    lectures: [6],
+    tags: ["hnsw-indexes"],
+    type: "number",
+    prompt: "An exact search returns ten distinct neighbors. HNSW returns eight of those same neighbors in its top ten, along with two other results. What is the overlap with the exact top ten, as a percentage?",
+    answer: 80,
+    unit: "percent",
+    explanation: "Eight of the ten exact neighbors appeared, so the overlap is 8 ÷ 10 = 80%.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-hnsw-indexes-trace-the-graph",
+    lectures: [6],
+    tags: ["hnsw-indexes"],
+    type: "order",
+    prompt: "Arrange the simplified steps of an HNSW search.",
+    steps: [
+      "Start from an entry point in a sparse upper layer",
+      "Move toward promising neighbors and descend through the layers",
+      "Explore a more detailed neighborhood near the query",
+      "Return the closest candidates found",
+    ],
+    explanation: "The sparse layers help move quickly across the collection. Denser layers refine the search near promising points.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-hnsw-indexes-recover-a-missed-neighbor",
+    lectures: [6],
+    tags: ["hnsw-indexes"],
+    type: "scenario",
+    prompt: "Exact search finds the support paragraph you expect. HNSW misses it on some representative questions, and the response budget has room for more work.",
+    fields: [
+      {
+        label: "What would you try?",
+        options: [
+          "Explore more candidates at search time",
+          "Discard the exact-search results",
+          "Rename the relevant article without reindexing",
+        ],
+        answer: "Explore more candidates at search time",
+      },
+      {
+        label: "What would you measure?",
+        options: [
+          "The number of characters in the final answer",
+          "The number of articles with a matching title",
+          "Neighbor overlap and latency with the same query set",
+        ],
+        answer: "Neighbor overlap and latency with the same query set",
+      },
+    ],
+    explanation: "Increasing search effort may find more of the exact neighbors while adding latency. Measure both.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-hnsw-indexes-choose-conditions-for-a-benchmark",
+    lectures: [6],
+    tags: ["hnsw-indexes"],
+    type: "multiple",
+    prompt: "Which conditions should a team include when evaluating an approximate index before a busy launch?",
+    options: [
+      "The generated answer length as the only metric",
+      "Narrow metadata filters common in the product",
+      "Representative traffic and concurrency",
+      "A small exact-search reference using the same queries",
+      "Only one unfiltered query against a tiny test collection",
+    ],
+    answers: [
+      "Representative traffic and concurrency",
+      "Narrow metadata filters common in the product",
+      "A small exact-search reference using the same queries",
+    ],
+    explanation: "A representative benchmark covers the conditions the search will face and provides a comparable exact result set.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-hnsw-indexes-separate-overlap-and-relevance",
+    lectures: [6],
+    tags: ["hnsw-indexes"],
+    type: "mcq",
+    prompt: "An HNSW run matches all five exact neighbors. None of those passages answers the original question. What conclusion fits both observations?",
+    options: [
+      "The approximate index matched the exact ranking well, while the search still missed useful evidence",
+      "Perfect neighbor overlap proves the answer will be grounded",
+      "The only possible problem is that HNSW explored too few candidates",
+      "HNSW must replace all matching embeddings",
+    ],
+    answer: "The approximate index matched the exact ranking well, while the search still missed useful evidence",
+    explanation: "Exact neighbors are a reference for approximation, not the same thing as evidence judged relevant to the question.",
+    lessonAnchor: "example",
+  },
+];

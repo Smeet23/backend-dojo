@@ -1,0 +1,36 @@
+## Fit a model on a smaller machine
+
+You want a local assistant to run on a machine with limited memory. The model fits on disk, but loading its weights and making a request puts too much pressure on available memory. A quantized copy stores the weights with fewer bits.
+
+## What it means
+
+**Quantization** represents numerical values using a smaller set of possible values. Many original numbers are mapped to nearby representable values. Formats can store additional information, such as scale factors, to approximate the original numbers during computation.
+
+Think of rounding prices to the nearest dollar. The numbers are cheaper to write in a simpler format, and fine differences can disappear. Model quantization uses numerical formats designed for the model, but the same precision trade-off is useful to keep in mind.
+
+## Example
+
+Consider one billion weights. Ignore metadata and all other memory for this calculation.
+
+| Weight format | Raw storage |
+| --- | ---: |
+| 16 bits per weight | About 2 GB |
+| 8 bits per weight | About 1 GB |
+| 4 bits per weight | About 0.5 GB |
+
+The 4-bit copy still has one billion weights. Each weight uses a smaller representation. Actual memory will also include format metadata, model execution state, and the KV cache for active requests.
+
+## Where it shows up
+
+Try quantization when you want a model to fit on a laptop, use a smaller GPU, or serve more work within a memory budget. Measure accuracy, memory, and latency on the machine you plan to use. A smaller format can speed some deployments when the runtime and hardware support it well. If the system spends time converting low-bit values, the performance result can differ.
+
+Keep a few test cases where small differences matter, such as extracting exact product codes or choosing between similar support categories.
+
+## Takeaway
+
+Quantization trades numerical precision for a smaller representation. Check model quality and real resource use together.
+
+## Further reading
+
+- [DeepLearning.AI quantization short course](https://www.deeplearning.ai/courses/quantization-fundamentals)
+- [Hugging Face bitsandbytes guide](https://huggingface.co/docs/transformers/main/en/quantization/bitsandbytes)

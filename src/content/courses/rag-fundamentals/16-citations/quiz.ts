@@ -1,0 +1,100 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-citations-identify-the-verifiable-claims",
+    lectures: [16],
+    tags: ["citations"],
+    type: "multiple",
+    prompt: "A cited section says “Exports finish asynchronously. A link is emailed once the file is ready.” Which claims can that section support?",
+    options: [
+      "The link expires after 24 hours",
+      "Exports always finish within five minutes",
+      "The download link is emailed when the file is ready",
+      "Only workspace admins can start an export",
+      "Exports finish asynchronously",
+    ],
+    answers: [
+      "Exports finish asynchronously",
+      "The download link is emailed when the file is ready",
+    ],
+    explanation: "The linked text supports the processing mode and delivery. Each other claim needs evidence of its own.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-citations-spot-an-invented-reference",
+    lectures: [16],
+    tags: ["citations"],
+    type: "mcq",
+    prompt: "The answer cites section ID R17. The evidence supplied to the model contained only R12 and R15. What can the app determine without interpreting any sentences?",
+    options: [
+      "All the claims are false",
+      "The demand in the customer’s question is impossible",
+      "R17 must be another name for R15",
+      "R17 is outside the set of allowed references for this answer",
+    ],
+    answer: "R17 is outside the set of allowed references for this answer",
+    explanation: "Validate citation IDs against the evidence actually supplied before interpreting whether the passages support any claims.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-citations-verify-a-citation",
+    lectures: [16],
+    tags: ["citations"],
+    type: "order",
+    prompt: "The model generates an answer with reference IDs. Put the checks in order before displaying a link.",
+    steps: [
+      "Confirm the ID belongs to evidence supplied for this request",
+      "Open the original location for that reference",
+      "Check that the passage supports the sentence being cited",
+      "Display the verified link alongside the claim",
+    ],
+    explanation: "An allowed ID and a passage that supports the statement are two different requirements.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-citations-answer-only-what-is-supported",
+    lectures: [16],
+    tags: ["citations"],
+    type: "scenario",
+    prompt: "The expiry section says a link lasts 24 hours. The separate permissions section is absent. The customer asks how long the link lasts and who can renew it.",
+    fields: [
+      {
+        label: "What can be answered with evidence?",
+        options: [
+          "Every plan can renew links",
+          "The link lasts 24 hours, citing the expiry section",
+          "Members can renew it for 24 hours",
+        ],
+        answer: "The link lasts 24 hours, citing the expiry section",
+      },
+      {
+        label: "How should the missing permission fact be handled?",
+        options: [
+          "Cite the expiry section for the permission claim",
+          "Choose the most common role and present it as policy",
+          "Say that the available source does not establish who can renew",
+        ],
+        answer: "Say that the available source does not establish who can renew",
+      },
+    ],
+    explanation: "Give the supported part and identify the gap. Each claim requires evidence that applies to it.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-citations-keep-the-location-and-version",
+    lectures: [16],
+    tags: ["citations"],
+    type: "mcq",
+    prompt: "The help center serves two policy versions at once. What should a citation carry so the reader can verify the same passage that the model used?",
+    options: [
+      "Only the site’s home page",
+      "The text of the user’s question as a link title",
+      "A location and version for the original evidence",
+      "Only the ranking score for the passage",
+    ],
+    answer: "A location and version for the original evidence",
+    explanation: "A stable location and version make it possible to check the same source text later.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

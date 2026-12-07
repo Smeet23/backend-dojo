@@ -1,0 +1,36 @@
+## A PDF table looks right until you extract the words
+
+The source PDF lists export limits for Free and Pro plans. The pages look fine. Your parser reads columns in the wrong order, and the indexed text puts Pro limits next to the Free label. A search result can be relevant and the answer can quote it faithfully while still giving the wrong limit.
+
+## What it means
+
+**Document parsing** converts a source format such as PDF, HTML, or Word into text and structure the retrieval pipeline can use. A parser may preserve headings, list items, tables, and anchors. Scanned documents may need optical character recognition, or **OCR**, to turn visible page images into text.
+
+Parsing determines what facts reach chunking and search. Errors in reading order, table layout, or OCR can change what a passage means before the embedding model ever sees it.
+
+## Example
+
+The PDF has a two-column table.
+
+| Plan | Daily exports |
+| --- | ---: |
+| Free | 3 |
+| Pro | 20 |
+
+The extracted output should preserve “Free → 3” and “Pro → 20.” A flat string such as “Free Pro 3 20” leaves those relationships implicit. Keep rows or another structured representation, and record the page or section so a reviewer can check the original.
+
+If a customer receives the wrong limit, inspect the original PDF and extracted passage side by side. If the passage already attaches 20 to Free, re-extract or correct the parsed source before tuning search.
+
+## Where it shows up
+
+Parsing matters when importing tables, multi-column manuals, scanned receipts, or policy PDFs with headers and footnotes. Sample pages from each source format. Check whether headings, numbers, reading order, and key table relationships survive.
+
+Keep source locations and versions with extracted content. This helps with citations and makes it easier to identify which extraction produced a surprising answer.
+
+## Takeaway
+
+Inspect the extracted representation before indexing it. Retrieval can only find facts in the form it was given.
+
+## Further reading
+
+- [Docling project and examples](https://github.com/docling-project/docling)

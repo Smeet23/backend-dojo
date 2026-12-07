@@ -1,0 +1,34 @@
+## Follow relationships that span several records
+
+A support lead asks “Which integrations depend on the Export service, and which teams own them?” One document lists integrations. Another lists service dependencies. A third names their owners. The answer needs information connected across documents.
+
+## What it means
+
+**GraphRAG** uses a graph of entities and relationships to help retrieve answer context. An entity is a named thing such as a team, service, or integration. A relationship connects entities, such as **uses** or **owned by**. The graph can help the system gather related information across several source passages.
+
+Implementations vary. Microsoft’s GraphRAG includes local search around entities and global search over summaries of groups of related entities. These offer ways to answer focused relationship questions and broader questions about patterns in a collection.
+
+## Example
+
+Suppose the index captures these relationships and keeps a source reference for each.
+
+| Entity | Relationship | Entity |
+| --- | --- | --- |
+| Reports integration | uses | Export service |
+| Reports integration | owned by | Analytics team |
+| Scheduled digest | uses | Export service |
+| Scheduled digest | owned by | Messaging team |
+
+Starting at **Export service**, traverse to the integrations that use it and follow their ownership relationships. Fetch the source passages for those edges before composing the answer. If a service has two names in the docs, make sure they resolve to the same entity only when the evidence supports that mapping.
+
+## Where it shows up
+
+Try graph-assisted retrieval when questions often ask how named things relate or require joining clues across documents. For “What does E-14 mean?”, a focused document search may be simpler. Evaluate a graph approach on real relationship questions and check the extracted links, since a stale owner or mistaken edge can affect many answers.
+
+## Takeaway
+
+A graph gives retrieval a way to follow relationships. Keep source evidence for the links you rely on.
+
+## Further reading
+
+- [Microsoft GraphRAG repository](https://github.com/microsoft/graphrag)

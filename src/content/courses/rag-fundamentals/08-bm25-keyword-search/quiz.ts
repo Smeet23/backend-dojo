@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-bm25-keyword-search-choose-the-stronger-term",
+    lectures: [8],
+    tags: ["bm25-keyword-search"],
+    type: "mcq",
+    prompt: "In a corpus of printer manuals, “printer” occurs on almost every page. “PX-47” occurs in two pages. Which term is likely to be more informative to BM25?",
+    options: [
+      "PX-47, assuming the analyzer preserves a useful searchable form",
+      "The decision depends only on which term contains more letters",
+      "Printer, because it occurs more often across the corpus",
+      "Both contribute equally whenever they appear once",
+    ],
+    answer: "PX-47, assuming the analyzer preserves a useful searchable form",
+    explanation: "BM25 gives rarity across the collection weight. Verify how the code is analyzed before relying on it.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-bm25-keyword-search-reason-about-keyword-ranks",
+    lectures: [8],
+    tags: ["bm25-keyword-search"],
+    type: "multiple",
+    prompt: "Which observations fit the ideas behind BM25?",
+    options: [
+      "A concentrated match in a short field can score well",
+      "Repeating the same term gives diminishing gains",
+      "All document lengths are treated independently of scoring",
+      "A relevant paraphrase with no shared indexed terms must score high",
+      "A rare matching model code can outweigh a common product term",
+    ],
+    answers: [
+      "A rare matching model code can outweigh a common product term",
+      "Repeating the same term gives diminishing gains",
+      "A concentrated match in a short field can score well",
+    ],
+    explanation: "BM25 uses term rarity, occurrence, and length. A semantic match can still have weak keyword overlap.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-bm25-keyword-search-keep-the-dash",
+    lectures: [8],
+    tags: ["bm25-keyword-search"],
+    type: "scenario",
+    prompt: "Searching PX-47 also returns PX-91 near the top. Your analyzer splits both codes at the dash, and this query requires an exact ID.",
+    fields: [
+      {
+        label: "What would you add for that lookup?",
+        options: [
+          "An exact identifier field or direct lookup",
+          "A longer answer prompt",
+          "An arbitrary boost to article length",
+        ],
+        answer: "An exact identifier field or direct lookup",
+      },
+      {
+        label: "What should you test?",
+        options: [
+          "Only one known successful query",
+          "Codes that share a prefix but have different values",
+          "Only queries that omit the code",
+        ],
+        answer: "Codes that share a prefix but have different values",
+      },
+    ],
+    explanation: "A separate exact lookup preserves the full code and lets you test failures where partial matches look similar.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-bm25-keyword-search-inspect-a-keyword-miss",
+    lectures: [8],
+    tags: ["bm25-keyword-search"],
+    type: "order",
+    prompt: "Order the investigation when an article visibly contains a code but keyword search misses it.",
+    steps: [
+      "Choose a known query and source article",
+      "Inspect how the analyzer tokenizes the query and article",
+      "Change the relevant field or analyzer if the mismatch is confirmed",
+      "Rerun the lookup against the rebuilt data",
+    ],
+    explanation: "Inspect indexed and query tokens before deciding which change to make. Restore comparability by rebuilding and retesting.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-bm25-keyword-search-when-a-word-match-is-weak",
+    lectures: [8],
+    tags: ["bm25-keyword-search"],
+    type: "mcq",
+    prompt: "A manual says “replace the toner cartridge.” Customers search “put in new ink.” The wording rarely overlaps. What would you compare against BM25?",
+    options: [
+      "A larger maximum reply length",
+      "Dropping all rare terms from the query",
+      "Sorting exact titles in alphabetical order",
+      "Embedding search or a keyword query enriched with equivalent terminology",
+    ],
+    answer: "Embedding search or a keyword query enriched with equivalent terminology",
+    explanation: "Embedding search and careful rewriting can bridge wording differences that hurt simple term matches.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

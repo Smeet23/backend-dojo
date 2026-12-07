@@ -9,6 +9,10 @@ import { course as hldCourse, lectures as hldLectures } from "./hld/lectures";
 import { lessons as hldLessons } from "./hld/registry";
 import { course as langgraphCourse, lectures as langgraphLectures } from "./langgraph/lectures";
 import { lessons as langgraphLessons } from "./langgraph/registry";
+import { course as llm_fundamentalsCourse, lectures as llm_fundamentalsLectures } from "./llm-fundamentals/lectures";
+import { lessons as llm_fundamentalsLessons } from "./llm-fundamentals/registry";
+import { course as rag_fundamentalsCourse, lectures as rag_fundamentalsLectures } from "./rag-fundamentals/lectures";
+import { lessons as rag_fundamentalsLessons } from "./rag-fundamentals/registry";
 import { course as system_designCourse, lectures as system_designLectures } from "./system-design/lectures";
 import { lessons as system_designLessons } from "./system-design/registry";
 
@@ -24,5 +28,7 @@ export const courses: CourseContent[] = [
   { course: backendCourse, lectures: backendLectures, lessons: backendLessons },
   { course: hldCourse, lectures: hldLectures, lessons: hldLessons },
   { course: langgraphCourse, lectures: langgraphLectures, lessons: langgraphLessons },
+  { course: llm_fundamentalsCourse, lectures: llm_fundamentalsLectures, lessons: llm_fundamentalsLessons },
+  { course: rag_fundamentalsCourse, lectures: rag_fundamentalsLectures, lessons: rag_fundamentalsLessons },
   { course: system_designCourse, lectures: system_designLectures, lessons: system_designLessons },
 ];

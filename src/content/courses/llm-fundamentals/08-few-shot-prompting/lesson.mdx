@@ -1,0 +1,36 @@
+## Teaching a ticket classifier what your team means
+
+A support team labels password complaints **Account**, duplicate charges **Billing**, and stuck exports **Technical**. The labels sound obvious until a customer writes “I can’t log in to download my invoice.” Different reviewers could focus on different parts. You can give the model a few examples of how your team makes that call.
+
+## What it means
+
+**Few-shot prompting** puts a small number of example inputs and outputs into the prompt. These demonstrations show the expected format and how the task handles typical cases or edge cases. The examples are context for the current request. The trained weights stay the same.
+
+A useful starting point is an instruction that names the job and label choices. Add demonstrations if the model struggles with the team’s interpretation of a label or returns outputs in an unexpected format.
+
+## Example
+
+Tell the classifier to label the issue that blocks the customer’s next step, then show examples.
+
+| Example shown to the model | Expected label |
+| --- | --- |
+| I forgot my password. | Account |
+| I was charged twice for one renewal. | Billing |
+| The report export stays at 0%. | Technical |
+| I need my invoice but I am locked out. | Account |
+
+Now give it “The login link is expired and I need my receipt.” The last demonstration shows why **Account** is a good fit even though the ticket mentions a receipt. The blocker is access to the account.
+
+## Where it shows up
+
+Try examples for support routing, writing in a product’s tone, or converting messy names into a consistent format. Choose examples that represent the task’s actual differences. Four examples of billing issues leave account and technical boundaries underrepresented.
+
+Compare the prompt with and without demonstrations on tickets you kept out of the prompt. If examples help, keep the ones that teach useful distinctions. Each also consumes input tokens.
+
+## Takeaway
+
+Demonstrate the behaviors the model has to distinguish. Evaluate on new examples to see whether it learned the pattern for this request.
+
+## Further reading
+
+- [Google Gemini prompt design strategies](https://aistudio.google.com/docs/prompting-strategies)

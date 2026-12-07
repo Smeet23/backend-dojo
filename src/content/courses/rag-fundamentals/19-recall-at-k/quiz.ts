@@ -1,0 +1,97 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-recall-at-k-calculate-recall-with-misses",
+    lectures: [19],
+    tags: ["recall-at-k"],
+    type: "number",
+    prompt: "A question has five distinct labeled relevant passages. Three appear in the first eight results. What is Recall@8 as a percentage?",
+    answer: 60,
+    unit: "percent",
+    explanation: "Recall@8 is 3 ÷ 5 = 60%. The denominator includes the two known relevant passages outside the first eight.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-recall-at-k-distinguish-coverage-from-precision",
+    lectures: [19],
+    tags: ["recall-at-k"],
+    type: "mcq",
+    prompt: "Your top five contain two relevant passages. The labels identify four relevant passages overall. Which statement is correct?",
+    options: [
+      "Recall@5 is 50% and precision@5 is 40%",
+      "Recall@5 is 40% and precision@5 is 50%",
+      "Both are 50% because four relevant passages are known",
+      "Both are 40% because five results were returned",
+    ],
+    answer: "Recall@5 is 50% and precision@5 is 40%",
+    explanation: "Recall divides by all known relevant passages. Precision divides by the five returned positions.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-recall-at-k-set-the-stage-cutoffs",
+    lectures: [19],
+    tags: ["recall-at-k"],
+    type: "scenario",
+    prompt: "A pipeline retrieves 30 candidates for reranking. The answer model reads only the final four.",
+    fields: [
+      {
+        label: "What cutoff should you use to measure first-stage coverage?",
+        options: [
+          "Recall@1 from the generated answer",
+          "Recall@30 before reranking",
+          "Recall@4 over the raw input as the sole stage metric",
+        ],
+        answer: "Recall@30 before reranking",
+      },
+      {
+        label: "What measures evidence coverage in the final prompt?",
+        options: [
+          "The number of words in the prompt",
+          "Recall@30 calculated from the original candidates only",
+          "Recall@4 after reranking",
+        ],
+        answer: "Recall@4 after reranking",
+      },
+    ],
+    explanation: "The stage determines the cutoff. Use the candidate count for the next retrieval step and the evidence count for the actual answer prompt.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-recall-at-k-make-a-fair-comparison",
+    lectures: [19],
+    tags: ["recall-at-k"],
+    type: "multiple",
+    prompt: "Which settings make recall comparisons between two indexes interpretable?",
+    options: [
+      "Use the same meaning for k and the same cutoff",
+      "Apply the same rule for queries with no known relevant passages",
+      "Count all retrieved passages as relevant on the more expensive index",
+      "Change the evaluation cases for the second index",
+      "Use the same labeled questions and relevance judgments",
+    ],
+    answers: [
+      "Use the same labeled questions and relevance judgments",
+      "Use the same meaning for k and the same cutoff",
+      "Apply the same rule for queries with no known relevant passages",
+    ],
+    explanation: "Matching the judged set and conventions makes changes in recall meaningful.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-recall-at-k-interpret-a-perfect-retrieval-score",
+    lectures: [19],
+    tags: ["recall-at-k"],
+    type: "mcq",
+    prompt: "A query’s Recall@5 is 100%. The generated response still gives the wrong return window. What should you check next?",
+    options: [
+      "Whether the generator used the retrieved passages correctly and whether the expected fact reached its input",
+      "Treat Recall@5 as a measure of response factuality",
+      "Add more unlabeled articles to the collection before checking the response",
+      "Assume the answer is right because the coverage score is perfect",
+    ],
+    answer: "Whether the generator used the retrieved passages correctly and whether the expected fact reached its input",
+    explanation: "Coverage describes found evidence. The answer still needs to use that evidence correctly.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

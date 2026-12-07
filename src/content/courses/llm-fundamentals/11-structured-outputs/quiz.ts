@@ -1,0 +1,100 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-structured-outputs-read-the-schema",
+    lectures: [11],
+    tags: ["structured-outputs"],
+    type: "multiple",
+    prompt: "The schema requires a text summary and a priority of “low”, “normal”, or “urgent”. Which outputs satisfy those stated rules?",
+    answers: [
+      "priority = urgent, summary = “Several customers cannot sign in.”",
+      "priority = low, summary = “The customer asked about a new feature.”",
+    ],
+    options: [
+      "priority = urgent, summary = “Several customers cannot sign in.”",
+      "priority = normal, summary = 3",
+      "priority = low, summary = “The customer asked about a new feature.”",
+      "priority = urgent, summary field omitted",
+      "priority = high, summary = “Several customers cannot sign in.”",
+    ],
+    explanation: "An allowed priority and a text summary satisfy the listed schema rules. A valid response shape still leaves the underlying classification to evaluate.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-structured-outputs-diagnose-the-validation-layer",
+    lectures: [11],
+    tags: ["structured-outputs"],
+    type: "mcq",
+    prompt: "Your parser reads a complete JSON object successfully. The priority is “high”, which is outside the schema’s list. Where should this be rejected?",
+    answer: "Schema validation",
+    options: [
+      "Schema validation",
+      "The JSON parser, because a string must be one of the allowed priorities",
+      "The database transaction commit alone",
+      "A check for factual accuracy in the summary",
+    ],
+    explanation: "JSON parsing checks the syntax. The schema says which string values the application accepts.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-structured-outputs-process-a-model-result",
+    lectures: [11],
+    tags: ["structured-outputs"],
+    type: "order",
+    prompt: "Trace a model result before it becomes a record in the ticket router.",
+    steps: [
+      "Confirm the response completed successfully and inspect for a refusal",
+      "Read and validate the returned fields against the schema",
+      "Check the values against the routing policy",
+      "Write the approved record",
+    ],
+    explanation: "Only a usable response should reach validation. Shape and business meaning should both be checked before writing the record.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-structured-outputs-4",
+    lectures: [11],
+    tags: ["structured-outputs"],
+    type: "scenario",
+    prompt: "An order tool receives a JSON object with the required amount field as a number. The refund amount exceeds the order’s original charge.",
+    fields: [
+      {
+        label: "Which checks could this response already have passed?",
+        options: [
+          "Verification that the refund was executed correctly",
+          "JSON parsing and the schema’s numeric type check",
+          "The rule limiting refunds to the original charge",
+        ],
+        answer: "JSON parsing and the schema’s numeric type check",
+      },
+      {
+        label: "What should happen next?",
+        options: [
+          "Reject the amount with an application rule before sending the refund",
+          "Send the refund because the field is numeric",
+          "Ask the model to add a longer explanation and then execute it",
+        ],
+        answer: "Reject the amount with an application rule before sending the refund",
+      },
+    ],
+    explanation: "Schema validation checks the contract between components. The billing application must enforce business rules before taking action.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-structured-outputs-pick-the-interface",
+    lectures: [11],
+    tags: ["structured-outputs"],
+    type: "mcq",
+    prompt: "A product needs to populate a ticket form automatically. It expects a category, summary, and a flag for human review. What interface is the strongest starting point?",
+    answer: "A supported response schema with a category enum, a text summary, and a Boolean flag",
+    options: [
+      "A prompt that requests exactly the same number of characters every time",
+      "A supported response schema with a category enum, a text summary, and a Boolean flag",
+      "A plain paragraph whose words are scanned for category names",
+      "A list of examples with an unrestricted answer format",
+    ],
+    explanation: "A schema gives the form predictable fields and types. The product should still check whether the filled values make sense.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

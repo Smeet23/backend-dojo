@@ -1,0 +1,38 @@
+import { LgSupportCheck } from "@/components/widgets/LgSupportCheck";
+
+## A support reply that confidently makes up a deadline
+
+Your workspace guide says that only admins can restore deleted folders. A customer asks how long a folder can be recovered. The assistant replies “Admins have 60 days to restore it.” That deadline sounds plausible. The guide never gave it.
+
+## What it means
+
+A **hallucination** is a claim that is false or unsupported by the evidence the answer should use. A language model can generate a plausible answer even when the information required to answer is missing. This can show up as an invented number, a citation that leads to the wrong place, or a conclusion that combines two real facts in an unsupported way.
+
+**Grounding** means tying the answer to evidence, such as the right policy excerpt or a verified tool response. Check important claims against that evidence.
+
+## Example
+
+Read this reply as two separate claims.
+
+| Claim | What the guide supports |
+| --- | --- |
+| Only admins can restore a folder. | The guide says so. |
+| Admins can restore it for 60 days. | The guide provides no deadline. |
+
+A grounded reply could say “Only workspace admins can restore it. The guide doesn’t specify a recovery deadline.” That answer gives the customer what you know and marks the missing part.
+
+The lab uses an employee leave policy. Compare answers that contain the right number, answers that invent a detail, and answers that stay grounded but leave the question unanswered.
+
+<LgSupportCheck />
+
+## Where it shows up
+
+When an assistant answers from policies, product docs, or live data, log which evidence it used so you can investigate errors. If the right paragraph never reached the model, inspect evidence retrieval. If the paragraph reached it and the answer still added a false claim, test instructions and answer verification. Include questions with missing evidence when evaluating whether the assistant knows when to abstain.
+
+## Takeaway
+
+Check each important claim against evidence. Fluency tells you how the answer reads. Grounding tells you which parts the evidence supports.
+
+## Further reading
+
+- [OpenAI research on hallucinations](https://openai.com/index/why-language-models-hallucinate/)

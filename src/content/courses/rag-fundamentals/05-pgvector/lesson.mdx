@@ -1,0 +1,37 @@
+## Add semantic search alongside the help center’s existing tables
+
+Your help articles already live in PostgreSQL. Each row has a stable ID, a product version, and a language. The team wants semantic search and wants to keep using those filters. Adding vector support to Postgres is one way to extend the current system.
+
+## What it means
+
+**pgvector** is a PostgreSQL extension for storing vectors and comparing them. A vector column gives each passage a place to store its embedding. SQL can filter other columns, sort by a vector distance, and return the nearest rows. The embedding model usually runs separately and supplies the vectors that the database stores or compares.
+
+pgvector supports exact nearest-neighbor search as well as approximate indexes such as HNSW. In a pilot, an exact query can be a starting point and a reference for evaluating an approximate index later.
+
+## Example
+
+Assume each row in `help_chunks` stores the passage text, a locale, and a vector. The application has already embedded the question. This illustrative query uses cosine distance and asks for the five closest English passages.
+
+```sql
+SELECT id, body
+FROM help_chunks
+WHERE locale = 'en'
+ORDER BY embedding <=> $1::vector
+LIMIT 5;
+```
+
+The application binds the query embedding as the parameter. The `<=>` operator measures cosine distance, so the smallest values come first. The query and stored vectors should have the required dimensions and use the same compatible embedding space.
+
+## Where it shows up
+
+Consider pgvector when passages already live in PostgreSQL and retrieval depends on SQL joins or filters. If filtered queries must keep a tight response budget at larger scale, inspect the query plan and measure the actual results before choosing an index.
+
+Pin the embedding model used for an index. Even vectors with identical dimensions can be incompatible if they came from models with different embedding spaces. Re-embed the corpus or keep a separate version when switching.
+
+## Takeaway
+
+pgvector gives SQL the ability to compare vectors. Choose the distance operator deliberately and keep query embeddings compatible with stored ones.
+
+## Further reading
+
+- [pgvector repository](https://github.com/pgvector/pgvector)

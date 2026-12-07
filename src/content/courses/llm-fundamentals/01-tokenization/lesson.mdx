@@ -1,0 +1,33 @@
+import { LlmTokenizationLab } from "@/components/widgets/LlmTokenizationLab";
+
+## Why two short tickets can cost different amounts
+
+You are building a support assistant. Most customers type “Please reset my password.” A few paste a request ID like “AUTH-8472-X” or an error message from their phone. The prompts can look equally short on screen, yet the model may count them differently. To see why, follow what happens before the model starts answering.
+
+## What it means
+
+A large language model, or **LLM**, receives a sequence of numbers. The **tokenizer** turns text into pieces called **tokens** and looks up a numeric ID for each piece in its vocabulary. For example, it might represent “unhelpful!” as “un”, “helpful”, and “!”. Each piece gets its own ID. Spaces can be separate pieces or attached to adjacent text.
+
+Models can keep common pieces in their vocabularies and use smaller pieces to represent unfamiliar words. One way to build such a vocabulary is **byte-pair encoding**, which learns to combine frequently adjacent pieces. Different training data and vocabulary choices can lead to different splits. When the model generates output IDs, the tokenizer decodes the sequence back into text.
+
+## Example
+
+In the lab, compare a common support message with an error code. Look for pieces that include a leading space, and look for the same piece receiving the same ID in both examples. These splits and IDs are illustrative. A model’s own tokenizer is the tool to use for an exact count.
+
+<LlmTokenizationLab />
+
+## Where it shows up
+
+- **Before sending a long prompt.** Count the full input, including instructions, previous messages, and pasted text. Leave room for the reply.
+- **When investigating cost.** Compare your estimate against the actual input and output usage the API reports.
+- **When changing models or supporting more languages.** Measure representative examples again. A budget that works with one tokenizer can behave differently with another.
+
+Start with a rough estimate while sketching an idea. Switch to model-specific counting when you need to accept or reject requests near a limit.
+
+## Takeaway
+
+The tokenizer defines what the model counts. Inspect the token count for the whole request when length or cost matters.
+
+## Further reading
+
+- [Hugging Face BPE lesson](https://huggingface.co/learn/llm-course/chapter6/5)

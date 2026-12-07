@@ -1,0 +1,33 @@
+## Estimate the cost of a daily support workload
+
+Your assistant costs less than a cent per request in a test. The team expects 10,000 requests a day. Before rolling it out, you want to know what that workload might cost and why longer replies can change the estimate.
+
+## What it means
+
+Hosted language models often charge by the amount of text processed and generated. Prices are commonly quoted per million tokens. **Input**, **cached input**, and **output** can carry different rates. A provider may also charge separately for other features. Use the rates and usage categories for the model you actually call.
+
+## Example
+
+Suppose a model charges **$2 per million input tokens** and **$8 per million output tokens**. Use these hypothetical rates to estimate a typical request.
+
+| Usage | Count | Rate per million | Cost |
+| --- | ---: | ---: | ---: |
+| Input | 2,000 | $2 | $0.004 |
+| Output | 500 | $8 | $0.004 |
+| Total | 2,500 | | $0.008 |
+
+Output uses one quarter as many tokens as input and costs the same in this example. At 10,000 similar requests per day, the estimate is **$80 per day**. If the typical reply grows to 1,000 output tokens, the estimate rises to **$120 per day** at the same traffic.
+
+Now suppose the API reports 2,000 input tokens and says 1,500 of them were cached. If those 1,500 are included in the total, apply the uncached rate to 500 tokens and the cached rate to 1,500.
+
+## Where it shows up
+
+Before adding a model to a product, sample usage from short, ordinary, and unusually long requests. Track the token categories separately and use the provider’s usage fields to check your estimate. When costs rise, look for a cause you can change, such as unnecessarily long responses, a growing conversation transcript, or repeated retries.
+
+## Takeaway
+
+Multiply each token count by its own rate and add the results. Estimate the typical request and inspect unusually expensive ones separately.
+
+## Further reading
+
+- [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)

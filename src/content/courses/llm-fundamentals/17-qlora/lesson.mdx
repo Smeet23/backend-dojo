@@ -1,0 +1,30 @@
+## When the model you want to adapt will barely fit
+
+Your team has a pretrained model and enough ticket labels to train a LoRA adapter. The training run runs out of GPU memory while loading the model and processing its first batches. Shrinking the storage used by the base weights can help.
+
+## What it means
+
+**QLoRA** combines LoRA adapter training with a frozen, quantized base model. In the original method, the base weights are stored using a 4-bit representation. The training system computes using higher precision where appropriate and updates the adapters. The low-bit base weights stay frozen.
+
+Picture two jobs. The base model supplies the existing capabilities, and the adapter learns changes for your task. QLoRA reduces the weight memory needed for the first job while still training the second.
+
+## Example
+
+Suppose a support classifier’s training setup needs to fit on one GPU. Dropping the batch size saves some training memory, but the higher-precision base weights still occupy most of the device. The team tests a compatible 4-bit base and trains the adapter on the same examples.
+
+It then compares two things separately. First, did the new setup fit and run? Second, did the adapted model still handle the difficult support cases? A successful training run answers the first question. A held-out task evaluation answers the second.
+
+## Where it shows up
+
+Consider QLoRA when you have chosen to adapt a model and base weight memory limits the training setup. Confirm that the framework and hardware support the quantized format. Model weights are only part of total memory. Adapter training also needs memory for intermediate computations and other training state, and long inputs or large batches can still exceed the limit.
+
+Loading a 4-bit model just to answer questions is quantized inference. The adapter training step is what makes the workflow QLoRA.
+
+## Takeaway
+
+QLoRA combines a lower-precision frozen base with trainable adapters. Check both whether training fits and whether the result works on the target task.
+
+## Further reading
+
+- [QLoRA paper](https://arxiv.org/abs/2305.14314)
+- [Hugging Face PEFT quantization](https://huggingface.co/docs/peft/main/en/developer_guides/quantization)

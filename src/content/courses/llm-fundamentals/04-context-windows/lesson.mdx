@@ -1,0 +1,42 @@
+import { LgContextBuilder } from "@/components/widgets/LgContextBuilder";
+
+## Why a support assistant forgets an order number
+
+A customer gives you order 482 in the first turn. Twenty messages later, they ask “What happened to my order?” The app still shows order 482 in the transcript. If that early message was omitted from the current model request, the assistant may have no order ID to work with.
+
+## What it means
+
+A **context window** limits how much token context the model can handle for a request. Many APIs count input and generated output against a total window. They may also have a separate maximum output limit. Check both when sizing a real request.
+
+Input can include application instructions, the current question, prior messages, excerpts from documents, and earlier tool results. A chat interface can keep a full transcript while only supplying selected parts to the model.
+
+## Example
+
+Your support app uses a model with a simplified shared budget of 8,000 tokens. You reserve 1,000 for the answer. That leaves 7,000 for input.
+
+| Input | Tokens |
+| --- | ---: |
+| Standing instructions | 400 |
+| Current question | 100 |
+| Transcript | 6,000 |
+| Help article excerpt | 1,200 |
+| Total input | 7,700 |
+
+The request exceeds the input budget by 700 tokens. You could replace older turns with a shorter summary that keeps the order ID and the decisions already made. You can also keep only the help article section that answers the question. Then count again before sending.
+
+In the simulation, step to the question about Asha’s name. Toggle between the latest message and a conversation buffer. Look at which pieces the app sends, then compare the replies.
+
+<LgContextBuilder />
+
+## Where it shows up
+
+You budget context when building long chats, asking questions about documents, or allowing tools to return large results. Protect the current question and the facts that later steps depend on. Trimming only by age can remove an earlier detail the user still expects the app to know.
+
+## Takeaway
+
+A saved transcript is a record. The context is what the model receives on this call. Reserve space for the answer and carry forward the facts it needs.
+
+## Further reading
+
+- [Anthropic context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
+- [Lost in the Middle paper](https://arxiv.org/abs/2307.03172)

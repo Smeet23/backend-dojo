@@ -1,0 +1,35 @@
+## Search thousands of passages in one request
+
+The prototype compares one query vector with twelve articles in memory. The help center is growing to hundreds of thousands of passages, and the team also needs to update and remove articles. It needs somewhere to store the vectors and search them.
+
+## What it means
+
+A **vector database** stores vectors and helps you look up nearby ones. A typical record keeps a vector, a stable ID, and metadata such as the source section, language, or plan. The record can also carry the passage itself or a pointer to it. The database uses your chosen similarity or distance measure to rank candidates.
+
+A **vector index** is the structure that speeds up searching the stored vectors. A vector database may use an index internally and also handle record updates, filters, and other operations. An exact search compares against all eligible vectors. An approximate index can reduce search work while sometimes missing a result an exact search would return.
+
+## Example
+
+For a passage titled **Expired export links**, store its embedding alongside a record like this.
+
+```text
+id             exports-expiry-v3
+document       Export reports
+section        Expired links
+locale         en
+source version 3
+```
+
+When the user asks “Can I renew an old download link?”, encode their question, search the relevant collection, and request the top five candidates. For each hit, use the ID or source reference to retrieve the current text and cite it. If the article changes, update the stored text and regenerate its vector from the new content.
+
+## Where it shows up
+
+Use a vector-capable store when many queries need a repeatable way to search a changing corpus. A small collection can start with exact comparisons. Measure the latency and the quality of candidates before changing the search method. Also plan how records are removed, replaced, or rebuilt when you change the embedding model.
+
+## Takeaway
+
+The database retrieves nearby candidates. Your embedding model, source data, and search settings determine whether those candidates are useful.
+
+## Further reading
+
+- [Qdrant quickstart](https://qdrant.tech/documentation/quickstart/)

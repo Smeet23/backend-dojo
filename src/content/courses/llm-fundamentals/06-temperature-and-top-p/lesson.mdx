@@ -1,0 +1,35 @@
+import { LlmSamplingLab } from "@/components/widgets/LlmSamplingLab";
+
+## Why the same prompt can produce different replies
+
+Ask a writing assistant for a subject line about an upcoming maintenance window. One reply says “Scheduled maintenance on Friday.” Another says “Friday maintenance update.” Both are reasonable. The model assigns scores to possible next tokens, and sampling controls how the application chooses among them.
+
+## What it means
+
+**Temperature** changes how much the scores favor the most likely tokens. Lower positive temperature concentrates more probability on high-scoring tokens. Higher temperature spreads probability more evenly among candidates.
+
+**Top-p** limits which candidates are eligible. Sort by probability, then keep just enough of the highest-probability candidates to reach the threshold. Sample from those candidates after adjusting their probabilities to sum to one. The number of candidates can change from one token to the next.
+
+## Example
+
+Say the probabilities for four possible opening words are 60%, 25%, 10%, and 5%. At **top-p = 0.80**, the first candidate alone reaches 60%, and the first two together reach 85%. The sampler keeps those two. A threshold of 0.95 keeps the first three.
+
+Start the simulation at temperature **1** and top-p **80%**. Then lower the temperature and watch how many candidates are needed to reach the same cutoff. The lab shows the probability before filtering and the chance of choosing a token after filtering.
+
+<LlmSamplingLab />
+
+## Where it shows up
+
+- **Drafting options for a human.** Try more variety when several answers can be equally useful, such as subject lines or product descriptions.
+- **Narrow tasks.** For ticket classification or record extraction, start with settings that favor the highest-scoring tokens. Use structured output and business validation when the result feeds software.
+- **Debugging quality.** Hold the prompt, model, and other settings fixed while testing one control. Judge the answers on real task examples.
+
+A more concentrated selection can repeat the same mistake reliably. Evaluate correctness by checking the output against the task and its evidence.
+
+## Takeaway
+
+Temperature changes the probability distribution. Top-p cuts the candidate list at a cumulative probability threshold.
+
+## Further reading
+
+- [Hugging Face generation parameters](https://huggingface.co/docs/transformers/main_classes/text_generation)

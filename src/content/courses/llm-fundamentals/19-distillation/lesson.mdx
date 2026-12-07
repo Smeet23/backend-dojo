@@ -1,0 +1,35 @@
+## Train a smaller model for a job you understand
+
+A large model routes support tickets accurately but is expensive to run for every incoming message. Most tickets fit a stable set of categories. The team wants to see whether a smaller model can learn how the larger model handles that narrower job.
+
+## What it means
+
+**Distillation** is training a student model with signals from a teacher model. Classical knowledge distillation can use the teacher’s probabilities over answers as training targets. For language models, a related approach trains on teacher-generated outputs. The teacher provides examples of behavior that the student can learn from.
+
+The student performs the task after training. It can often be served by itself. Its results still depend on the training examples, the quality of the teacher, and what the smaller model can learn.
+
+## Example
+
+A ticket says “I can’t log in to see my invoice.” The teacher gives these scores.
+
+| Category | Teacher probability |
+| --- | ---: |
+| Account | 65% |
+| Billing | 30% |
+| Other | 5% |
+
+A single label gives the student **Account**. The probability distribution also signals that **Billing** is a plausible alternative. For a generative use case, the teacher could instead produce example responses for the student’s training set.
+
+## Where it shows up
+
+Consider distillation when you have a clear task and can measure the cost or latency benefit of serving a different model. Compare the student and teacher on held-out examples labeled or reviewed independently. Include cases the teacher handles poorly, since the student can reproduce those errors.
+
+Quantization changes how a model’s numbers are stored. Distillation involves another training process that uses the teacher as a source of learning targets.
+
+## Takeaway
+
+The teacher supplies a training signal. The student earns its place by meeting the task’s quality, cost, and latency needs on its own.
+
+## Further reading
+
+- [PyTorch distillation tutorial](https://docs.pytorch.org/tutorials/beginner/knowledge_distillation_tutorial.html)

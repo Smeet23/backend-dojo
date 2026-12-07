@@ -1,0 +1,33 @@
+## How autocomplete uses the sentence so far
+
+A calendar assistant is drafting “Your check-in is at 3”. The next piece might be “pm”, “:”, or something else. To choose well, the model needs information from the request, the words it has already written, and their order. A transformer is the architecture that turns those pieces into scores for the next token.
+
+## What it means
+
+For a typical text-generating transformer, the work proceeds in four parts.
+
+1. **Represent the tokens.** Each token ID starts as a vector of numbers called an **embedding**. The model also incorporates information about each token’s position.
+2. **Use the context.** Attention lets a position draw information from other allowed positions. The last position can use clues from both the original prompt and the draft.
+3. **Refine the representation.** A feed-forward network transforms each position’s representation. A stack of transformer blocks repeats the attention and transformation steps.
+4. **Score possible continuations.** The final representation at the last position is used to score tokens in the vocabulary. The generation settings decide which token to select.
+
+A transformer is the network that does this work. The tokenizer prepares its input and decodes its output.
+
+## Example
+
+Suppose the request includes “Check-in begins at 3:00 p.m.” and asks for a reminder. After generating “Your check-in is at 3”, the model scores continuations using both that draft and the supplied time. It might choose a colon, then “00”, then a piece representing “ p.m.”. At each step, it works with the sequence it has so far.
+
+The exact token pieces depend on the tokenizer. The sequence of operations is what matters here. Think **tokens → representations → next-token scores → one selected token**.
+
+## Where it shows up
+
+When a streaming API returns a reply piece by piece, you are seeing the result of repeated token generation. If an answer takes too long to finish, check whether the app is asking for unnecessarily long replies. If the first part is slow to appear, examine how much work the server must do on the prompt before it can produce an initial token.
+
+## Takeaway
+
+A text-generating transformer repeatedly uses the sequence so far to produce scores for the next token. That repeated loop explains why prompt size and response length affect different parts of a request.
+
+## Further reading
+
+- [Karpathy builds GPT](https://www.youtube.com/watch?v=kCc8FmEb1nY)
+- [Raschka's chapter 4 notebooks](https://github.com/rasbt/LLMs-from-scratch/tree/main/ch04)

@@ -1,0 +1,96 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-context-windows-apply-both-limits",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "number",
+    prompt: "An API has a 12,000-token shared context window and a separate 1,500-token output limit. The full input uses 9,000 tokens. What is the largest reply you could request within both limits?",
+    answer: 1500,
+    unit: "tokens",
+    explanation: "The shared window leaves 3,000 tokens, but the separate output limit caps the reply at 1,500.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-context-windows-what-takes-up-space",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "multiple",
+    prompt: "A chat app assembles one model request. Which listed items count toward its input if included as text?",
+    answers: [
+      "The standing instruction for the support assistant",
+      "A tool result containing the order status",
+      "The current customer question",
+    ],
+    options: [
+      "A tool result containing the order status",
+      "The answer yet to be generated",
+      "A message saved in the database and omitted from this request",
+      "The standing instruction for the support assistant",
+      "The current customer question",
+    ],
+    explanation: "Instructions, tool text, and the current question are input. An unsent record consumes no input space, and the future answer must be budgeted as output.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "llmf-context-windows-4",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "scenario",
+    prompt: "A support bot with a shared 16,000-token window receives a 14,500-token input. The app needs space for a 2,000-token reply, and the oldest turns include the customer’s order ID.",
+    fields: [
+      {
+        label: "How much input must the app free at minimum?",
+        options: [
+          "1,500 tokens",
+          "2,000 tokens",
+          "500 tokens",
+        ],
+        answer: "500 tokens",
+      },
+      {
+        label: "Which edit protects the task?",
+        options: [
+          "Drop the current question to preserve the transcript",
+          "Summarize older turns while keeping the order ID and current question",
+          "Drop the earliest 500 tokens without inspecting them",
+        ],
+        answer: "Summarize older turns while keeping the order ID and current question",
+      },
+    ],
+    explanation: "The input budget is 14,000 tokens after reserving 2,000 for the reply. Shorten the input by at least 500 tokens while keeping the identifiers and the current question.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-context-windows-missing-id-in-trace",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "mcq",
+    prompt: "The full transcript shows that a customer gave an order ID, but the model trace for the current turn contains only the latest question. Which diagnosis fits the trace?",
+    answer: "This request omits the fact the model needs",
+    options: [
+      "The app must switch tokenizers before it can send earlier text",
+      "This request omits the fact the model needs",
+      "The order ID exhausted the model’s output limit",
+      "The model saw the order ID and deliberately forgot it during training",
+    ],
+    explanation: "The visible transcript can be larger than the input the app sends. Include the relevant order ID in the current request.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-context-windows-fit-a-request",
+    lectures: [4],
+    tags: ["context-windows"],
+    type: "order",
+    prompt: "You know the provider’s limits and must set aside the reply space before deciding whether your document question fits. Put the steps in order.",
+    steps: [
+      "Reserve room for the intended answer",
+      "Measure the planned input against the remaining budget",
+      "Shorten the input while keeping evidence needed for the question",
+      "Recount the revised request and send it if it fits",
+    ],
+    explanation: "The budget determines whether the draft fits. After trimming you need to verify the revised input against the same limit.",
+    lessonAnchor: "example",
+  },
+];

@@ -1,0 +1,30 @@
+## Find nearby passages without checking every one
+
+An exact comparison works well on a few thousand help passages. Once the collection grows, the team finds that vector searches take too long under load. It needs a way to search fewer candidates while still finding most of the passages that exact search would return.
+
+## What it means
+
+**HNSW**, or **Hierarchical Navigable Small World**, is an approximate nearest-neighbor index. It connects vectors into a graph. The upper layers have fewer points and let a search make long moves through the collection. Lower layers have more points and let it explore a promising neighborhood in more detail.
+
+At search time, the algorithm starts at an entry point, moves toward closer vectors, and descends through the layers. It explores some candidates and can miss a neighbor that exhaustive comparison would find. Exploring more candidates can improve recall at the expense of extra search work.
+
+## Example
+
+Your query is “How do I rotate an API token?” In an exact search, the database compares its vector with every eligible passage. In an HNSW search, the query may first find a broad part of the graph that contains developer docs. It then explores nearby passages on token setup and renewal. The graph uses numeric distances. The section names here are a way to picture the movement.
+
+Run both methods on the same representative queries. If exact search returns five neighbors and HNSW finds four of those five for one query, the overlap for that query is 80%. Measure latency alongside that overlap and separately check which passages actually answer the question.
+
+## Where it shows up
+
+Use an approximate index when exact search is too slow at the size and load you expect. In pgvector, one configurable search parameter is `hnsw.ef_search`, which controls the candidate list used during search. Test changes on your own corpus. Include narrow filters and concurrent traffic when those are common in production.
+
+The graph costs memory and work to build and maintain. Keep an exact baseline on a sample so you can decide whether the trade-off is worthwhile.
+
+## Takeaway
+
+HNSW trades exactness for speed. Compare the results with exact search, then check relevance on questions users actually ask.
+
+## Further reading
+
+- [HNSW paper](https://arxiv.org/abs/1603.09320)
+- [pgvector HNSW instructions](https://github.com/pgvector/pgvector#hnsw)

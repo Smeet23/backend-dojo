@@ -1,0 +1,38 @@
+import { EvPromptCacheCalculator } from "@/components/widgets/EvPromptCacheCalculator";
+
+## Why repeated instructions can be cheaper to process
+
+Your support assistant sends the same operating manual on every request. The customer question changes each time. The first request pays to process the manual. If the serving system can reuse that work for later requests, those requests can start with less input processing.
+
+## What it means
+
+**Prompt caching** reuses computation for eligible input across requests. For prefix-based caches, the **prefix** is the identical opening portion of the input. The provider may impose a minimum length, expiration, or other eligibility rules. Some providers give a lower price for cached input.
+
+The KV cache from lesson 5 helps a single generation reuse attention state as tokens are added. A prefix cache can retain compatible state and reuse it when a different request begins with the same eligible tokens.
+
+## Example
+
+Consider two ways to assemble the same support request.
+
+| Layout | Request A | Request B |
+| --- | --- | --- |
+| Shared content first | Manual → “How do I export?” | Manual → “How do I reset my password?” |
+| Customer text first | “How do I export?” → Manual | “How do I reset my password?” → Manual |
+
+In the first layout, both requests start with the manual. With the second layout, the two inputs diverge early. Updating the manual can also change the shared prefix.
+
+Try both layouts in the calculator below. Then reduce the cache hit rate. Watch which part of the bill changes and which part stays tied to the answer length. The prices and hit behavior are illustrative.
+
+<EvPromptCacheCalculator />
+
+## Where it shows up
+
+You can use this when an assistant repeats long instructions, examples, a document, or tool definitions across many requests. Measure cached input and latency using actual requests. A long block that rarely repeats may yield little benefit. Keep variable content after the reusable part where the provider’s cache supports that layout and the prompt still works for the task.
+
+## Takeaway
+
+A prompt cache saves repeated processing for eligible input. Each request still generates an answer for its own question.
+
+## Further reading
+
+- [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)

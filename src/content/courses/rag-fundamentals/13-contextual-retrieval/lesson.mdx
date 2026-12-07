@@ -1,0 +1,35 @@
+## Give every passage enough identity to be found
+
+The original heading says “Analytics exports · Download link expiry.” A stored chunk says only “It expires after 24 hours.” The sentence makes sense to someone reading the page. In a search index, it could describe a login link, an invitation, or anything else with a deadline.
+
+## What it means
+
+**Contextual retrieval** adds a short description of how a chunk fits within its source before indexing it. One published approach uses a language model to write a chunk-specific prefix using the complete document. The prefix is added to the chunk’s searchable text, which can then be embedded and indexed for keyword search.
+
+A descriptive title or section path can achieve a similar basic goal when the source already provides enough structure. A generated prefix is useful when headings are generic and the passage needs a compact explanation of what it refers to.
+
+## Example
+
+| Text available for search | Content |
+| --- | --- |
+| Original chunk | It expires after 24 hours. |
+| Added context | The download link from a completed analytics report export. |
+| Indexed text | The download link from a completed analytics report export. It expires after 24 hours. |
+
+A question about analytics export link expiry now has more terms and meaning to match. Keep the original text and its source reference, so the answer can point back to the actual guide.
+
+The context should come from the document. If the generated prefix adds a plan name or deadline that the source does not contain, it can hurt retrieval or introduce confusion.
+
+## Where it shows up
+
+Try contextual retrieval for chunks with pronouns, generic headings, or names defined earlier in a long document. Compare ordinary prefixes made from titles and headings with generated descriptions. Check a sample for accuracy, and compare search quality on a labeled set before paying to regenerate an entire collection.
+
+When the source changes, refresh the derived context with the chunk so the index reflects the same source version.
+
+## Takeaway
+
+Index the passage with enough surrounding identity to be found. Keep the source text available for verification and citations.
+
+## Further reading
+
+- [Anthropic contextual retrieval](https://www.anthropic.com/research/contextual-retrieval)

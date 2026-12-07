@@ -1,0 +1,34 @@
+## A longer arrow can point the wrong way
+
+Imagine your help-center search compares a sign-in question with two article vectors. One vector is long but also points toward billing. The other points in the same direction as the question. Which one represents the closer match?
+
+## What it means
+
+**Cosine similarity** compares the direction of two nonzero vectors. It computes their dot product and divides by the length of each vector. The dot product multiplies corresponding coordinates and adds the products. Dividing by both lengths removes the effect of the vectors’ overall size.
+
+For real-valued vectors, the result ranges from −1 to 1. A value of 1 means the same direction, 0 means perpendicular, and −1 means opposite directions. What scores are typical or useful in a search application depends on the model and corpus.
+
+## Example
+
+In this simplified two-dimensional example, the question vector is **[1, 0]**.
+
+| Passage vector | Dot product with question | Length | Cosine similarity |
+| --- | ---: | ---: | ---: |
+| Account recovery [2, 0] | 2 | 2 | 1 |
+| Billing and account FAQ [3, 4] | 3 | 5 | 0.6 |
+
+The question vector has length 1. The billing FAQ gets the larger dot product, but normalizing by both lengths gives the account recovery article the higher cosine similarity. These coordinates illustrate the math, and production embeddings usually have many more dimensions.
+
+## Where it shows up
+
+Choose the similarity measure recommended for your embedding model and use the same measure when comparing experiments. Some search systems return a **cosine distance** such as 1 minus cosine similarity. That reverses the sort direction. Smaller distance points to a closer match.
+
+A similarity score is a ranking signal. A score such as 0.83 does not mean there is an 83% probability the passage is correct. If your product needs a cutoff, try candidate cutoffs on labeled search queries and see what they admit or reject.
+
+## Takeaway
+
+Cosine similarity scores direction. Confirm the sort direction and judge the retrieved text against the question.
+
+## Further reading
+
+- [scikit-learn cosine similarity](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise.cosine_similarity.html)

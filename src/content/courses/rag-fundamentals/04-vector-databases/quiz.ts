@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-vector-databases-choose-the-record-shape",
+    lectures: [4],
+    tags: ["vector-databases"],
+    type: "mcq",
+    prompt: "Which record gives you both a searchable representation and a way to return the latest passage?",
+    options: [
+      "Only an answer generated the last time the passage was found",
+      "A vector alone with no link to text",
+      "A title and an average for all the passage’s vector coordinates",
+      "The vector, a stable passage ID, and a source or version reference",
+    ],
+    answer: "The vector, a stable passage ID, and a source or version reference",
+    explanation: "You need the vector to search and a reference to obtain or verify the actual evidence.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-vector-databases-update-a-source",
+    lectures: [4],
+    tags: ["vector-databases"],
+    type: "order",
+    prompt: "Trace the update after a policy paragraph changes. Assume text and its indexed representation can be published together.",
+    steps: [
+      "Read the updated passage and its source version",
+      "Encode the updated passage",
+      "Publish the new text metadata and compatible vector together",
+      "Verify a search returns the new evidence",
+    ],
+    explanation: "The saved vector should describe the current text. Publishing them as a matched version prevents confusing search hits.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-vector-databases-old-policy-result",
+    lectures: [4],
+    tags: ["vector-databases"],
+    type: "scenario",
+    prompt: "A deprecated guide appears in top results after the source page has been removed.",
+    fields: [
+      {
+        label: "Which layer should you check first?",
+        options: [
+          "Whether output token limits are too low",
+          "Whether ingestion removed or retired its vector record",
+          "Whether the generator prefers short sentences",
+        ],
+        answer: "Whether ingestion removed or retired its vector record",
+      },
+      {
+        label: "What avoids similar drift?",
+        options: [
+          "Track changes and deletions by stable source ID",
+          "Keep deleted vectors and ask users to ignore them",
+          "Give every query a new temporary collection",
+        ],
+        answer: "Track changes and deletions by stable source ID",
+      },
+    ],
+    explanation: "A vector store has its own record lifecycle. The ingestion pipeline must propagate source updates and removals.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-vector-databases-choose-a-baseline",
+    lectures: [4],
+    tags: ["vector-databases"],
+    type: "multiple",
+    prompt: "Which measurements should be kept when comparing exact search with a faster index?",
+    options: [
+      "Behavior when applying common metadata filters",
+      "Search latency on representative workloads",
+      "Only the number of fields on the vector records",
+      "Only the length of the generated answers",
+      "Whether expected passages still appear in the returned candidates",
+    ],
+    answers: [
+      "Search latency on representative workloads",
+      "Whether expected passages still appear in the returned candidates",
+      "Behavior when applying common metadata filters",
+    ],
+    explanation: "A replacement index should be evaluated for speed and the evidence it returns under realistic queries.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-vector-databases-interpret-top-five",
+    lectures: [4],
+    tags: ["vector-databases"],
+    type: "mcq",
+    prompt: "The fifth hit is a policy about the wrong product. Your developer says every result in the top five should be treated as applicable. What change addresses the mistake?",
+    options: [
+      "Filter for the applicable product and verify candidate evidence before use",
+      "Use the fifth result only if it has a nonzero score",
+      "Request fewer hits and assume the first one is always correct",
+      "Ask the vector store for a longer generated answer",
+    ],
+    answer: "Filter for the applicable product and verify candidate evidence before use",
+    explanation: "A top-k list ranks candidates. Product eligibility and actual evidence need their own checks.",
+    lessonAnchor: "takeaway",
+  },
+];

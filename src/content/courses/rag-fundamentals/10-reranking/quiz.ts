@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-reranking-pick-the-right-stage-to-fix",
+    lectures: [10],
+    tags: ["reranking"],
+    type: "mcq",
+    prompt: "The search trace contains 40 results for a permissions question. The right passage appears at rank 14, and the assistant reads only the top five. What should you try first?",
+    options: [
+      "Increase the answer length without changing the evidence",
+      "Rerank only the first three results",
+      "Change the permissions paragraph to repeat the product name",
+      "Rerank enough of the 40 candidates to include the permissions passage",
+    ],
+    answer: "Rerank enough of the 40 candidates to include the permissions passage",
+    explanation: "The evidence is present but below the cutoff. A reranker must receive it to move it upward.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-reranking-compare-rerank-results",
+    lectures: [10],
+    tags: ["reranking"],
+    type: "multiple",
+    prompt: "What should you log to distinguish a candidate retrieval problem from a reranking problem?",
+    options: [
+      "Only the final answer’s word count",
+      "Which passage IDs were in the initial candidates",
+      "Their final positions after reranking",
+      "Only the total size of the vector collection",
+      "The question against which relevance was judged",
+    ],
+    answers: [
+      "Which passage IDs were in the initial candidates",
+      "Their final positions after reranking",
+      "The question against which relevance was judged",
+    ],
+    explanation: "Track the inputs and outputs of the reranker for the same question. This shows whether useful evidence was missing or placed too low.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-reranking-produce-final-evidence",
+    lectures: [10],
+    tags: ["reranking"],
+    type: "order",
+    prompt: "Arrange the stages when the answer model receives exactly three passages after reranking.",
+    steps: [
+      "Retrieve a broad list of candidates from the corpus",
+      "Score the candidates for the specific question",
+      "Take the best three after reordering",
+      "Send those passages to the answer model",
+    ],
+    explanation: "Retrieve first, then spend more work on a bounded candidate set and apply the final cutoff.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-reranking-two-searches-two-problems",
+    lectures: [10],
+    tags: ["reranking"],
+    type: "scenario",
+    prompt: "For one question, the right passage is rank 8 of 20. For another, the right passage is absent from all 20.",
+    fields: [
+      {
+        label: "What can help the first question?",
+        options: [
+          "Rerank only the first five",
+          "Rerank a pool that includes rank 8",
+          "Replace the desired passage with a citation title",
+        ],
+        answer: "Rerank a pool that includes rank 8",
+      },
+      {
+        label: "What needs attention on the second?",
+        options: [
+          "First-stage candidate retrieval",
+          "Only the reranker’s ordering of the same 20",
+          "The answer model’s formatting",
+        ],
+        answer: "First-stage candidate retrieval",
+      },
+    ],
+    explanation: "Reranking can move a present candidate. Missing evidence has to be retrieved first.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-reranking-choose-how-to-evaluate",
+    lectures: [10],
+    tags: ["reranking"],
+    type: "mcq",
+    prompt: "A reranker moved more correct passages into the top three and added 400 ms to the typical request. What would help decide whether to enable it?",
+    options: [
+      "Compare evidence gains and end-to-end latency against the product’s goals",
+      "Check only the vector database’s latency",
+      "Enable it simply because some ranks changed",
+      "Judge success from the total number of fetched passages",
+    ],
+    answer: "Compare evidence gains and end-to-end latency against the product’s goals",
+    explanation: "The change trades extra work for better evidence placement. Measure both outcomes at the cutoff you use.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

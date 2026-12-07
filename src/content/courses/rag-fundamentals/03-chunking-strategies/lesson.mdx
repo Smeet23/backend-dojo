@@ -1,0 +1,33 @@
+import { RagChunkingLab } from "@/components/widgets/RagChunkingLab";
+
+## A passage that drops the important exception
+
+The help center has an export article with separate paragraphs for supported plans and expired links. One paragraph reads “Only workspace admins can generate a new link.” The next sentence says “Existing links expire after 24 hours.” If a split removes the surrounding section, a search result might give the time limit without saying who can act.
+
+## What it means
+
+A **chunk** is a piece of source text you index and retrieve. Small chunks can target a specific question and leave room for more evidence in the prompt. Large chunks preserve surrounding explanations, conditions, and examples, but can pack unrelated topics together.
+
+A fixed-size splitter works by length and is easy to apply consistently. An overlapping split repeats a little text across adjacent chunks, which can preserve an idea near a boundary. A structure-aware split follows meaningful boundaries such as paragraphs, headings, or sections and can still split sections that exceed a safe length.
+
+## Example
+
+An export guide has a section called **Expired links** with two facts about who can renew links and when they expire. It also has a separate section called **Delivery** about where downloads arrive.
+
+If you index one paragraph per chunk and carry its heading along, a search for “Who can renew a link after it expires?” can return the complete expired-link section. If a fixed split lands between the condition and the action, the answer model may need both chunks. An overlap can bridge some splits and may repeat evidence in the results.
+
+Try the different splits below. Look for a chunk that answers both parts of the expired-link question and watch how often the same words appear twice.
+
+<RagChunkingLab />
+
+## Where it shows up
+
+Choose chunk boundaries when ingesting manuals, transcripts, support articles, and policies. Inspect a few actual chunks and check them against both single-fact and exception-heavy questions. Carry a stable source reference with each chunk so the answer can cite the original section.
+
+## Takeaway
+
+Ask whether a retrieved passage makes sense on its own and whether it keeps the conditions that change the answer.
+
+## Further reading
+
+- [Pinecone chunking guide](https://www.pinecone.io/learn/chunking-strategies/)

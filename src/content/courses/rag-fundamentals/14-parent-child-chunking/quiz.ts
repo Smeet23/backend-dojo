@@ -1,0 +1,96 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-parent-child-chunking-expand-the-match",
+    lectures: [14],
+    tags: ["parent-child-chunking"],
+    type: "mcq",
+    prompt: "A matching sentence gives the address of a service desk. The next sentence gives its opening hours. A user asks where and when to go. Which result best fits parent-child retrieval?",
+    options: [
+      "Return only the address sentence",
+      "Return the whole handbook and drop the source reference",
+      "Index the question as if it were another child of the handbook",
+      "Find the address sentence as a child and return the desk section containing both facts",
+    ],
+    answer: "Find the address sentence as a child and return the desk section containing both facts",
+    explanation: "A precise child can lead to a section with the neighboring conditions and facts the answer needs.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-parent-child-chunking-deduplicate-the-parents",
+    lectures: [14],
+    tags: ["parent-child-chunking"],
+    type: "number",
+    prompt: "Four matching children belong to these parents: X, X, Y, and Z. After returning each parent once, how many parent sections reach the context?",
+    answer: 3,
+    unit: "sections",
+    explanation: "The distinct parent IDs are X, Y, and Z. The second child of X points to the same section.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-parent-child-chunking-retrieve-and-expand",
+    lectures: [14],
+    tags: ["parent-child-chunking"],
+    type: "order",
+    prompt: "Trace parent-child retrieval after chunks have already been indexed with parent IDs.",
+    steps: [
+      "Rank searchable child chunks for the query",
+      "Read the parent IDs of the relevant child hits",
+      "Fetch each distinct eligible parent",
+      "Send the selected sections and references to the answer model",
+    ],
+    explanation: "The search matches children. Their parent IDs let the system expand hits while avoiding repeated sections.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-parent-child-chunking-repair-overly-large-parents",
+    lectures: [14],
+    tags: ["parent-child-chunking"],
+    type: "scenario",
+    prompt: "Relevant children match reliably. The parents are entire manuals, and the model often misses the nearby exception because the context is huge.",
+    fields: [
+      {
+        label: "What should you try?",
+        options: [
+          "Increase overlap until every chunk repeats the whole manual",
+          "Use meaningful sections as parents while preserving the relevant conditions",
+          "Treat the entire corpus as one parent",
+        ],
+        answer: "Use meaningful sections as parents while preserving the relevant conditions",
+      },
+      {
+        label: "What should you check?",
+        options: [
+          "Only whether the answer has a citation marker",
+          "Whether expanded context includes the needed evidence within budget",
+          "Only whether every child has the same token count",
+        ],
+        answer: "Whether expanded context includes the needed evidence within budget",
+      },
+    ],
+    explanation: "Parents should add enough scope to answer while leaving room for other evidence. Evaluate how complete the final context is.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-parent-child-chunking-prepare-an-expanded-result",
+    lectures: [14],
+    tags: ["parent-child-chunking"],
+    type: "multiple",
+    prompt: "Which checks make sense when expanding child hits to their parents?",
+    options: [
+      "Assume stored parent text always reflects the latest source",
+      "Keep a source location for the matched or cited evidence",
+      "Collapse repeated parent IDs",
+      "Send the parent vector itself as the evidence",
+      "Verify each expanded parent is eligible for the requester",
+    ],
+    answers: [
+      "Verify each expanded parent is eligible for the requester",
+      "Collapse repeated parent IDs",
+      "Keep a source location for the matched or cited evidence",
+    ],
+    explanation: "An expanded passage needs authorization, a maintained source reference, and enough space to be useful.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

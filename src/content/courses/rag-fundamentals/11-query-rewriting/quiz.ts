@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-query-rewriting-resolve-the-followup",
+    lectures: [11],
+    tags: ["query-rewriting"],
+    type: "mcq",
+    prompt: "The user first asks about regenerating expired export links. Their next message is “Can a member do that on the free plan?” Which search rewrite best preserves the intent?",
+    options: [
+      "What counts as a free link?",
+      "How do admins export reports on Pro?",
+      "Can a workspace member regenerate an expired export link on the Free plan?",
+      "Can a member create any report?",
+    ],
+    answer: "Can a workspace member regenerate an expired export link on the Free plan?",
+    explanation: "Keep the role and plan, then resolve “do that” using the earlier mention of regenerating a link.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-query-rewriting-keep-the-important-constraints",
+    lectures: [11],
+    tags: ["query-rewriting"],
+    type: "multiple",
+    prompt: "What should a rewrite keep when a question includes an exact error code, current product version, and a specific plan?",
+    options: [
+      "The product version",
+      "An unrelated product name added to make the query longer",
+      "The assumption that the customer is an admin",
+      "The plan restriction",
+      "The original identifier",
+    ],
+    answers: [
+      "The original identifier",
+      "The product version",
+      "The plan restriction",
+    ],
+    explanation: "A search rewrite should carry forward limits and identifiers that change which evidence applies.",
+    lessonAnchor: "takeaway",
+  },
+  {
+    id: "ragf-query-rewriting-ask-or-rewrite",
+    lectures: [11],
+    tags: ["query-rewriting"],
+    type: "scenario",
+    prompt: "A user says “Does that work for guests?” There is no earlier reference available in the current conversation.",
+    fields: [
+      {
+        label: "What should you do first?",
+        options: [
+          "Search for one randomly selected feature",
+          "Ask which feature or action they mean",
+          "Assume they ask about scheduled exports",
+        ],
+        answer: "Ask which feature or action they mean",
+      },
+      {
+        label: "When is rewriting useful instead?",
+        options: [
+          "When retrieval already returned an unrelated guide",
+          "When a guess can be phrased more confidently",
+          "When the conversation identifies the missing action",
+        ],
+        answer: "When the conversation identifies the missing action",
+      },
+    ],
+    explanation: "Use conversation evidence to resolve a reference. Ask a targeted question when the referent is unknown.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-query-rewriting-trace-a-rewritten-search",
+    lectures: [11],
+    tags: ["query-rewriting"],
+    type: "order",
+    prompt: "The earlier turn clearly identifies the action. Arrange the steps for handling the follow-up.",
+    steps: [
+      "Read the user’s original follow-up and the relevant earlier turn",
+      "Write a standalone query that preserves its constraints",
+      "Run retrieval with the query",
+      "Check the passages against the user’s original question",
+    ],
+    explanation: "The rewrite improves search input. The original question remains the standard for judging the answer.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-query-rewriting-test-for-changed-intent",
+    lectures: [11],
+    tags: ["query-rewriting"],
+    type: "mcq",
+    prompt: "After adding query rewriting, retrieval improves on ordinary questions but fails on error codes. The rewrite drops the last characters of each code. What should you change?",
+    options: [
+      "Increase the maximum answer length for every request",
+      "Preserve exact codes in the rewrite or retain an exact lookup using the original query",
+      "Remove codes from the source docs",
+      "Add more approximate search candidates without preserving the code",
+    ],
+    answer: "Preserve exact codes in the rewrite or retain an exact lookup using the original query",
+    explanation: "If the rewrite loses the key identifier, preserve it in a retrieval path and retest code queries.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

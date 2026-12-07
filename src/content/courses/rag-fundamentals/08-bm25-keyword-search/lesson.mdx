@@ -1,0 +1,43 @@
+import { EvRecipeBm25Lab } from "@/components/widgets/EvRecipeBm25Lab";
+
+## When the exact error code is your best clue
+
+A customer searches for **E-14**. One article describes that exact expired-link error. Another explains export failures in general. Both are about exports, but the identifier is the strongest clue to what the customer needs.
+
+## What it means
+
+**BM25** is a keyword ranking method. It uses the terms present in the query and documents, plus information about the collection. Three ideas explain much of its behavior.
+
+- A term found in fewer documents is usually more informative. **E-14** can carry more weight than **export**.
+- Repeating a query term can help a document rank higher, with diminishing returns.
+- Document length affects scoring. A focused paragraph can score well against a long guide that mentions the term incidentally.
+
+The search engine’s analyzer decides which terms are indexed and matched. Case handling, stemming, and punctuation can change how a code is split. For identifiers requiring an exact match, consider an exact field or lookup alongside the BM25 index.
+
+## Example
+
+Search for “export E-14” in a collection with these three passages.
+
+| Passage | Useful signal |
+| --- | --- |
+| E-14 expired export link | Matches the rare code and the feature |
+| Complete export guide | Mentions export several times |
+| E-41 failed export job | Mentions export and a different code |
+
+A properly analyzed keyword search can place the first passage high because of its exact code. A search for “my download email got too old” could favor a different result unless the index contains comparable wording.
+
+In this recipe lab, change a query to include a more specific ingredient or cooking term and inspect the scores. Zero in this lab means the snippet supplied no matched terms.
+
+<EvRecipeBm25Lab />
+
+## Where it shows up
+
+Use BM25 for support search, technical documentation, and catalog search where users can name something distinctive. Test spelling variants and unusual identifiers against your own analyzer. Embedding search can help when customers express the same problem in different words.
+
+## Takeaway
+
+BM25 rewards informative matching terms. Check exactly which terms your analyzer makes searchable.
+
+## Further reading
+
+- [Elastic's BM25 explanation](https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables)

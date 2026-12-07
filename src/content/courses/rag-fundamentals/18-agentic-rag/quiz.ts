@@ -1,0 +1,101 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-agentic-rag-choose-a-purposeful-next-search",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "mcq",
+    prompt: "Your first search returns instructions for scheduled exports. The question asks whether a member can renew a scheduled export link, and the role restriction is absent. What should the workflow do next?",
+    options: [
+      "Answer from the general steps as if they applied to all roles",
+      "Search specifically for scheduled-link renewal permissions",
+      "Repeat the identical request indefinitely",
+      "Retrieve a higher number of unrelated setup guides",
+    ],
+    answer: "Search specifically for scheduled-link renewal permissions",
+    explanation: "A conditional search should target the precise missing fact.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-agentic-rag-bound-the-workflow",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "multiple",
+    prompt: "Which controls belong in a conditional retrieval workflow?",
+    options: [
+      "A requirement to generate an answer even without support",
+      "A limit on retrieval attempts",
+      "Automatic retries without any limit",
+      "A check for whether the current evidence answers the question",
+      "A way to report insufficient evidence after reaching the limit",
+    ],
+    answers: [
+      "A check for whether the current evidence answers the question",
+      "A limit on retrieval attempts",
+      "A way to report insufficient evidence after reaching the limit",
+    ],
+    explanation: "The workflow needs a useful stopping rule and a graceful outcome when it cannot verify a fact.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-agentic-rag-follow-the-stop-rule",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "scenario",
+    prompt: "The workflow has already used its two permitted searches. Both contain relevant product descriptions and neither states who can renew a link.",
+    fields: [
+      {
+        label: "What phase is it in?",
+        options: [
+          "The provided descriptions prove the permission rule",
+          "The retry budget is spent and the required fact remains unsupported",
+          "A third search is automatically permitted",
+        ],
+        answer: "The retry budget is spent and the required fact remains unsupported",
+      },
+      {
+        label: "What should it say?",
+        options: [
+          "Explain that the available guides do not verify who can renew the link",
+          "Reply that anyone can renew",
+          "State the most likely role as policy",
+        ],
+        answer: "Explain that the available guides do not verify who can renew the link",
+      },
+    ],
+    explanation: "A budget limits repeated retrieval. When the requested fact remains absent, report the gap.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-agentic-rag-trace-a-useful-retry",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "order",
+    prompt: "Arrange a bounded workflow where one focused retry finds the missing policy.",
+    steps: [
+      "Run the initial search",
+      "Check the results and identify the missing permission rule",
+      "Use the remaining attempt to search for that rule",
+      "Verify the new evidence before answering",
+    ],
+    explanation: "Check what is missing before using another attempt. Use the new evidence to justify the final answer.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-agentic-rag-compare-to-one-search",
+    lectures: [18],
+    tags: ["agentic-rag"],
+    type: "mcq",
+    prompt: "The adaptive workflow improves some complex cases but makes routine FAQs slower. How can you decide when it earns the extra work?",
+    options: [
+      "Keep the same workflow for all queries and ignore the extra calls",
+      "Measure only the shortest reply on a single easy question",
+      "Enable retries for every question because one difficult example improved",
+      "Compare both flows by query group, including correct answers, search calls, and latency",
+    ],
+    answer: "Compare both flows by query group, including correct answers, search calls, and latency",
+    explanation: "Use measurements to identify the cases that benefit from conditional retrieval and the costs on routine queries.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

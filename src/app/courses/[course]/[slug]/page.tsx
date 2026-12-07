@@ -64,26 +64,28 @@ async function LectureBody({ courseId, slug }: { courseId: string; slug: string 
       <p className="mt-4 text-sm font-medium text-accent">Lecture {lecture.id}</p>
       <h1 className="mt-1 text-3xl font-semibold tracking-tight sm:text-4xl">{lecture.title}</h1>
       <p className="mt-2 text-muted">{lecture.summary}</p>
-      <p className="mt-3 text-xs text-muted">
-        {lecture.videoUrl && lecture.writtenFromTopic ? (
-          <>
-            Lesson written from the topic for this course ·{" "}
-            <a href={lecture.videoUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2">
-              related video
-            </a>
-          </>
-        ) : lecture.videoUrl ? (
-          <>
-            Based on{" "}
-            <a href={lecture.videoUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2">
-              the original video
-            </a>{" "}
-            (~{lecture.minutes} min) · lesson written for this course
-          </>
-        ) : (
-          <>Written from the topic for this course (the source video isn&apos;t publicly available)</>
-        )}
-      </p>
+      {lecture.videoUrl !== undefined && (
+        <p className="mt-3 text-xs text-muted">
+          {lecture.videoUrl && lecture.writtenFromTopic ? (
+            <>
+              Lesson written from the topic for this course ·{" "}
+              <a href={lecture.videoUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+                related video
+              </a>
+            </>
+          ) : lecture.videoUrl ? (
+            <>
+              Based on{" "}
+              <a href={lecture.videoUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+                the original video
+              </a>{" "}
+              (~{lecture.minutes} min) · lesson written for this course
+            </>
+          ) : (
+            <>Written from the topic for this course (the source video isn&apos;t publicly available)</>
+          )}
+        </p>
+      )}
       <ReadAloud audio={lessonAudio[`${courseId}/${slug}`]} />
 
       <div className="lesson prose prose-neutral mt-8 max-w-none prose-headings:tracking-tight prose-h2:mt-12 prose-pre:overflow-x-auto">

@@ -1,0 +1,105 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "llmf-open-vs-closed-models-read-the-release-terms",
+    lectures: [20],
+    tags: ["open-vs-closed-models"],
+    type: "mcq",
+    prompt: "Model A is available through a managed API and its weights are private. Model B has downloadable weights and the same provider also serves it through an API. Which can the team evaluate for local deployment?",
+    answer: "Model B, after checking its release terms and runtime requirements",
+    options: [
+      "Model B, after checking its release terms and runtime requirements",
+      "Both automatically, because both have an API",
+      "Model A only, because private weights imply local access",
+      "Neither, because hosted APIs and downloadable models cannot coexist",
+    ],
+    explanation: "Local serving needs compatible weights and a runtime. Managed hosting can coexist with a downloadable release.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-open-vs-closed-models-check-beyond-the-download",
+    lectures: [20],
+    tags: ["open-vs-closed-models"],
+    type: "multiple",
+    prompt: "A team can already download the weights. Which additional items matter if it wants to tune the model and distribute a modified version?",
+    answers: [
+      "The exact release terms that cover modification and redistribution",
+      "Whether its tooling and hardware can load and adapt the release",
+    ],
+    options: [
+      "Whether the API returns a streaming response",
+      "Whether its tooling and hardware can load and adapt the release",
+      "The exact release terms that cover modification and redistribution",
+      "The maximum number of users who can view the provider’s demo",
+    ],
+    explanation: "Downloadability gives access to files. Permitted use and the technical work of adaptation depend on the release and your setup.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-open-vs-closed-models-4",
+    lectures: [20],
+    tags: ["open-vs-closed-models"],
+    type: "scenario",
+    prompt: "A vendor offers a downloadable model and also hosts it behind an API. Your team wants to distribute a tuned copy inside a product.",
+    fields: [
+      {
+        label: "What does the API availability tell you about the weight release?",
+        options: [
+          "Hosting guarantees that tuning is allowed",
+          "Hosting can coexist with a downloadable weight release",
+          "Hosting means the weight files are necessarily private",
+        ],
+        answer: "Hosting can coexist with a downloadable weight release",
+      },
+      {
+        label: "What should you check before distribution?",
+        options: [
+          "The terms for the exact release and your intended distribution",
+          "Only the API’s output token price",
+          "Only how well the vendor demo performs",
+        ],
+        answer: "The terms for the exact release and your intended distribution",
+      },
+    ],
+    explanation: "Serving and release terms are separate. Downloadability lets you obtain the artifacts, and the license governs their use and redistribution.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "llmf-open-vs-closed-models-inspect-reproducibility",
+    lectures: [20],
+    tags: ["open-vs-closed-models"],
+    type: "multiple",
+    prompt: "A research team wants to understand and reproduce how a model was developed. Which release artifacts would help with that goal?",
+    answers: [
+      "Training and preprocessing code",
+      "Information about training data and how it was prepared",
+      "Metadata linking the released checkpoint to the documented training run",
+    ],
+    options: [
+      "Information about training data and how it was prepared",
+      "Metadata linking the released checkpoint to the documented training run",
+      "Screenshots of answers from a public demonstration",
+      "A price table for the hosted API alone",
+      "Training and preprocessing code",
+    ],
+    explanation: "Code, data information, and checkpoint metadata help connect the training process to the released model. Weight access can be useful without giving you those additional artifacts.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "llmf-open-vs-closed-models-apply-the-operational-checklist",
+    lectures: [20],
+    tags: ["open-vs-closed-models"],
+    type: "mcq",
+    prompt: "A small engineering team can legally run a downloaded model. It has to decide whether to self-host or use a hosted API for a prototype. What comparison gives it the best basis for that decision?",
+    answer: "Compare task quality, request costs, and the effort required to operate each option",
+    options: [
+      "Compare task quality, request costs, and the effort required to operate each option",
+      "Compare only the download size with the API’s context window",
+      "Choose self-hosting because the weights are available",
+      "Choose the hosted model solely because it has a product demo",
+    ],
+    explanation: "Access to weights makes self-hosting possible. Compare quality and the ongoing work of serving against the constraints of the prototype.",
+    lessonAnchor: "where-it-shows-up",
+  },
+];

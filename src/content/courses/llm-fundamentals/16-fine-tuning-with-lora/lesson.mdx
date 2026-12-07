@@ -1,0 +1,29 @@
+## Teach a reusable model your team’s categories
+
+A support team routes tickets using dozens of internal categories. A few prompt examples helped at first, but the team now has thousands of labeled tickets and wants a model that follows the taxonomy consistently. LoRA gives it a way to train an adaptation of an existing model.
+
+## What it means
+
+**Fine-tuning** continues training a pretrained model for a target task. **LoRA**, short for low-rank adaptation, freezes the original model weights and trains small sets of additional weights called **adapters**. These adapters learn updates for selected layers. The base model and adapter work together when you use the result.
+
+The “low-rank” part means the method represents the update using smaller matrices. For this lesson, the useful picture is **base model + trained adapter → adapted behavior**. The base weights stay fixed during training.
+
+## Example
+
+Your team labels tickets **Account**, **Billing**, **Export**, and several product-specific categories. Start by measuring a prompt-only classifier on examples kept aside for evaluation. Then train an adapter using other labeled tickets and compare the adapted model on the same evaluation set.
+
+If people often disagree on whether “invoice export timed out” belongs to Billing or Export, improve the labeling guide and resolve those cases. An adapter learns patterns from the examples it receives. Inconsistent examples can teach an inconsistent policy.
+
+## Where it shows up
+
+LoRA is useful when a repeated task has good training examples and the team can run or adapt a compatible base model. It can reduce the amount of trainable state and make the adapter smaller to store than a separate full model checkpoint.
+
+Start with a prompt baseline. Consider training when persistent behavior gaps justify collecting and maintaining task-specific data. For changing facts such as the current refund policy, supply the latest policy at request time.
+
+## Takeaway
+
+LoRA learns a reusable change from examples while keeping the base weights frozen. Keep track of the matching base model and test the adapted behavior on held-out cases.
+
+## Further reading
+
+- [Hugging Face PEFT LoRA guide](https://huggingface.co/docs/peft/main/package_reference/lora)

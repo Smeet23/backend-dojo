@@ -1,0 +1,95 @@
+import type { Question } from "@/lib/types";
+
+export const quiz: Question[] = [
+  {
+    id: "ragf-hybrid-search-count-distinct-candidates",
+    lectures: [9],
+    tags: ["hybrid-search"],
+    type: "number",
+    prompt: "Keyword search returns five distinct passages and vector search returns another five. Exactly two passages appear in both lists. How many distinct passages are available for fusion?",
+    answer: 8,
+    unit: "passages",
+    explanation: "The lists contain ten entries. Count each of the two duplicates once, leaving eight unique passages.",
+    lessonAnchor: "example",
+  },
+  {
+    id: "ragf-hybrid-search-use-ranking-instead-of-summing-scores",
+    lectures: [9],
+    tags: ["hybrid-search"],
+    type: "mcq",
+    prompt: "Your keyword engine assigns scores around 12, while cosine scores are around 0.8. Why use rank fusion before trying to add those raw values?",
+    options: [
+      "The scores use different scales, and rank fusion combines positions instead",
+      "High keyword scores prove keyword results are better",
+      "Rank fusion guarantees every first-place hit appears first",
+      "Cosine scores can always be treated as percentages of relevance",
+    ],
+    answer: "The scores use different scales, and rank fusion combines positions instead",
+    explanation: "Rank fusion avoids treating raw numbers from two scoring systems as if they measured the same thing.",
+    lessonAnchor: "what-it-means",
+  },
+  {
+    id: "ragf-hybrid-search-choose-signals-for-two-queries",
+    lectures: [9],
+    tags: ["hybrid-search"],
+    type: "scenario",
+    prompt: "A search box receives exact printer codes and everyday descriptions of paper-feed trouble.",
+    fields: [
+      {
+        label: "Which signal preserves an exact printer code?",
+        options: [
+          "A vector ranking alone",
+          "Keyword retrieval or direct identifier lookup",
+          "A more detailed answer schema",
+        ],
+        answer: "Keyword retrieval or direct identifier lookup",
+      },
+      {
+        label: "Which signal can bridge alternative wording?",
+        options: [
+          "A permission filter for the current product",
+          "A strict lookup for the entire sentence",
+          "Embedding similarity",
+        ],
+        answer: "Embedding similarity",
+      },
+    ],
+    explanation: "Different signals help with different query shapes. Combine and compare them on real queries.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-hybrid-search-evaluate-the-combination",
+    lectures: [9],
+    tags: ["hybrid-search"],
+    type: "multiple",
+    prompt: "Which checks would help you decide if hybrid retrieval is an improvement?",
+    options: [
+      "Use one overall average and skip inspecting failures",
+      "Compare each method on an unrelated query set",
+      "Measure the cost or latency of two retrieval paths",
+      "Compare keyword, vector, and hybrid on the same labeled queries",
+      "Break out exact-code results from paraphrased questions",
+    ],
+    answers: [
+      "Compare keyword, vector, and hybrid on the same labeled queries",
+      "Break out exact-code results from paraphrased questions",
+      "Measure the cost or latency of two retrieval paths",
+    ],
+    explanation: "A controlled comparison reveals where hybrid helps and whether its extra work is justified.",
+    lessonAnchor: "where-it-shows-up",
+  },
+  {
+    id: "ragf-hybrid-search-fuse-two-result-lists",
+    lectures: [9],
+    tags: ["hybrid-search"],
+    type: "order",
+    prompt: "You already have ranked keyword and vector lists. Put the fusion steps in order.",
+    steps: [
+      "Assign rank-based contributions to each result in each list",
+      "Add contributions for the same passage",
+      "Sort the passages by their combined scores",
+    ],
+    explanation: "A shared passage receives credit from each list. Sort only after adding the contributions.",
+    lessonAnchor: "what-it-means",
+  },
+];

@@ -1,0 +1,37 @@
+import { LgSupportCheck } from "@/components/widgets/LgSupportCheck";
+
+## Give the reader a way to verify the answer
+
+Your assistant says “Export links expire after 24 hours. Only admins can generate a replacement.” It links to a general exports page. The page mentions the 24-hour limit but says nothing about who can renew. A helpful citation should let the reader check the specific claim.
+
+## What it means
+
+A **citation** connects a claim to a source passage. A RAG system can carry reference IDs with retrieved chunks, ask the answer model to use those IDs, and turn them into links to the original sections. Include enough location information to help a reader find the evidence, such as the heading, page, or stable section anchor.
+
+Check the reference at two levels. First confirm the ID corresponds to an eligible passage actually supplied to the model. Then check whether that passage supports the claim. A real source about the right topic can leave the decisive detail unstated.
+
+## Example
+
+| Claim | Supporting passage |
+| --- | --- |
+| Export links expire after 24 hours. | Export reports § Expired links |
+| Workspace admins can generate a replacement. | Export reports § Permissions |
+| Members can renew expired links. | No supplied passage supports this claim |
+
+A grounded reply would cite the expired-links and permissions sections alongside their respective claims. If the permissions section was absent, the assistant could give the expiry time and say it could not verify who can renew.
+
+Try the leave-policy example below. Pick an answer that contains both supported and unsupported statements and inspect which source lines actually support each claim.
+
+<LgSupportCheck />
+
+## Where it shows up
+
+Use citations in help assistants, policy search, and document Q&A. Pass stable IDs along with the evidence and resolve them in application code against the supplied passages. Preserve document versions where policies change. Sample real answers and check that the cited passages support their statements.
+
+## Takeaway
+
+A citation is useful when a reader can open the source and verify the specific claim it belongs to.
+
+## Further reading
+
+- [LlamaIndex CitationQueryEngine notebook](https://developers.llamaindex.ai/python/examples/query_engine/citation_query_engine/)
