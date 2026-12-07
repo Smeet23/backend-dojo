@@ -3,7 +3,18 @@
 import Link from "next/link";
 import { useProgress } from "@/lib/progress";
 
-export type CourseCard = { id: string; title: string; summary: string; source?: string; private: boolean; lectureKeys: string[] };
+export type CourseCard = {
+  id: string;
+  title: string;
+  summary: string;
+  source?: string;
+  private: boolean;
+  lectureKeys: string[];
+  /** Rough study hours for the available lessons. */
+  hours?: number;
+  /** Lessons listed but not yet written. */
+  upcoming?: number;
+};
 
 export function CourseList({ courses }: { courses: CourseCard[] }) {
   const progress = useProgress();
@@ -32,7 +43,9 @@ export function CourseList({ courses }: { courses: CourseCard[] }) {
                   <div className="h-full bg-accent transition-all" style={{ width: `${pct}%` }} />
                 </div>
                 <span className="shrink-0 text-xs text-muted">
-                  {done}/{c.lectureKeys.length} lectures{started && done === 0 ? " · started" : ""}
+                  {done}/{c.lectureKeys.length} lessons{c.hours ? ` · ~${c.hours} h` : ""}
+                  {c.upcoming ? ` · ${c.upcoming} more coming` : ""}
+                  {started && done === 0 ? " · started" : ""}
                 </span>
               </div>
               {(c.source || c.private) && (

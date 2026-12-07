@@ -1,0 +1,135 @@
+## The team that split one agent into five
+
+Your team's research agent gives decent answers. Someone proposes rebuilding it as five agents: a planner, two searchers, a writer and a critic. The demo looks impressive. In production the token bill rises about fourfold, latency doubles, and on half the queries the writer contradicts what a searcher found. On broad comparison questions, though, the new system is clearly better. The interview question is which of those you should have predicted, and how you would decide.
+
+## What it means
+
+A **multi-agent system** splits work across several LLM agents, each with its own instructions, tools and context window. Three patterns cover almost every design:
+
+- **Orchestrator-worker (supervisor).** A lead agent plans, sends subtasks to worker agents, often in parallel, and combines their results. The lead stays in control from start to finish.
+- **Agents as tools.** A specialist agent is exposed to a manager agent as a callable tool. The manager calls it, gets a result back and keeps owning the conversation. This is the usual way to build orchestrator-worker.
+- **Handoffs.** One agent transfers control to another, which becomes the active agent and talks to the user directly. A triage agent hands a billing question to a billing agent and steps out.
+
+A fourth, **group chat** (peers take turns on a shared transcript, with a selector picking the next speaker), exists in frameworks such as Microsoft Agent Framework. It is harder to control and rarely the first choice.
+
+Multi-agent is a cost decision first. Anthropic reports that agents use about 4× the tokens of chat interactions, and multi-agent systems about 15×.
+
+## Example
+
+Anthropic's multi-agent research system is the reference design. A lead agent (Claude Opus 4) reads the query, writes a plan to memory and spawns subagents (Claude Sonnet 4) to search different aspects in parallel. Each subagent runs its own search loop in a clean context and returns condensed findings. A citation agent then attaches sources.
+
+```text
+user query: "Compare the board members of the top 10 IT services firms"
+lead agent
+  ├─ plan -> memory
+  ├─ subagent 1: firms 1–3   (own context, own search loop)  ─┐
+  ├─ subagent 2: firms 4–6                                    ├─ parallel
+  ├─ subagent 3: firms 7–10                                   ─┘
+  ├─ synthesize condensed results (spawn more if gaps)
+  └─ citation agent -> final answer with sources
+```
+
+Reported results:
+
+- It beat a single-agent Opus 4 by **90.2%** on Anthropic's internal research eval. The gains were largest on breadth-first queries that split into independent parts.
+- On BrowseComp, **token usage alone explained 80%** of performance variance. Tool-call count and model choice were the other two factors, and the three together explained 95%. Multi-agent works largely because it spends more tokens in parallel.
+- Parallel subagents, each making parallel tool calls, **cut research time by up to 90%** on complex queries.
+- Effort scaled with the query: simple fact-finding used 1 agent with 3 to 10 tool calls, and complex research used more than 10 subagents.
+
+## Interview answer
+
+"I start with a single agent and move to multi-agent only when the task is breadth-first: it splits into independent parts, needs more context than one window holds, or uses too many tools for one agent. Then I use orchestrator-worker, built as agents-as-tools: the lead plans and keeps control, and workers run in parallel in clean contexts and return condensed results. Handoffs are for routing, when a specialist should own the rest of the conversation, like triage to billing. The cost is real: Anthropic measured agents at about 4× chat tokens and multi-agent at about 15×, and their multi-agent system beat a single agent by 90.2% on their research eval. So it pays for high-value, parallelizable work like research. It's a poor fit when subtasks share context or depend on each other, as in most coding, because workers make conflicting decisions."
+
+## Under the hood
+
+**Why it works.** Each worker gets a fresh context window for its slice, so the system as a whole reasons over far more tokens than one window holds, without context rot in any single window. That is [context engineering](/courses/agents-mcp/context-engineering) by isolation. Parallel workers also cut wall-clock time.
+
+**Why it fails.** Workers do not see each other's reasoning. Every action carries implicit decisions, and two workers acting on different assumptions produce parts that do not fit. Cognition's "Don't build multi-agents" post gives the example of a Flappy Bird clone split between two subagents: one built a Mario-style background, the other a bird that did not match, and the final agent had to reconcile them. Their principles: share full context and traces, and avoid splitting decisions that conflict.
+
+**Agents as tools vs handoffs, in code (OpenAI Agents SDK style):**
+
+```python
+from agents import Agent
+
+researcher = Agent(name="researcher", instructions="Find facts for one sub-question. Return cited bullets.", tools=[web_search])
+billing = Agent(name="billing", instructions="Resolve billing issues.", tools=[get_invoice, issue_credit])
+
+# Agents as tools: the manager keeps control and writes the final answer.
+manager = Agent(
+    name="manager",
+    instructions="Split the question, call the researcher per part, then synthesize.",
+    tools=[researcher.as_tool(tool_name="research", tool_description="Research one sub-question")],
+)
+
+# Handoff: triage routes, and billing becomes the active agent for the turn.
+triage = Agent(name="triage", instructions="Route the user to the right specialist.", handoffs=[billing])
+```
+
+**What makes orchestration work in practice** (from Anthropic's write-up):
+
+1. **Tell the lead how to delegate.** Each subtask needs an objective, output format, tool guidance and clear boundaries. Vague delegation caused duplicated and missed work.
+2. **Scale effort to the query** with explicit rules in the prompt, so simple questions do not spawn ten agents.
+3. **Return references, not payloads.** Workers write large outputs to storage and return a pointer and a short summary, which cuts information loss and tokens.
+4. **Plan for synchronous bottlenecks.** Their lead waits for each batch of subagents to finish, so one slow worker holds up the batch.
+5. **Production plumbing.** Resume from where errors happened rather than restarting, trace every agent, and use rainbow deploys so releases do not break running agents. See [Durable execution](/courses/agents-mcp/durable-execution).
+
+**In LangGraph,** each agent is usually a subgraph with its own state schema, and a parent graph routes between them. Private worker state stays out of the shared state, which is the framework form of context isolation.
+
+## Numbers to know
+
+- **Token multiplier:** agents ≈ 4× chat, multi-agent ≈ 15× chat (Anthropic, June 2025).
+- **Quality:** +90.2% over single-agent Opus 4 on Anthropic's internal research eval.
+- **What drives performance:** tokens explained 80% of BrowseComp variance; tokens, tool calls and model choice together explained 95%.
+- **Latency:** up to 90% less research time with parallel subagents and parallel tool calls.
+- **Effort rule:** 1 agent and 3 to 10 tool calls for simple facts, more than 10 subagents for complex research.
+- **Cost estimate:** a 3,000-token chat answer becomes about 45,000 tokens multi-agent. At 20,000 queries a day that is 900M tokens a day instead of 60M.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single agent | Cheapest, one context, easy to debug | Context limits, serial work | Default; most tasks including coding |
+| Orchestrator-worker (agents as tools) | Parallel breadth, clean contexts, one owner of the answer | ~15× tokens, lead is a bottleneck, lossy summaries | Research, broad comparisons, many independent lookups |
+| Handoffs | Specialist prompts and tools per domain, simple routing | Context must transfer, hard to come back, user sees switches | Triage to specialist in support or sales |
+| Group chat | Flexible collaboration | Hard to control, loops, high cost | Experiments; rarely production |
+| Fixed workflow with LLM steps | Predictable, cheap | No dynamic planning | The subtasks are known in advance |
+
+## Failure modes
+
+- **Conflicting outputs.** Workers make incompatible assumptions and the synthesis is inconsistent. Fix: give each worker the shared decisions and constraints, split by independent data rather than by interdependent parts.
+- **Duplicated or missed work.** Two workers search the same thing, one area is never covered. Cause: vague delegation. Fix: explicit objectives and boundaries per subtask.
+- **Spawn explosion.** Simple questions launch many agents and the bill spikes. Fix: effort-scaling rules, a cap on subagents and tool calls, cost per query on a dashboard.
+- **Lost detail in summaries.** The lead never sees the fact that mattered. Fix: workers store full outputs and return references plus summaries.
+- **Handoff dead ends.** After a handoff the specialist lacks context, or cannot route back. Fix: pass a structured summary with the handoff and allow a return path.
+- **Undebuggable runs.** Nobody can tell which agent went wrong. Fix: one trace per run with a span per agent and tool call. See [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability).
+
+## Likely follow-ups
+
+**When is multi-agent worth about 15× the tokens?**
+When the task is valuable enough to pay for it and splits into independent, parallel parts, such as broad research or comparing many entities. It is not worth it when subtasks share context or depend on each other, for most coding, for low-value queries, or when agents must coordinate in real time.
+
+**Orchestrator-worker vs handoffs: how do you choose?**
+If one agent should own the final answer and combine several specialists' results, use agents as tools under an orchestrator. If routing is the job and the chosen specialist should take over the conversation, use a handoff. You can combine them: triage hands off to a specialist that calls other agents as tools.
+
+**Why does Anthropic's result not mean multi-agent is always better?**
+Their eval was research, which is breadth-first and parallel. Token usage explained most of the gain, so part of the win is spending more compute. On tightly coupled tasks the same design produces conflicting work.
+
+**How would you evaluate a multi-agent system?**
+Judge the end state, not the exact path, because agents take different valid routes. Start with about 20 real queries, use an LLM judge with a rubric for accuracy, citations and completeness, and track tokens and latency per query next to quality. See [Evaluating agents](/courses/agents-mcp/evaluating-agents).
+
+## Common wrong answers
+
+- **"Multi-agent is more advanced, so it is better."** It costs about 15× chat tokens and fails on coupled tasks. Start with one agent.
+- **"Give each agent a role like a human team: PM, dev, QA."** Role-play splits often create interdependent work. Split by independent parts of the problem.
+- **"Handoffs and agents-as-tools are the same."** A handoff transfers control. An agent-as-tool returns a result to a manager that keeps control.
+- **"Sub-agents save tokens."** They spend more total tokens. They save the lead's context and wall-clock time.
+
+## Takeaway
+
+Default to one agent. Use orchestrator-worker when the task is valuable and splits into independent parallel parts, budget for about 15× chat tokens, and use handoffs only for routing.
+
+## Further reading
+
+- [Anthropic, How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)
+- [OpenAI Agents SDK, Agent orchestration](https://openai.github.io/openai-agents-python/multi_agent/)
+- [Cognition, Don't build multi-agents](https://cognition.com/blog/dont-build-multi-agents)

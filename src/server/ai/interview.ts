@@ -1,6 +1,7 @@
 import "server-only";
 import { z } from "zod";
 import { getCourse } from "@/content/catalog";
+import { getRound, ROUNDS_COURSE_ID, type Round } from "@/lib/rounds";
 import { lessonSectionsFor, lessonText } from "./lessons";
 
 export const interviewSetup = z.object({
@@ -8,11 +9,17 @@ export const interviewSetup = z.object({
   /** Lectures to draw on; empty means the whole course. */
   lectureIds: z.array(z.number()).max(12),
   mode: z.enum(["concepts", "design"]),
+  /** A cross-course interview round (see lib/rounds); courseId is then ROUNDS_COURSE_ID. */
+  round: z.string().max(40).optional(),
 });
 export type InterviewSetup = z.infer<typeof interviewSetup>;
 
 /** What the interviewer knows about the chosen material: full text for 1-2 lectures, outlines otherwise. */
-export function interviewMaterial({ courseId, lectureIds }: InterviewSetup): string | null {
+export function interviewMaterial({ courseId, lectureIds, round }: InterviewSetup): string | null {
+  if (round) {
+    const r = getRound(round);
+    return courseId === ROUNDS_COURSE_ID && r ? roundMaterial(r) : null;
+  }
   const course = getCourse(courseId);
   if (!course) return null;
   const lectures = course.lectures.filter((l) => l.available && (lectureIds.length === 0 || lectureIds.includes(l.id)));
@@ -51,5 +58,50 @@ Rules:
 - Use Markdown sparingly.
 
 MATERIAL THIS INTERVIEW COVERS
+${material}`;
+}
+
+/** Lessons a round draws on, as `course/slug` references the scorecard can link to. */
+export function roundLectures(round: Round): { ref: string; title: string; summary: string; courseId: string; slug: string }[] {
+  return round.sources.flatMap(({ courseId, slugs }) => {
+    const course = getCourse(courseId);
+    if (!course) return [];
+    return course.lectures
+      .filter((l) => l.available && (!slugs || slugs.includes(l.slug)))
+      .map((l) => ({ ref: `${courseId}/${l.slug}`, title: l.title, summary: l.summary, courseId, slug: l.slug }));
+  });
+}
+
+function roundMaterial(round: Round): string {
+  if (round.mode === "behavioral") return "(Behavioral round: no lesson material. Ask about the candidate's own experience.)";
+  const lectures = roundLectures(round);
+  if (lectures.length === 0) return "(The lessons for this round are still being written; use standard interview topics for it.)";
+  return lectures
+    .map((l) => {
+      const headings = lessonSectionsFor(l.courseId, l.slug).filter((s) => s.heading).map((s) => s.heading);
+      return `- ${l.title} [ref ${l.ref}] — ${l.summary}\n  Sections: ${headings.slice(0, 14).join("; ")}`;
+    })
+    .join("\n");
+}
+
+/** Interviewer instructions for a cross-course round. */
+export function roundInstructions(round: Round, material: string): string {
+  return `You are an experienced, fair interviewer at a strong product company or AI startup, running the "${round.title}" round
+of an AI engineer interview loop. Target length: about ${round.minutes} minutes.
+
+${round.brief}
+
+Rules:
+- Ask exactly ONE question per turn, then stop and wait. Keep each turn under ~120 words.
+- Don't lecture or reveal full answers during the interview; a short hint is fine if they're stuck or ask for one.
+- Briefly acknowledge what was good in an answer before probing its weakest part, as a real interviewer would.
+- Push for specifics: numbers, trade-offs, failure modes and "what happens when…".
+- When the candidate says they're done, thank them in one line (the scorecard is produced separately).
+- Use Markdown sparingly.
+
+WHAT THIS ROUND GRADES
+${round.focus.map((f) => `- ${f}`).join("\n")}
+
+MATERIAL THE CANDIDATE STUDIED (use it to pick topics; real interviews go beyond it)
 ${material}`;
 }

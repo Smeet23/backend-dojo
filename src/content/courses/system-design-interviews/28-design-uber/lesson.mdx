@@ -1,0 +1,219 @@
+import { SdHexDispatchMap } from "@/components/widgets/SdHexDispatchMap";
+
+## The prompt
+
+"Design Uber. A rider requests a ride, we find a nearby driver, the driver accepts, and both watch the trip live until drop-off."
+
+This is the canonical **geospatial** problem, with a contention problem inside it. It tests three things. Can you ingest a firehose of GPS pings without a database meltdown? Can you answer "which free drivers are near this point?" in milliseconds? Can you guarantee one driver is never offered to two riders at once? Pricing, payments and ETA models are follow-ups. Do not lead with them.
+
+## Requirements
+
+**Functional**
+
+1. Riders enter pickup and destination and see a fare estimate and ETA.
+2. Riders request a ride and are matched with a nearby available driver.
+3. Drivers go online, stream their location, and accept or decline offers.
+4. Both sides see live location and trip status until completion; the rider is charged at the end.
+
+Out of scope unless asked: pooled rides, scheduled rides, ratings, driver payouts.
+
+**Non-functional**
+
+| Property | Target |
+| --- | --- |
+| Scale | 40M trips/day; 2M drivers online at peak |
+| Location freshness | Driver positions at most a few seconds old |
+| Matching latency | A driver offer within a few seconds (p95 under about 5 s) |
+| Assignment consistency | A driver is never assigned to two trips; a rider is never charged twice |
+| Availability | Very high for requests and matching; ride-hailing outages strand people |
+| Locality | Nearly all traffic is local to one city, which you will use for sharding |
+
+## Estimates
+
+```text
+Ride requests        40M ÷ 86,400 s             ≈ 460/s average; 3–5× at peak ≈ 1,500–2,500/s
+
+Location pings       2M drivers ÷ 4 s interval  = 500,000 writes/s     ← the real load
+Ping size            id 8 + lat 8 + lng 8 + ts 8 + heading/speed/status ≈ 40 bytes
+Latest positions     2M × 40 B                  = 80 MB   (fits in one Redis node's RAM)
+Ingress              500,000 × 40 B             = 20 MB/s ≈ 160 Mbit/s before protocol overhead
+
+Trip records         40M × 1 KB                 ≈ 40 GB/day ≈ 15 TB/year
+Trip trails          40M trips × 300 pings × 40 B ≈ 480 GB/day ≈ 175 TB/year
+                     (20-minute trip, one ping every 4 s = 300 pings)
+```
+
+The headline: **writes, not reads, are the hard part**, and the live dataset is tiny. 80 MB fits in memory. You shard it for 500,000 writes per second and for availability, not for size. Trails dominate long-term storage, so keep recent ones hot and archive the rest.
+
+## Core entities and API
+
+**Entities:** `Rider`, `Driver` (id, vehicle, status: offline / available / offered / on_trip), `DriverLocation` (driver_id, lat, lng, cell, updated_at; ephemeral), `Fare` (estimate id, pickup, dropoff, price, expires_at), `Ride` (id, rider_id, driver_id, state, fare, timestamps).
+
+```http
+POST /v1/fares
+{ "pickup": { "lat": 12.9716, "lng": 77.5946 }, "dropoff": { "lat": 12.9352, "lng": 77.6245 }, "product": "go" }
+→ 201 { "fare_id": "f_88", "price": 312.50, "currency": "INR", "eta_s": 240, "expires_at": "..." }
+
+POST /v1/rides
+Idempotency-Key: 6c1e...
+{ "fare_id": "f_88" }
+→ 202 { "ride_id": "r_77", "state": "MATCHING" }
+
+POST /v1/drivers/me/location        (or one message on the driver's persistent stream)
+{ "lat": 12.9711, "lng": 77.5950, "heading": 90, "ts": 1765100000 }
+→ 204
+
+POST /v1/offers/o_5/accept   → 200 { "ride_id": "r_77", "state": "ACCEPTED" }
+POST /v1/rides/r_77/complete → 200
+```
+
+The rider is identified from the auth token, never from the body. The fare is created first, so the price the rider confirmed is the price the ride uses. The `Idempotency-Key` stops a double tap from creating two rides (see [idempotent APIs](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency)).
+
+## High-level design
+
+```text
+Driver app ─pings every 4 s─┐                                 ┌─► Trip recorder ─► Cassandra (trails)
+Rider app ──requests────────┤  LB + API gateway                │
+                            ├─► Location service ─► Kafka ─────┼─► Surge pricing (per cell)
+Persistent push streams ◄───┘        │                         └─► Fraud, ETA training
+                                     ▼
+                       Redis geo index (sharded by city)
+                                     ▲ k-ring lookup
+Ride service ─► Matching service (batch, ETA scoring, driver reservation)
+     │                    │
+     ▼                    ▼
+Postgres (riders, fares, rides, payments)    Push gateway ─► driver offer / rider updates
+```
+
+1. Each app holds a **persistent connection** (WebSocket or gRPC stream). Uber built its own push platform, RAMEN, for this. Polling 2M drivers every second would mostly waste requests. See [real-time delivery](/courses/system-design-interviews/real-time-delivery).
+2. Driver pings reach the **location service**. It converts lat/lng to a geo cell and updates the in-memory index. It also publishes the ping to Kafka for trails, surge pricing, fraud and ETA training.
+3. The rider asks for a fare. The ride service calls an ETA and pricing service and stores a `Fare` with an expiry.
+4. The rider confirms. The ride service creates a `Ride` in `MATCHING` and hands it to the **matching service**.
+5. Matching looks up available drivers in the pickup cell and its neighbours, scores them by ETA, **reserves** the best one atomically and sends an offer over the driver's stream.
+6. Accept moves the ride to `ACCEPTED`. A decline or a 10–15 second timeout releases the reservation and matching tries the next driver.
+7. From pickup to drop-off the driver's pings stream to the rider. Completion charges the rider with an idempotency key.
+
+## Deep dives
+
+### Location ingestion at 500,000 writes per second
+
+A SQL row per driver, updated every 4 seconds, means 500,000 updates per second. Each one rewrites a B-tree index entry, the WAL and replicas. That is the wrong tool.
+
+**Options:**
+
+- **Write straight to Redis.** Each ping is a `GEOADD` (or a hash update plus a cell set update). It is fast and simple. Losing the data is fine: the next ping rebuilds it within 4 seconds.
+- **Kafka first, then a consumer updates Redis.** This adds a durable buffer and lets many consumers (trails, surge, fraud) read the same stream. It costs a hop of latency.
+
+**Choice:** both, in parallel. The location service writes the live index directly for freshness and publishes to Kafka for everyone else, keyed by driver ID so each driver's pings stay ordered. See [queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven).
+
+Two refinements win points:
+
+- **TTL on every driver record** (about 30 seconds). A driver whose app crashed or entered a tunnel drops out of search on their own, instead of getting offers they will never see.
+- **Adaptive ping rate.** The client sends less often when stationary or offline-ish (every 10–15 seconds) and more often while en route to a pickup. The cell set only changes when the driver crosses a cell boundary.
+
+### Geospatial indexing: geohash, quadtree or H3
+
+`WHERE distance(...) < 2 km` without a spatial index scans every driver for every request. You need to turn "near here" into a few key lookups.
+
+| Index | How it works | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Geohash | Recursively split the world into rectangles; base-32 string | Prefix means nearby; Redis `GEOSEARCH` uses it | Neighbours across a boundary have unrelated prefixes; must query 8 neighbours |
+| Quadtree | Split a cell into 4 when it holds too many points | Adapts to density (downtown vs suburbs) | Rebalancing under 500k moves/s is costly; better for static places (Yelp) |
+| H3 hexagons | Hexagonal cells at 16 resolutions, 64-bit IDs | Six neighbours at equal distance; uniform ring search | Not exact circles; needs a library |
+| PostGIS (R-tree / GiST) | Spatial index in Postgres | Rich queries, exact distances | Write throughput at 500k/s is the problem |
+
+**Choice:** an in-memory cell index in Redis, using H3 at around resolution 9 (an average cell of about 0.1 km², a few city blocks). Each driver lives in `cell:{h3}` sets, and their exact position lives in the driver hash. Redis `GEOADD`/`GEOSEARCH` is an equally good answer to say first; H3 is the upgrade when you explain ring search and surge per cell.
+
+**k-ring search.** Look up the pickup cell (k = 0). If there are too few available drivers, widen to all cells within distance 1 (7 cells), then 2 (19), then 3 (37). The count is 3k(k+1) + 1. Stop at enough candidates or a maximum radius. Then rank candidates by ETA, not straight-line distance: a driver 300 metres away across a river can be 10 minutes out.
+
+<SdHexDispatchMap />
+
+In the widget, tap the map to move the rider and watch the search expand ring by ring until it finds free drivers. Switch modes and tap drivers to mark them busy, and see how far the search must widen in a sparse area.
+
+**Sharding:** riders match drivers in their own city, so shard the index by city or by ranges of cell IDs. Dense downtown cells get their own shards. See [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).
+
+### Never offer one driver to two riders
+
+Matching runs on many workers. Two workers can pick driver 101 for different riders in the same millisecond. This is the contention pattern from [contention and distributed transactions](/courses/system-design-interviews/contention-and-distributed-transactions).
+
+**Choice:** reserve the driver atomically before sending the offer, with an expiry.
+
+```text
+SET driver:101:lock ride:77 NX EX 15      -- only one worker succeeds; auto-releases after 15 s
+```
+
+`NX` gives exactly one winner, and the expiry means a declined, ignored or crashed offer frees the driver without cleanup. A lock with a TTL is a **lease, not a guarantee**: a paused worker can wake after expiry and still act. So the final write is conditional too:
+
+```sql
+UPDATE rides SET driver_id = 101, state = 'ACCEPTED', version = version + 1
+WHERE ride_id = 'r_77' AND state = 'OFFERED' AND offered_driver = 101;
+```
+
+If zero rows change, the offer was stale and is rejected. See [leader election and distributed locks](/courses/system-design-interviews/leader-election-and-distributed-locks) for fencing tokens.
+
+**Durable matching.** If the matching worker dies mid-search, the ride must not hang in `MATCHING`. Put ride requests on a queue or a workflow: the step "offer to driver N, wait 15 s, try N+1" is a long-running task that survives restarts (see [long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows)).
+
+### Matching quality and surge
+
+Greedy "nearest driver to whoever asked first" is often wrong. Give rider A the 2-minute driver, and rider B, a second later, may have no one within 10 minutes. Uber's dispatch system batches requests over a window of a few seconds and solves an **assignment problem**: riders on one side, nearby drivers on the other, edges weighted by ETA. That minimizes total wait. A longer window matches better but feels slower; a few seconds is the usual compromise.
+
+**Surge** is a stream job. It counts open requests and available drivers per cell (or group of cells) over the last few minutes and sets a multiplier. The fare estimate locks in the multiplier until `expires_at`, so the price the rider saw is the price they pay.
+
+## Interview answer
+
+"The hard parts are 500,000 location writes a second, fast proximity search and never double-booking a driver. Drivers ping every 4 seconds over a persistent stream. The location service writes the latest position into an in-memory geo index in Redis, keyed by H3 cell with a 30-second TTL, and publishes the ping to Kafka for trails, surge and fraud. The live data is only about 80 MB, so I shard by city for write throughput, not size. A ride request finds candidates by k-ring search around the pickup cell and scores them by ETA. Matching reserves a driver with SET NX and a 15-second expiry, sends the offer and makes the accept a conditional update, so a stale worker cannot assign twice. Rides, fares and payments live in Postgres with idempotency keys. Trails go to Cassandra and then cold storage."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Postgres + PostGIS for live locations | One store; exact queries | Can't absorb 500k updates/s | Small fleets, static places |
+| Redis geo or cell index | Millisecond reads and writes; TTLs | Volatile; you shard it yourself | Live driver positions (default) |
+| Geohash | Simple; built into Redis | Boundary effects; uneven neighbours | First answer, quick build |
+| H3 hexagons | Uniform rings; good for surge per cell | Extra library; approximate circles | Ring search, analytics per cell |
+| Greedy per-request matching | Lowest latency; simple | Worse total wait at peak | Low density |
+| Batched assignment window | Better global matches | Adds seconds of delay | Dense cities, peak hours |
+| Redis lease for driver reservation | Fast; auto-expires | Lease can expire under a paused worker | With a conditional final write |
+| DB row lock for reservation | Strong, simple | Lock held across a human's 15 s decision | Avoid |
+
+## Failure modes
+
+- **Phantom drivers.** A crashed app leaves a driver "available", and offers time out one after another. Expire driver records with a TTL, and alert on the offer timeout rate per city.
+- **Hot cell.** A stadium lets out, and one cell and its shard take most requests. Split dense areas into smaller shards, cache the candidate list per cell for a second, and shed load to wider rings.
+- **Stale lease double-assigns.** A GC pause outlives the 15-second lock. Make the accept a conditional update on ride state and driver, so the second write affects zero rows.
+- **Rides stuck in MATCHING.** The matching worker died. Drive matching from a durable queue or workflow with timeouts, and sweep rides older than N seconds in `MATCHING`.
+- **Region outage.** Cities are independent, so fail a city's traffic to another region. Ride state is replicated; the live index rebuilds itself from the next pings.
+- **GPS spoofing.** Drivers fake locations to catch surge. A fraud consumer flags impossible speeds and jumps on the Kafka stream.
+
+## Likely follow-ups
+
+**How does this scale 10×?** At 5M pings per second, shard the location service and Redis by finer cell ranges, not just city. Lengthen the ping interval for idle drivers, and partition Kafka more. Matching already scales per city, so add workers per shard. Storage growth is mostly trails: compress and tier them sooner.
+
+**What if a driver doesn't respond to the offer?** The reservation expires after about 15 seconds, the ride returns to `MATCHING` and the workflow offers the next candidate. After N declines or a maximum radius, the ride becomes `NO_DRIVERS` and the rider is told.
+
+**How do you show the rider the car moving smoothly?** Push the driver's position to the rider over the same persistent stream, every 2–4 seconds. The client interpolates and snaps to the road between updates. Only the riders on that trip subscribe, so fan-out is tiny.
+
+**How do you guarantee the rider isn't charged twice?** Completion is a conditional transition from `IN_PROGRESS` to `COMPLETED`, so a retried "complete" changes nothing. The payment call carries an idempotency key derived from the ride ID.
+
+## What changes by level
+
+- **Mid-level:** a correct estimate (500k pings/s), Redis or a geohash index instead of SQL distance scans, a ride state machine and a lock to prevent double-booking.
+- **Senior:** TTLs for phantom drivers, lease plus conditional write, k-ring search with ETA ranking, sharding by city, and durable matching that survives worker crashes.
+- **Staff:** batched assignment and its latency trade-off, adaptive ping rates, surge as a stream job feeding fare locks, cell-density-aware sharding and regional failover.
+
+## Common wrong answers
+
+- **"Store driver locations in Postgres and query with a distance function."** That is a full scan per request under 500,000 updates per second. Use an in-memory cell index.
+- **"Use geohash and just search the rider's cell."** Drivers just across a boundary are missed. Always include neighbouring cells, or use k-rings.
+- **"Lock the driver row in the database while they decide."** That holds a row lock across a human decision. Use a short lease and a conditional final write.
+- **"Sort candidates by straight-line distance."** Roads, rivers and traffic make distance a poor proxy. Rank by ETA.
+
+## Takeaway
+
+Uber is a write-heavy, tiny-dataset problem: keep live positions in a TTL'd in-memory cell index sharded by city, and search outward in rings. Then treat the driver as a contended resource, with a lease to reserve and a conditional write to commit.
+
+## Further reading
+
+- [Hello Interview: Design Uber](https://www.hellointerview.com/learn/system-design/problem-breakdowns/uber)
+- [H3 documentation: cell areas by resolution](https://h3geo.org/docs/core-library/restable/)
+- [Redis GEOSEARCH command](https://redis.io/docs/latest/commands/geosearch/)

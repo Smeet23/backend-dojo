@@ -1,0 +1,183 @@
+## The worker that could reach everything
+
+Your RAG ingestion workers run on ECS Fargate in a private subnet. They read PDFs from S3, embed them through Amazon Bedrock and write vectors to RDS Postgres. A security review finds three things: the task role has `"Action": "*"`, an access key for a long-departed engineer sits in the task's environment, and every Bedrock call leaves through a NAT gateway onto the public internet. The NAT bill is also larger than the compute bill. The interviewer asks: "How would you redesign the network and the permissions?"
+
+## What it means
+
+Two layers decide who can talk to what on AWS.
+
+**Networking decides which packets can flow.**
+
+- A **VPC** is your private network in one Region, with an IPv4 CIDR between `/16` and `/28`.
+- A **subnet** lives in one Availability Zone (AZ). It is **public** if its route table sends `0.0.0.0/0` to an **internet gateway**. It is **private** if it has no such route.
+- A **NAT gateway** sits in a public subnet. It lets private resources open outbound connections to the internet, while nothing on the internet can open a connection in.
+- A **security group (SG)** is a stateful firewall on each network interface. It has allow rules only, and a rule can name another SG as the source.
+- A **network ACL (NACL)** is a stateless firewall on a subnet. It has numbered allow and deny rules, evaluated lowest number first.
+- A **VPC endpoint** gives private access to AWS services without a NAT or the internet. **Gateway endpoints** (S3 and DynamoDB only) are route-table entries. **Interface endpoints** (AWS PrivateLink) are network interfaces with private IPs in your subnets. Bedrock, SQS, Secrets Manager, ECR and CloudWatch Logs all use interface endpoints.
+
+**IAM decides which API calls are allowed.**
+
+- A **principal** (an IAM user, a role session or an AWS service) makes a signed request.
+- A **policy** is JSON listing `Effect`, `Action`, `Resource` and optional `Condition`. Identity policies attach to users and roles. Resource policies attach to buckets, queues and keys.
+- A **role** has no password or long-lived key. A trusted principal assumes it and gets temporary credentials from AWS STS.
+- **Least privilege** means each workload gets only the actions it needs, on only the resources it needs.
+
+## Example
+
+The redesigned layout for the ingestion service, across two AZs:
+
+```text
+VPC 10.0.0.0/16
+├─ public-a  10.0.0.0/24   ALB, NAT gateway A        route 0.0.0.0/0 → igw
+├─ public-b  10.0.1.0/24   ALB, NAT gateway B        route 0.0.0.0/0 → igw
+├─ app-a     10.0.10.0/24  Fargate tasks             route 0.0.0.0/0 → nat-A
+├─ app-b     10.0.11.0/24  Fargate tasks             route 0.0.0.0/0 → nat-B
+├─ data-a    10.0.20.0/24  RDS primary               no default route
+└─ data-b    10.0.21.0/24  RDS standby               no default route
+
+Endpoints: S3 gateway endpoint (app route tables)
+           interface endpoints: bedrock-runtime, sqs, secretsmanager,
+           ecr.api, ecr.dkr, logs  (private DNS on, in app-a and app-b)
+
+SGs:  sg-alb    in 443 from 0.0.0.0/0
+      sg-app    in 8000 from sg-alb
+      sg-db     in 5432 from sg-app
+      sg-vpce   in 443 from sg-app
+```
+
+The task role gets a policy scoped to exactly what the worker does:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-rag-uploads/tenants/*" },
+    { "Effect": "Allow",
+      "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"],
+      "Resource": "arn:aws:sqs:us-east-1:111122223333:ingest-jobs" },
+    { "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel"],
+      "Resource": "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0" }
+  ]
+}
+```
+
+No access keys exist anywhere. ECS injects short-lived role credentials into the task, and the SDK refreshes them automatically. With private DNS enabled on the `bedrock-runtime` endpoint, the same SDK call now resolves to a private IP inside the VPC. The bucket policy can then deny any request that did not arrive through the endpoint, using the `aws:SourceVpce` condition key.
+
+## Interview answer
+
+"I'd put load balancers in public subnets and everything else in private subnets across at least two AZs. Databases sit in subnets with no route to the internet at all. Security groups are my main firewall: they're stateful and they can reference each other, so the DB only accepts 5432 from the app's security group. I rarely touch NACLs beyond the defaults. For AWS APIs I use VPC endpoints: a free gateway endpoint for S3, and PrivateLink interface endpoints for Bedrock, SQS and Secrets Manager. That keeps model traffic off the internet and cuts NAT data charges. On IAM, every workload runs as a role with temporary credentials: ECS task roles, EKS Pod Identity, GitHub OIDC for CI. Policies list exact actions and ARNs, and there are no long-lived access keys anywhere."
+
+## Under the hood
+
+**Routing.** Every subnet has one route table. The `local` route covers the VPC CIDR and always wins for in-VPC traffic. The most specific matching prefix decides the rest:
+
+```text
+Destination        Target
+10.0.0.0/16        local
+pl-xxxx (S3)       vpce-s3-gateway     # gateway endpoint adds a prefix-list route
+0.0.0.0/0          nat-0abc (same AZ)
+```
+
+Interface endpoints do not touch route tables. They work through DNS: private DNS makes `bedrock-runtime.us-east-1.amazonaws.com` resolve to the endpoint's private IPs.
+
+**Security groups vs NACLs.**
+
+```text
+                 Security group            Network ACL
+Attached to      network interface         subnet
+State            stateful (replies allowed) stateless (replies need a rule)
+Rules            allow only                allow and deny, numbered
+Evaluation       all rules, any match      lowest number first, first match
+Typical use      every workload            coarse deny (block a CIDR)
+```
+
+A NACL is stateless, so a reply to an outbound HTTPS call comes back to a random **ephemeral port** (1024–65535). If the inbound NACL does not allow those ports, the connection hangs.
+
+**IAM evaluation.** For a request inside one account, AWS evaluates every policy that applies:
+
+```text
+1. Any explicit Deny in any policy (identity, resource, SCP, boundary)?  → DENY
+2. Organization SCPs/RCPs, permissions boundary, session policy:
+   the action must be allowed by each one that applies                    → else DENY
+3. An Allow in the identity policy OR the resource policy?                → ALLOW
+4. Nothing matched                                                         → implicit DENY
+```
+
+Identity and resource policies form a union. Boundaries and SCPs form an intersection: they cap permissions but never grant any.
+
+**Roles for services.** A role has two policies. The **trust policy** says who may assume it, for example `ecs-tasks.amazonaws.com` or GitHub's OIDC provider with a condition on the repo and branch. The **permissions policy** says what the session may do. Common patterns:
+
+- **ECS:** the **task execution role** lets the ECS agent pull images and write logs. The **task role** is what your code uses. Mixing them up is a classic bug.
+- **EC2:** an instance profile, with credentials served by the metadata service. Require IMDSv2.
+- **EKS:** IRSA or EKS Pod Identity, which map a Kubernetes service account to a role.
+- **CI:** GitHub Actions requests an OIDC token, and STS exchanges it for role credentials valid for one job (see [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates)).
+- **Humans:** IAM Identity Center with SSO, not IAM users with keys.
+
+## Numbers to know
+
+- **Reserved IPs:** AWS reserves 5 addresses in every subnet. A `/24` gives 251 usable addresses, a `/28` gives 11.
+- **Subnet size:** IPv4 subnets range from `/28` to `/16`.
+- **Security groups:** 60 inbound and 60 outbound rules per SG and 5 SGs per network interface by default (adjustable).
+- **NACLs:** 20 rules per direction by default, adjustable up to 40.
+- **NAT gateway:** $0.045 per hour plus $0.045 per GB processed (US East list price, December 2026). Deploy one per AZ.
+- **Interface endpoint:** about $0.01 per hour per AZ plus $0.01 per GB (US East, December 2026). **Gateway endpoints** for S3 and DynamoDB are free.
+- **Public IPv4:** $0.005 per hour per address, in use or idle.
+- **Role session:** `AssumeRole` defaults to 1 hour. A role's maximum session can be set from 1 to 12 hours.
+
+Check the [VPC pricing](https://aws.amazon.com/vpc/pricing/) and [PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/) pages for your Region, since rates differ.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Public subnet with public IPs | Simplest, no NAT | Every task is internet-reachable if an SG slips | Load balancers and bastion-free demos only |
+| Private subnet + NAT gateway | Outbound to anything, no inbound | Hourly plus per-GB fees, one per AZ | Calls to third-party APIs that have no PrivateLink |
+| Gateway endpoint (S3, DynamoDB) | Free, no NAT bytes | Only those two services, same Region | Always, when private subnets touch S3 |
+| Interface endpoint (PrivateLink) | Private path to Bedrock, SQS and more; endpoint policies | Hourly per AZ plus per GB | Sensitive or high-volume AWS API traffic |
+| Security groups only | Stateful, SG-to-SG references | No explicit deny | Default for every workload |
+| Adding NACL deny rules | Subnet-wide deny of a CIDR | Stateless, ephemeral-port gotchas | Blocking known bad ranges, compliance rules |
+| IAM roles with STS | No secrets to leak or rotate | Trust policies to design | Every workload and CI pipeline |
+| IAM users with access keys | Works from anywhere | Long-lived secrets that leak | Almost never; legacy tools only |
+
+## Failure modes
+
+- **Private task cannot reach Bedrock.** Symptom: connect timeouts, not 403s. The subnet has no NAT route and no `bedrock-runtime` endpoint, or the endpoint's SG does not allow 443 from the app's SG. Fix: add the endpoint with private DNS and an SG rule.
+- **Endpoint exists but traffic still uses NAT.** Private DNS is off, so the public hostname still resolves to public IPs. Symptom: NAT bytes do not drop. Fix: enable private DNS, then verify with `dig` from inside the task.
+- **One NAT gateway for all AZs.** If its AZ fails, every private subnet loses egress, and cross-AZ traffic adds data charges. Fix: one NAT per AZ, each route table pointing at its own AZ's NAT.
+- **NACL blocks ephemeral ports.** Symptom: outbound calls hang intermittently after someone "tightened" a NACL. Fix: allow inbound 1024–65535 for return traffic, or revert to the default NACL.
+- **`AccessDenied` despite an Allow.** An SCP, a permissions boundary or a resource policy has an explicit deny. Fix: read the error context and use the IAM policy simulator. In CloudTrail, find which policy type denied the call.
+- **Leaked access keys.** Keys in a `.env`, an image layer or a Git history get abused within hours. Fix: delete the keys, move to roles, add secret scanning in CI.
+- **Wrong ECS role.** The task fails to pull its image (execution role) or the app gets `AccessDenied` from S3 (task role). Fix: check which role holds which permission.
+
+## Likely follow-ups
+
+**How do you keep LLM traffic to Bedrock off the public internet?**
+Create an interface VPC endpoint for `bedrock-runtime` in each private subnet's AZ, with private DNS enabled and an SG allowing 443 from the app. Add an endpoint policy that allows only the approved model ARNs. Optionally, deny `bedrock:InvokeModel` unless `aws:SourceVpce` matches, so nothing can bypass the endpoint.
+
+**Security group vs NACL: which do you use?**
+Security groups for everything. They are stateful, attach per interface and can reference other SGs, which keeps rules readable as IPs change. NACLs are a coarse, stateless subnet-level backstop. I'd use them only for explicit deny rules, such as blocking a CIDR.
+
+**Why is a role better than an access key?**
+Role credentials are temporary, rotate automatically and are issued only to principals the trust policy names. An access key works from anywhere until someone revokes it, and it leaks through logs, images and repos. Roles also make CloudTrail show which workload acted.
+
+**How would you cut a large NAT gateway bill?**
+Find the top talkers with VPC Flow Logs. Usually S3 and ECR pulls dominate. Add the free S3 gateway endpoint, add interface endpoints for high-volume AWS APIs, and keep each AZ's traffic on its own NAT. Each GB that moves from NAT to the S3 gateway endpoint saves the $0.045 processing fee.
+
+## Common wrong answers
+
+- **"Private subnets can't reach the internet at all."** They can make outbound calls through a NAT gateway. They just can't receive inbound connections. Subnets with no NAT route are fully isolated.
+- **"Security groups and NACLs are the same, just at different levels."** SGs are stateful and allow-only. NACLs are stateless with ordered allow and deny rules, which is why return traffic needs ephemeral-port rules.
+- **"Give the service admin access in dev and tighten it later."** Later never comes, and dev roles leak into prod. Start from the exact actions and ARNs, and use IAM Access Analyzer to generate policies from CloudTrail activity.
+- **"PrivateLink encrypts the traffic."** TLS does that. PrivateLink keeps the path inside AWS's network and lets you restrict access by endpoint.
+
+## Takeaway
+
+Private subnets, security groups that reference each other and VPC endpoints keep traffic, including LLM calls, inside your network. Roles with exact, temporary permissions mean there is no key to leak.
+
+## Further reading
+
+- [AWS docs: Security group rules vs network ACLs](https://docs.aws.amazon.com/vpc/latest/userguide/infrastructure-security.html)
+- [AWS docs: Use Amazon Bedrock through an interface VPC endpoint](https://docs.aws.amazon.com/bedrock/latest/userguide/usingVPC.html)
+- [AWS docs: IAM policy evaluation logic](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html)

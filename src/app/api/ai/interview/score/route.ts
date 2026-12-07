@@ -6,7 +6,8 @@ import { readJson } from "@/server/auth";
 import { aiRoute, badRequest } from "@/server/ai/guard";
 import { deepModel } from "@/server/ai/models";
 import { chatMessages, messageText } from "@/server/ai/chat";
-import { interviewMaterial, interviewSetup } from "@/server/ai/interview";
+import { interviewMaterial, interviewSetup, roundLectures } from "@/server/ai/interview";
+import { getRound } from "@/lib/rounds";
 import { saveReport } from "@/server/ai/reports-repo";
 import { scorecardSchema } from "@/lib/ai-schemas";
 
@@ -24,7 +25,15 @@ export const POST = aiRoute(async (req) => {
   if (answered < 1) return badRequest("Answer at least one question first");
 
   const transcript = messages.map((m) => `${m.role === "user" ? "CANDIDATE" : "INTERVIEWER"}: ${messageText(m)}`).join("\n\n");
-  const lectureSlugs = getCourse(courseId)!.lectures.map((l) => l.slug).join(", ");
+  const round = parsed.data.round ? getRound(parsed.data.round) : undefined;
+  const lectureSlugs = round
+    ? roundLectures(round).map((l) => l.ref).join(", ")
+    : getCourse(courseId)!.lectures.map((l) => l.slug).join(", ");
+  const rubric = round
+    ? `\nThis was the "${round.title}" round of an AI engineer loop. Grade against four themes (problem navigation, solution design,
+technical excellence, communication) and these round-specific points: ${round.focus.join("; ")}.
+End the summary with a level signal: "Signal: mid-level", "Signal: senior" or "Signal: not yet", with one reason.`
+    : "";
   const { output } = await generateText({
     model: deepModel(),
     maxRetries: 0,
@@ -33,7 +42,7 @@ export const POST = aiRoute(async (req) => {
 Be honest and specific: quote or paraphrase their answers when naming strengths and gaps. A short interview can't earn a high score.
 overall: 85+ strong hire, 70-84 hire, 50-69 borderline, below 50 not yet.
 The candidate answered ${answered} question(s). With fewer than 4 answers there isn't enough evidence for a hire: cap overall at 60 and say so in the summary.
-For each gap, set lectureSlug to the most relevant slug from this list, or "" if none fits: ${lectureSlugs}`,
+For each gap, set lectureSlug to the most relevant entry from this list, or "" if none fits: ${lectureSlugs}${rubric}`,
     prompt: `MATERIAL THE INTERVIEW COVERED\n${material}\n\nTRANSCRIPT\n${transcript}`,
   });
   return Response.json(await saveReport(getDb(), courseId, title, { kind: "interview", data: output }));

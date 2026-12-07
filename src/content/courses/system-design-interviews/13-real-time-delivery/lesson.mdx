@@ -1,0 +1,135 @@
+Real-time delivery shows up inside chat, feeds, live comments, ride tracking and streaming LLM output. Interviewers rarely stop at "use WebSockets". They push on how a message finds the right server, how one event reaches 50,000 viewers, and what happens when a server holding 100,000 connections dies.
+
+## Ten million phones waiting for a ping
+
+You are designing a delivery app. Customers watch the rider's dot move, riders get new orders pushed to them, and support agents chat with both. At dinner peak there are 10 million open apps. The interviewer asks: "How does an update reach the right phone within a second, and how many machines does that take?"
+
+## What it means
+
+HTTP lets only the client start a conversation. Real-time delivery is the set of techniques that let the server push fresh data:
+
+- **Short polling.** The client asks on a timer. Latency is up to one interval, and most responses are empty.
+- **Long polling.** The client asks, and the server holds the request open until data arrives or a timeout (often 20–30 s), then the client asks again.
+- **Server-Sent Events (SSE).** One HTTP response that never ends, carrying `text/event-stream` events from server to client. The browser reconnects automatically and sends `Last-Event-ID`.
+- **WebSockets.** An HTTP `Upgrade` turns the connection into a full-duplex channel of small frames, text or binary, in both directions.
+
+At system-design scale the transport is the easy part. The design is about a **connection tier** that holds long-lived sockets, a **routing** layer that knows which server holds which user, **fan-out** for topics with many subscribers, and **presence**. Transport details, file-descriptor limits and the pub/sub backplane are covered in [Real-time backends](/courses/backend/real-time).
+
+## Example
+
+The rider app sends a GPS ping every 4 seconds. The customer's app should move the dot.
+
+```text
+rider app ──POST /location──▶ API ──▶ location service ──publish──▶ pub/sub topic order:ord_123
+                                                                          │
+                                         connection server 17 (subscribed to order:ord_123)
+                                                                          │
+customer app ◀──── SSE event: {"seq": 88, "lat": 12.97, "lng": 77.59} ───┘
+```
+
+1. The customer app opens `GET /orders/ord_123/stream` (SSE). The load balancer lands it on connection server 17.
+2. Server 17 records `user u_42 → cs-17` in a Redis session registry and subscribes to topic `order:ord_123`.
+3. The location service publishes each ping to `order:ord_123`. It never needs to know where the customer is connected.
+4. Server 17 writes the event to the open stream. On reconnect, the app sends `Last-Event-ID: 88` and gets anything newer.
+
+SSE fits because the customer only watches. The rider app uses plain POSTs for its pings. Support chat, where both sides type, uses a WebSocket.
+
+## Interview answer
+
+"I'd split the system into stateless API servers and a stateful connection tier. Clients hold a WebSocket if they need two-way low-latency messaging, like chat, and SSE if they only watch, like order tracking or token streaming. Each connection server registers user-to-server in Redis with a TTL and subscribes to the topics its clients care about. Producers publish to a pub/sub layer, Redis for at-most-once ephemeral updates or Kafka when messages must not be lost, and each connection server pushes to its local sockets. Every message carries a sequence number, so a reconnecting client asks for everything after the last one it saw, and the durable source of truth stays in the database. Presence is a heartbeat that refreshes a TTL key. I'd size the tier by concurrent connections, not QPS, and use jittered reconnect backoff so a crashed server doesn't cause a thundering herd."
+
+## Under the hood
+
+**Choosing the transport.**
+
+```text
+Client sends frequent low-latency messages?  yes → WebSocket (chat, games, collaborative editing)
+                                             no  → data must be fresh within seconds?
+                                                    yes → SSE (feeds, dashboards, LLM tokens)
+                                                    no  → short polling (export job status every 10 s)
+Long polling → fallback where streaming is blocked
+```
+
+SSE is plain HTTP, so it passes proxies and reuses auth cookies, but it is text-only and server-to-client. Over HTTP/1.1 browsers allow about 6 connections per origin, so use HTTP/2. WebSockets give you a raw pipe: you own reconnects, resume, heartbeats and auth refresh.
+
+**Connection servers and routing.** A persistent connection is state that lives in one process. Two routing patterns:
+
+- **Topic subscription.** Every connection server subscribes to the topics its clients watch (`order:ord_123`, `channel:general`). Producers publish once, and only interested servers receive it. Good for broadcast-style data.
+- **Session registry.** A store maps `user_id → connection server`. To deliver a direct message, look up the server and send it there over an internal RPC or a per-server queue. Good for one-to-one chat.
+
+Keep the connection tier thin. It authenticates the handshake, holds sockets and forwards frames. Business logic stays in stateless services, so you can deploy it without dropping connections.
+
+**Fan-out.** Real work is events × subscribers. One message to a 50,000-member live-comment stream is 50,000 socket writes. Spread it: the pub/sub layer delivers once per connection server, and each server writes only to its local subscribers. For very hot topics, batch (send 10 comments per frame every 200 ms) or sample, because nobody reads 5,000 comments a second.
+
+**Delivery and catch-up.** Redis Pub/Sub is fire-and-forget: a server not subscribed at publish time misses the message. That is fine for typing indicators and location dots, which are superseded seconds later. For chat messages, write to the database first, then push. Give each message a per-conversation sequence number. On reconnect, the client sends its last sequence and the server replays from a durable log (a table, Redis Streams or Kafka). If the gap is too large, tell the client to refetch.
+
+**Presence.** Each client heartbeats every N seconds. The connection server refreshes a key with a TTL of about 2–3 × N:
+
+```text
+SET presence:u_42 cs-17 EX 90    (on every 30 s heartbeat)
+online(u)  = EXISTS presence:u
+offline    = key expired, or explicit disconnect
+```
+
+Do not broadcast every flicker to every friend. Debounce changes, and push presence only to users currently viewing that contact, or fetch it lazily when a chat opens.
+
+**Reconnect storms.** When a server holding 100,000 sockets dies or deploys, every client reconnects at once and each asks for initial state. Use exponential backoff with jitter on the client, drain servers gradually on deploy, and make the connect path cheap (cached bootstrap state).
+
+## Numbers to know
+
+- **Polling cost:** clients ÷ interval. 1M clients polling every 5 s is 200,000 requests/s, mostly empty, with average staleness of 2.5 s.
+- **Connections per server:** a tuned server holds hundreds of thousands of mostly idle connections. WhatsApp reported over 2 million TCP connections on one Erlang server in 2012. Idle cost is roughly 10 KB of heap per connection in a goroutine-per-connection Go server, so 1M connections is about 10 GB.
+- **Sizing the tier:** servers = concurrent connections ÷ (capacity × target utilisation). 4.2M connections at 100,000 capacity run at 60% is 4.2M ÷ 60,000 = 70 servers.
+- **Presence writes:** online users ÷ heartbeat interval. 10M online with a 30 s heartbeat is about 333,000 writes/s, which is why presence needs its own store and sharding.
+- **WebSocket frame header:** 2–14 bytes, versus hundreds of bytes of HTTP headers per poll.
+- **Default limits to raise:** `ulimit -n` is often 1,024 open files per process. Linux's ephemeral port range gives about 28,000 ports per client IP, which matters for load generators and proxies.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Short polling | Stateless, works everywhere, trivial | Wasted requests, latency up to one interval | Rare updates, staleness is fine |
+| Long polling | Near real-time over plain HTTP | One held request per client, full headers per message | Fallback where streaming is blocked |
+| SSE | Push over HTTP, auto-reconnect with `Last-Event-ID`, simple | One-way, text only, needs HTTP/2 to avoid the per-origin limit | Feeds, dashboards, notifications, LLM token streams |
+| WebSocket | Two-way, binary, lowest overhead | Stateful tier, you build reconnect, resume and heartbeats | Chat, games, collaboration |
+| Mobile push (APNs/FCM) | Reaches apps that are closed | Seconds of latency, no delivery guarantee | Waking an offline user |
+
+## Failure modes
+
+- **Silent message loss on deploy.** Users miss messages until they refresh. Cause: fire-and-forget pub/sub while a server restarts. Fix: persist first, sequence numbers, replay on reconnect.
+- **Thundering reconnect.** A crash is followed by a database CPU spike and a second crash. Symptom: connection counts drop to zero, then a vertical spike in handshakes. Fix: jittered backoff, gradual draining, cached bootstrap state.
+- **Zombie connections.** The server count of open sockets grows, but many peers are gone (a phone lost signal without a close frame). Fix: ping/pong heartbeats, close sockets that miss two in a row.
+- **Proxy buffering or idle timeouts.** SSE events arrive in bursts or streams die at 60 s. Fix: disable response buffering on the proxy, send comment heartbeats, raise idle timeouts on the load balancer.
+- **Hot topic.** One celebrity stream pegs the servers that hold its viewers. Fix: batch or sample updates, and spread viewers across more servers.
+- **Stale presence.** Users show online for minutes after leaving. Fix: shorter TTL, explicit disconnect events, and treat presence as approximate.
+
+## Likely follow-ups
+
+**User A on server 3 messages user B on server 9. How does it get there?**
+Server 3 persists the message, then looks up B's server in the session registry and forwards it, or publishes to B's inbox topic that server 9 subscribes to. Server 9 writes it to B's socket. If B is offline, the message waits in storage and a push notification goes out.
+
+**Why not sticky sessions instead of pub/sub?**
+Stickiness pins a client to one server, but it does not let server 3 reach a user on server 9. Instances still need a way to talk to each other, which is the registry or the pub/sub layer.
+
+**Why stream LLM tokens over SSE rather than WebSockets?**
+Token streaming is one-way, and SSE gives push, reconnect and standard HTTP auth with no stateful protocol to run. Cancelling is a separate request or closing the stream. See [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses).
+
+**How does this scale 10×?**
+The connection tier scales horizontally by connection count. Pub/sub shards by topic. Presence moves to a sharded store with longer heartbeats. Hot topics get batching. Regional connection tiers keep sockets close to users, with cross-region replication of messages.
+
+## Common wrong answers
+
+- **"WebSockets for everything."** A notification bell is one-way. SSE or polling is simpler and easier to operate.
+- **"TCP guarantees delivery, so we don't need sequence numbers."** TCP's guarantee ends when the connection drops, and mobile connections drop constantly.
+- **"Size the tier by requests per second."** Long-lived connections are bound by memory and file descriptors, so size by concurrent connections.
+- **"Broadcast every presence change to all friends."** That turns every online flicker into N writes. Debounce and deliver presence only to viewers who need it.
+
+## Takeaway
+
+Pick the simplest transport that matches the direction of traffic, then design the connection tier, routing, fan-out and catch-up. Assume every connection will drop.
+
+## Further reading
+
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455)
+- [HTML Living Standard: Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [WhatsApp engineering, "1 million is so 2011"](https://blog.whatsapp.com/1-million-is-so-2011)

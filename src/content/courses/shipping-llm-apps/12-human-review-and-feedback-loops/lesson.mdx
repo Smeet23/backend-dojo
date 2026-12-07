@@ -1,0 +1,162 @@
+import { EvTraceSamplingPlanner } from "@/components/widgets/EvTraceSamplingPlanner";
+
+## Thumbs-up rate is flat, but lawyers are unhappy
+
+Your contract-review assistant has a thumbs-up button and an LLM judge for "answer is grounded". Both look healthy. Then a client's legal team says the assistant keeps calling a clause "standard" when it plainly favours the other party. No engineer on your team can tell a standard indemnity clause from a one-sided one. The interviewer asks: "How do you get expert judgment into your eval loop, and how do you use user feedback without fooling yourself?"
+
+## What it means
+
+**Human review** is the process that turns production traces into trusted labels. Those labels define what "good" means, build and calibrate judges, and grow the golden set. It has four parts:
+
+- **Annotation queues.** Traces are routed to reviewers by sampling rules: a random slice, plus traces flagged by thumbs-down, guardrail hits or judges that disagree.
+- **Domain experts.** People who can judge correctness when your engineers cannot, such as clinicians, lawyers or underwriters.
+- **Implicit and explicit feedback.** Signals users give, either by clicking (thumbs, ratings) or through behaviour (regenerate, edit, copy, abandon, escalate).
+- **A/B tests.** Randomized online comparisons of two prompt or model versions on product metrics.
+
+Human labels are ground truth for judges. User feedback is a noisy, biased signal of what users like. Do not confuse the two.
+
+## Example
+
+A review record for the contract assistant, written by an expert in a review app:
+
+```json
+{
+  "trace_id": "tr_81f2",
+  "reviewer": "counsel_04",
+  "verdict": "fail",
+  "failure_modes": ["mischaracterized_risk"],
+  "direction": "understates_risk",
+  "note": "Indemnity is uncapped and one-way. Calling it 'standard' is wrong.",
+  "domain_knowledge": "An indemnity is one-sided when only one party indemnifies and there is no cap.",
+  "pipeline_version": "2026-12-01-a"
+}
+```
+
+Each review gives four things:
+
+1. **A pass or fail label.** It feeds the accuracy metric and judge calibration.
+2. **A failure-mode tag.** It tells you what to fix first.
+3. **A direction.** Understating risk is worse than overstating it, because overstated risk only sends the user to a human.
+4. **A reusable piece of domain knowledge.** It is a candidate prompt fix.
+
+Every failed trace also becomes a regression case in the CI golden set.
+
+## Interview answer
+
+"I set up review as a pipeline, not an occasional spreadsheet session. A daily job fills an annotation queue with a random slice of traces plus signal-driven ones: thumbs-down, guardrail hits and judge disagreements. If correctness needs expertise, a domain expert owns the labels and the failure taxonomy. I give them a custom review screen that shows the trace the way the user saw it, with hotkeys, failure tags and a notes box. Labels flow into three places: the golden set, judge calibration, and a failure-mode chart that sets engineering priorities. For user feedback, I log explicit thumbs and implicit signals like regenerate, edit distance and escalation. I treat them as noisy, and I check that my eval metrics move with them. For decisions, I run A/B tests randomized by user, with one primary metric and guardrail metrics."
+
+## Under the hood
+
+**The annotation queue.** Routing rules decide what humans see:
+
+| Source | Why it is in the queue | Risk if used alone |
+| --- | --- | --- |
+| Random slice | Unbiased failure rate, finds new failure modes | Wastes time on easy passes |
+| Stratified by intent or tenant | Covers rare but important segments | Only as good as the strata |
+| Judge disagreement or low confidence | Most informative label per minute | Biased to borderline cases |
+| Thumbs-down, guardrail hit, escalation | Fast fixes for known pain | Overstates failure rate, misses silent failures |
+
+Always keep a random slice. Targeted samples only find failures you already know how to flag.
+
+The widget runs 60 synthetic production traces with 30% failing across five failure modes. Pick a strategy (random, stratified by intent, judge disagreement, failure signals, or a blend) and a review budget, and see which failure modes you discover. Note that the targeted strategies overstate the failure rate.
+
+<EvTraceSamplingPlanner />
+
+**The review interface.** Throughput is the metric: good labels per reviewer hour. In one instructor's case, a small custom app raised review speed from about 20 traces an hour in a spreadsheet to over 200. What made the difference:
+
+- One trace per screen, rendered as the user saw it (an email as an email, chat as bubbles).
+- The long, static system prompt collapsed. Side effects, such as the booking the agent made, shown next to the trace.
+- Hotkeys for pass, fail and defer. Back navigation so earlier labels can be changed.
+- Failure modes as one-click tags, plus free text for new ones. A progress bar.
+
+Observability platforms (LangSmith, Langfuse, Braintrust, Phoenix) ship annotation queues. A common setup is a thin custom UI on top of their APIs, with the platform used as the database.
+
+**Criteria drift.** Reviewers' standards change as they read outputs. In the EvalGen study, people revised their criteria after seeing many examples. So the rubric is refined in rounds, and the tool must allow relabeling and new tags.
+
+**Domain experts.** Use this test: could a layperson reach expert judgment after two months of reading these outputs full-time? For meeting summaries, yes. For clinical or legal reasoning, no. Then:
+
+- Make one **principal domain expert** own the definition of good and the failure taxonomy.
+- Shadow several experts, then fix one review sequence (case summary, the decision point, the evidence, the verdict).
+- Measure **inter-annotator agreement** (Cohen's kappa) on a shared batch. Low agreement means the rubric is ambiguous, not that the reviewers are careless.
+- Store expert-written domain knowledge as strings the pipeline can inject into prompts. A candidate fix ships only if it raises its failure-mode suite and does not lower the regression suite.
+
+**Implicit feedback.** It covers far more traffic than explicit ratings, which most users never give. Useful signals:
+
+```text
+regenerate / retry clicked        -> likely bad answer
+user rephrases the same question  -> likely missed intent
+edit distance on a drafted email  -> how much the draft needed fixing
+copy / accept / send unchanged    -> likely good answer
+escalation to a human, abandonment -> likely failure
+```
+
+**Feedback is not ground truth.** Users reward what they like in the moment. In April 2025 OpenAI rolled back a GPT-4o update that had become sycophantic. OpenAI said a new reward signal built from thumbs-up and thumbs-down data may have contributed, because user feedback "can sometimes favor more agreeable responses". Use feedback to find traces to read and to check alignment: your eval scores should be higher on thumbs-up traces than on thumbs-down ones. Expect agreement well below 100%, because different users want different things.
+
+**A/B tests.** Randomize by **user**, not by request, so one person does not see both versions. Pick one primary metric, such as task success or resolution without escalation. Add guardrail metrics: cost per request, p95 latency, safety violations, escalation rate. Size the test before you start:
+
+```text
+n per arm ≈ 16 × p(1 − p) / δ²        (α = 0.05 two-sided, 80% power)
+p = baseline rate, δ = smallest absolute change worth detecting
+```
+
+## Numbers to know
+
+- **Review throughput:** about 20 traces an hour in a spreadsheet versus 200+ in a purpose-built app, in one practitioner's report.
+- **First error-analysis round:** about 100 traces, more until new traces stop showing new failure modes.
+- **A/B sizing:** with baseline 20% success and δ = 2 points, n ≈ 16 × 0.2 × 0.8 / 0.02² = 6,400 users per arm.
+- **Halving δ quadruples n.** Detecting 1 point at the same baseline needs about 25,600 users per arm.
+- **Expert labels are scarce.** A few hundred well-chosen labels are enough to calibrate a judge (TPR and TNR) and set priorities.
+- **Agreement:** Cohen's kappa above about 0.6 is commonly read as substantial. Below that, fix the rubric before scaling labeling.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Engineers review | Cheap, fast, close to the code | Cannot judge expert correctness | Generic tasks a layperson can learn |
+| Domain experts review | Correct labels, real failure taxonomy | Expensive, scarce, needs a good UI | Medical, legal, finance, any high-stakes domain |
+| Platform annotation queue | No build, integrated with traces | Generic layout, slower reviewers | Early stage, light volume |
+| Custom review app | Many more labels per hour | Build and maintain it | Experts label a lot, for a long time |
+| Explicit thumbs | Clear signal per trace | Few users click; biased toward extremes | Routing traces to review, alignment checks |
+| Implicit signals | Covers most traffic | Ambiguous meaning per signal | Trend metrics and A/B outcome metrics |
+| A/B test | Causal answer on real users | Needs traffic and time; users see the worse arm | Prompt or model changes with product impact |
+
+## Failure modes
+
+- **A queue nobody opens.** Labels stop, judges drift unchecked. Fix: scheduled batches with an owner, a progress bar, and a visible link from labels to fixes.
+- **Only reviewing thumbs-down.** The measured failure rate is far too high, and silent failures are never seen. Keep a random slice.
+- **Fixed rubric up front.** Criteria drift gets baked into wrong labels. Allow relabeling and new tags.
+- **Optimizing for thumbs.** The model becomes agreeable and verbose, so thumbs go up while correctness falls. Keep expert-defined principles and guardrails as hard constraints.
+- **Peeking at A/B results.** Stopping the test as soon as p < 0.05 inflates false positives. Fix the sample size in advance or use a sequential method.
+- **Randomizing by request.** The same user sees both variants, which contaminates metrics like retention. Randomize by user or account.
+- **Error direction ignored.** "93% accurate" hides whether the errors are harmless escalations or harmful approvals. Report each direction separately.
+
+## Likely follow-ups
+
+**How do you know your LLM judge still agrees with experts?**
+Every few weeks, experts label a fresh random sample blind to the judge's verdict. I recompute the judge's TPR and TNR on those labels. If either drops below its threshold, I revise the judge prompt and re-validate on held-out labels before trusting its numbers again.
+
+**What if two experts disagree?**
+I measure agreement on a shared batch first. Disagreement usually means a rubric item is vague, so I split it into narrower yes/no questions. The principal expert decides the final definition, and the decision goes into the rubric with an example.
+
+**How do you use thumbs-down if they are noisy?**
+I use them as a routing signal for the review queue and as a validation check, not as labels. If my eval score does not separate thumbs-up traces from thumbs-down traces, my eval measures something users do not care about.
+
+**When would you skip an A/B test?**
+When traffic is too low to detect the effect in reasonable time, or when the change fixes a clear safety or correctness bug. In those cases I rely on the offline golden set and a canary rollout with guardrail metrics.
+
+## Common wrong answers
+
+- **"We have thumbs up and down, so we don't need human review."** Feedback is sparse and biased, and it shows what users like, not what is correct. Expert labels define correctness.
+- **"Write the full rubric before anyone reads outputs."** Criteria change as reviewers see data. Define them iteratively.
+- **"Any engineer can label the data."** Only if a layperson could learn the judgment. Otherwise wrong labels look right and calibrate your judge to the wrong answer.
+- **"Run the A/B test until it's significant."** That is peeking. Size the test first and stop at the planned sample size.
+
+## Takeaway
+
+Route a random slice plus signal-flagged traces to reviewers who are qualified to judge them. Give them a fast tool, and make every label change the golden set, a judge or the priority list. Treat user feedback as a noisy signal you validate against, and decide changes with properly sized, user-randomized A/B tests.
+
+## Further reading
+
+- [Shankar et al., Who Validates the Validators? (EvalGen and criteria drift)](https://arxiv.org/abs/2404.12272)
+- [OpenAI, Expanding on what we missed with sycophancy](https://openai.com/index/expanding-on-sycophancy/)
+- [Kohavi, Tang and Xu, Trustworthy Online Controlled Experiments](https://experimentguide.com/)

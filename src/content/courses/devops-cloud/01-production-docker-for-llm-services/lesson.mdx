@@ -1,0 +1,172 @@
+import { DockerLayerCache } from "@/components/widgets/DockerLayerCache";
+
+## The 19 GB image that took four minutes to start
+
+Your team ships a FastAPI RAG service with a small reranker. Someone added `COPY models/ ./models/` and switched the base to a CUDA devel image. The image is now 19 GB, every code change rebuilds for eight minutes, and each new node takes four minutes to pull before the pod even starts. The interviewer asks: "How would you fix this Dockerfile?"
+
+This lesson is the delta on top of [DevOps for backend engineers](/courses/backend/devops), which already covers namespaces, cgroups, layers and registries. Here the focus is what changes when the service calls or runs a model.
+
+## What it means
+
+A **production image** for an LLM service is small, rebuilds fast, runs as a non-root user, shuts down cleanly and contains code plus dependencies only. Config and secrets come from the environment at run time ([Twelve-Factor](/courses/backend/twelve-factor), factor III). Model weights are data, not code, so they are pulled into a volume or cache at start-up rather than baked into a layer.
+
+Four techniques do most of the work:
+
+1. **Layer order.** Copy the lockfile, install dependencies, then copy source. A code edit then rebuilds only the last layers.
+2. **Multi-stage builds.** A builder stage has compilers and build tools. The runtime stage copies only the virtualenv and the app.
+3. **The right base.** `python:3.12-slim` for API services that call a hosted model. A CUDA `runtime` image only when the container itself runs a model on a GPU. Never a `devel` image in production.
+4. **Runtime hygiene.** A numeric non-root user, exec-form `CMD` so the app receives SIGTERM, a healthcheck endpoint, and an image tagged by git SHA.
+
+## Example
+
+A FastAPI service that calls a hosted LLM and talks to Postgres with pgvector. It uses `uv` with a cache mount.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.5 /uv /bin/uv
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+# 1. Dependencies only: this layer survives code edits
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+# 2. Then the source
+COPY src/ ./src/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev
+
+FROM python:3.12-slim AS runtime
+RUN useradd --uid 10001 --create-home app
+WORKDIR /app
+COPY --from=builder --chown=10001:10001 /app /app
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+USER 10001
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+And the local stack, so `docker compose up` gives every engineer the same Postgres and Redis:
+
+```yaml
+services:
+  api:
+    build: .
+    image: rag-api:dev
+    ports: ["8000:8000"]
+    env_file: .env            # OPENAI_API_KEY etc. Never baked into the image
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_started }
+  db:
+    image: pgvector/pgvector:pg17
+    environment: { POSTGRES_PASSWORD: dev }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+volumes:
+  pgdata:
+```
+
+The widget below replays the layer-order point. Pick "Copy everything first" and edit a source file: the dependency install reruns. Switch to "Copy lock file first" and only the final layers rebuild.
+
+<DockerLayerCache />
+
+## Interview answer
+
+"I'd use a multi-stage build. The builder installs dependencies from the lockfile before copying source, with a BuildKit cache mount, so a code change rebuilds in seconds. The runtime stage is `python:3.12-slim` with just the virtualenv and app code, running as a numeric non-root user, exec-form CMD so SIGTERM reaches uvicorn, and a `/healthz` endpoint. Secrets come from the environment or a secret manager at run time, never from the image. Model weights don't go in the image. They're pulled at start-up into a cached volume, so the image stays a few hundred MB and redeploys don't move 15 GB of weights. I only use a CUDA base when the container runs the model itself, and then the runtime variant, not devel. Images are tagged with the git SHA and deployed by digest. Locally, compose runs the API with pgvector and Redis."
+
+## Under the hood
+
+**Layer cache rule.** Each instruction produces a layer keyed on its inputs. The first instruction whose inputs change invalidates itself and every layer after it. So order instructions from least to most frequently changing: base image, system packages, lockfile, dependency install, source.
+
+**BuildKit cache mounts.** `RUN --mount=type=cache` keeps the package manager's download cache between builds without putting it in a layer. Even when the dependency layer is invalidated, unchanged wheels are not downloaded again. In CI, persist the cache with `cache-from` and `cache-to` (for example the GitHub Actions cache backend), or every runner starts cold.
+
+**Why weights stay out of the image.**
+
+```text
+pull time ≈ image size ÷ effective pull-and-extract throughput
+8B model in bf16 = 8 × 10⁹ params × 2 bytes ≈ 16 GB
+At 250 MB/s: 16,000 MB ÷ 250 MB/s = 64 s extra per cold node, per deploy
+```
+
+Baked weights also mean a prompt fix re-ships 16 GB, the registry stores a copy per tag, and you cannot change the model without a rebuild. Better options:
+
+- Download from S3 or the Hugging Face Hub into a persistent volume or node-local cache on first start, then reuse it.
+- Mount a shared file system (EFS, a Kubernetes PVC) holding the weights.
+- Use an init container that fetches weights before the server starts. See [Self-hosting LLMs on GPUs](/courses/devops-cloud/self-hosting-llms-on-gpus).
+
+Small models (an embedding model or reranker of a few hundred MB) are a fair exception. Baking them in removes a runtime dependency on the Hub, and the size cost is small.
+
+**CUDA bases.** NVIDIA publishes `base`, `runtime` and `devel` variants of `nvidia/cuda`. `devel` adds compilers and headers for building kernels and is several GB larger. Build any custom extensions in a `devel` builder stage and copy the artifacts into a `runtime` stage. Also note that a default `pip install torch` on Linux pulls CUDA libraries worth several GB. An API service that only calls a hosted model should not install torch at all. A CPU-only job can use the CPU wheel index (`https://download.pytorch.org/whl/cpu`).
+
+**Signals and PID 1.** Exec form (`CMD ["uvicorn", ...]`) runs uvicorn as PID 1, so it receives SIGTERM and can drain in-flight streams. Shell form (`CMD uvicorn ...`) wraps it in `/bin/sh -c`, which does not forward the signal. The runtime then sends SIGKILL after the grace period (10 s for `docker stop`, 30 s by default in Kubernetes), cutting off streaming responses.
+
+**Non-root.** Use a numeric UID. Kubernetes `runAsNonRoot: true` cannot verify a named user like `app` and refuses to start the pod unless `runAsUser` is also set.
+
+**Healthchecks.** Docker's `HEALTHCHECK` defaults are a 30 s interval, 30 s timeout and 3 retries. Compose and ECS use it, but Kubernetes ignores it and uses its own probes. Keep `/healthz` cheap: do not call the LLM provider from it, or a provider outage marks every container unhealthy.
+
+## Numbers to know
+
+- **`python:3.12-slim`:** roughly 120–150 MB uncompressed. The full `python:3.12` image is around 1 GB.
+- **Target for an API image that calls a hosted model:** a few hundred MB.
+- **8B model in bf16:** about 16 GB of weights. 70B: about 140 GB. Neither belongs in an image.
+- **Pull cost:** at an effective 250 MB/s, each extra GB adds about 4 s to every cold start.
+- **Docker HEALTHCHECK defaults:** interval 30 s, timeout 30 s, retries 3.
+- **Grace before SIGKILL:** 10 s for `docker stop`, 30 s default in Kubernetes. Long LLM streams may need more.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Bake weights into the image | One artifact, no runtime download, works offline | Huge image, slow pulls, rebuild to change model | Small models (under about 1 GB) |
+| Download weights at start-up to a cache volume | Small image, model changes without rebuild | First start is slow, needs network and auth to the store | Most self-hosted LLMs |
+| Shared file system (EFS, PVC) | Download once, all replicas reuse | Read throughput limits, another moving part | Many replicas of the same model |
+| `python:3.12-slim` | Small, glibc so wheels install | No GPU libraries | API services calling hosted models |
+| CUDA runtime base | GPU libraries present | Multi-GB image | The container runs inference itself |
+| Distroless or minimal base | Smallest attack surface | No shell for debugging | Mature services with good observability |
+
+## Failure modes
+
+- **Every build reinstalls dependencies.** Symptom: CI builds take 8 minutes for a one-line change. Cause: `COPY . .` before the install, or no cache in CI. Fix: lockfile first, cache mounts, and `cache-from` in CI.
+- **Secrets in layers.** A `.env` copied in, or an `ARG API_KEY` used in a `RUN`. Anyone who can pull the image can read it with `docker history` or by unpacking layers. Fix: `.dockerignore` for `.env`, BuildKit `--mount=type=secret` for build-time secrets, and rotate any key that leaked.
+- **Dropped streams on every deploy.** Users see responses cut off mid-sentence. Cause: shell-form CMD so SIGTERM never reaches the app, or a grace period shorter than the longest stream. Fix: exec form, graceful shutdown in the app, longer grace period.
+- **`exec format error`.** The image was built on an ARM laptop and runs on x86 nodes. Fix: `docker buildx build --platform linux/amd64`, or a multi-arch build.
+- **Container healthy, app broken.** The healthcheck only checks the process, not its database connection. Keep liveness shallow, but make readiness check required local dependencies.
+
+## Likely follow-ups
+
+**How do you get secrets into the container?**
+At run time, never at build time. Locally that is an env file that's ignored by git. In the cloud the platform injects them from a secret manager (ECS `secrets` from Secrets Manager, a Kubernetes Secret backed by an external secret store). If a build step truly needs a token, use a BuildKit secret mount, which is never written to a layer.
+
+**Why is your CUDA image 12 GB and how do you shrink it?**
+Usually a `devel` base, a torch wheel with all CUDA libraries, and pip caches or build tools left in the final stage. Use a multi-stage build with a `runtime` final stage, install only what inference needs, and keep weights out of the image. Check with `docker history` to see which layer is big.
+
+**Why not tag images `latest`?**
+`latest` is mutable, so two nodes can run different code under the same tag and a rollback has nothing to point at. Tag with the git SHA and deploy by digest. Rollback becomes "deploy the previous SHA".
+
+**What does Compose give you that Kubernetes doesn't, and vice versa?**
+Compose is a single-host dev and test tool: one file, healthcheck-gated start order, named volumes. It has no multi-node scheduling, rolling updates or autoscaling. Use Compose for local and CI integration tests, and a platform like ECS or Kubernetes in production.
+
+## Common wrong answers
+
+- **"Use Alpine to make it small."** Alpine uses musl, so many Python wheels (numpy, torch) have no compatible binaries and compile from source or fail. Use `-slim`, which is glibc-based.
+- **"Put the model in the image so it starts faster."** It makes every cold start slower, because the whole image must be pulled before anything runs. Weights belong in a cached volume.
+- **"The Docker HEALTHCHECK will restart it in Kubernetes."** Kubernetes ignores it. You need liveness, readiness and startup probes.
+- **"`ENV OPENAI_API_KEY=...` in the Dockerfile is fine for a private registry."** The key is in the image metadata forever and in every copy of the image. Inject at run time.
+
+## Takeaway
+
+An LLM service image holds code and dependencies only: lockfile-first layers, a slim or CUDA-runtime base, non-root, exec-form CMD and a SHA tag. Weights and secrets arrive at run time.
+
+## Further reading
+
+- [Docker docs: Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Docker docs: Optimize cache usage in builds](https://docs.docker.com/build/cache/optimize/)
+- [uv docs: Using uv in Docker](https://docs.astral.sh/uv/guides/integration/docker/)

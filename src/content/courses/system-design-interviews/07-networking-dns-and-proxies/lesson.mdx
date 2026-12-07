@@ -1,0 +1,150 @@
+import { HldProxyPath } from "@/components/widgets/HldProxyPath";
+
+## "What happens when a user hits your API?"
+
+You moved your API to a new region at 10:00. By 10:20, most users are on the new servers, but a big chunk of traffic from one mobile carrier still hits the old ones. Separately, your LLM chat endpoint streams fine on localhost but arrives in one lump in production, and long answers die at exactly 60 seconds. The interviewer asks you to walk the request path and explain all three.
+
+## What it means
+
+Before your code runs, a request crosses three layers you should be able to name:
+
+1. **DNS** turns `api.example.com` into an IP address. It is a hierarchical, heavily cached, eventually consistent database. The **TTL** on each record says how long any cache may reuse the answer.
+2. **Connection setup.** The client opens TCP (one round trip) and TLS 1.3 (one more), or QUIC for HTTP/3 (one round trip for both).
+3. **Proxies.** A **forward proxy** acts for clients: corporate filtering, egress control, anonymity. A **reverse proxy** acts for servers: it owns the public address, terminates TLS and routes to private backends. Load balancers, API gateways and CDNs are all specialised reverse proxies.
+
+## Example
+
+The full path for `GET https://api.example.com/v1/chat`, cold:
+
+```text
+1. Browser cache, OS cache          miss
+2. Recursive resolver (ISP, 1.1.1.1) miss → asks root → ".com is at ..."
+                                     asks .com TLD → "example.com NS = ns1.provider.net"
+                                     asks authoritative → "A 203.0.113.10, TTL 60"
+3. TCP handshake                     1 RTT
+4. TLS 1.3 handshake                 1 RTT
+5. HTTP request → CDN / edge proxy   (anycast IP, nearest PoP)
+6. Edge → regional L7 proxy          TLS terminated, WAF, route /v1/chat → chat-service
+7. chat-service streams tokens back through every hop
+```
+
+At a 50 ms round trip to the server, steps 3–4 alone cost 100 ms before the first byte of the request. That is why connection reuse, keep-alive pools and edge termination matter.
+
+Now the three puzzles from the hook:
+
+- **Stragglers after the move.** "DNS propagation" is just caches expiring. Some resolvers and runtimes hold answers past the TTL, and long-lived connection pools never re-resolve at all. Keep the old servers running until their traffic drains.
+- **Stream arrives in one lump.** Nginx buffers proxied responses by default. Server-sent events need `proxy_buffering off` on that location, or the backend sends `X-Accel-Buffering: no`.
+- **Dies at 60 seconds.** A proxy idle or read timeout fired. Nginx's `proxy_read_timeout` defaults to 60 s, and AWS ALB's idle timeout also defaults to 60 s. Raise it for streaming routes, or send heartbeat comments so the connection is never idle.
+
+## Interview answer
+
+"The client resolves the name through browser and OS caches, then a recursive resolver, which walks root, TLD and the authoritative server only on a miss. Every layer caches for the record's TTL, so a DNS change takes at least one TTL to land and some clients take longer. Then TCP plus TLS 1.3 costs two round trips, one with QUIC. The request lands on a reverse proxy, often a CDN edge on an anycast IP, which terminates TLS, applies WAF and rate limits, and routes by host and path to private backends. Backends learn the real client IP from `X-Forwarded-For`, trusted only from our own proxy. I use DNS for coarse, region-level routing and failover, and load balancers or anycast for anything that must move in seconds."
+
+## Under the hood
+
+**DNS resolution.** Clients send a *recursive* query to a resolver: "give me the final answer". The resolver sends *iterative* queries: root and TLD servers only return referrals (NS records), never do the work. That keeps them cheap enough to serve the whole internet. There are 13 root server identities (A to M), each served by many anycast instances.
+
+**Records you should know.**
+
+```text
+api.example.com.   60    A      203.0.113.10        name → IPv4
+api.example.com.   60    AAAA   2001:db8::10        name → IPv6
+www.example.com.   3600  CNAME  example.cdn.net.    alias to another name
+example.com.       3600  MX 10  mail1.example.com.  mail, lower = preferred
+example.com.       172800 NS    ns1.provider.net.   delegation
+```
+
+A CNAME cannot sit at the zone apex (`example.com`), because the apex must hold NS and SOA records. Providers offer ALIAS or "CNAME flattening" instead. NXDOMAIN answers are cached too, for the negative TTL in the SOA record.
+
+**DNS as a traffic tool.** The authoritative server chooses the answer, so it can route:
+
+- **Round robin:** several A records, rotated. No health awareness.
+- **Weighted:** 90% old region, 10% new. Good for migrations.
+- **Health-checked failover:** stop returning a dead endpoint.
+- **Geo or latency-based:** answer by where the query came from. It sees the *resolver's* IP, not the user's, unless the resolver sends EDNS Client Subnet.
+
+**Anycast.** One IP is announced over BGP from many sites, and routers deliver each packet to the nearest one. If a site fails, it withdraws the route and traffic shifts with no DNS change. Geo DNS picks *which IP you get*; anycast picks *which machine answers that IP*.
+
+**Migration recipe.**
+
+```text
+T−1 day   lower TTL 86400 → 60, then wait at least the OLD TTL
+T         change the record
+T+minutes most traffic has moved
+T+hours   old servers still get stragglers; keep them up, then raise TTL again
+```
+
+**What a reverse proxy does.** TLS termination and certificates in one place. Routing by host and path. Load balancing and health checks. Response caching that honours `Cache-Control`. Compression. WAF rules, rate limits and body-size limits. It also buffers slow clients so they cannot tie up app threads. It passes the client's details on:
+
+```http
+X-Forwarded-For: 203.0.113.42
+X-Forwarded-Proto: https
+X-Request-Id: 9f2c1a7e
+```
+
+The widget below lets you toggle TLS termination, caching, compression and a WAF on a reverse proxy, then send four requests: a first product view, a repeat view, an SQL injection probe and a large JSON report. Watch which features need TLS terminated at the proxy to work at all.
+
+<HldProxyPath />
+
+**Status codes from proxies.** `502 Bad Gateway`: the proxy got no connection or an invalid response from the backend. `504 Gateway Timeout`: the backend did not answer before the proxy's timeout.
+
+**Transport in one line each.** TCP is reliable and ordered, so one lost packet stalls everything behind it. HTTP/2 multiplexes many streams over one TCP connection, so it still suffers TCP head-of-line blocking. HTTP/3 runs over QUIC on UDP, with per-stream ordering, 1-RTT setup and connection migration. UDP fits DNS, voice and games, where late data is worthless.
+
+## Numbers to know
+
+- **Handshakes:** TCP 1 RTT. TLS 1.3 adds 1 RTT, TLS 1.2 adds 2. QUIC does both in 1 RTT, or 0-RTT on resumption (idempotent requests only, because 0-RTT data can be replayed).
+- **Round trips:** about 0.5 ms within a zone, 1–2 ms between availability zones, 150–250 ms across continents.
+- **DNS TTLs:** 30–300 s for endpoints you may fail over, hours to days for NS, MX and stable records.
+- **DNS failover time:** at least detection time plus one TTL, with a tail of clients that cache longer.
+- **Browsers:** about 6 concurrent HTTP/1.1 connections per host.
+- **Proxy defaults that bite LLM streaming:** Nginx `proxy_read_timeout` 60 s and response buffering on. AWS ALB idle timeout 60 s (as of 2026, check the docs).
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Short DNS TTL (30–60 s) | Fast moves and failover | More queries, more misses, less cushion if the DNS provider fails | Endpoints you may move or fail over |
+| Long DNS TTL (hours) | Fewer queries, survives a DNS provider outage longer | Changes take hours | NS, MX, stable hosts |
+| Geo or latency DNS | Users reach a nearby region, no extra hop | Coarse, cached, sees the resolver not the user | Multi-region apps |
+| Anycast | Seconds-level rerouting, DDoS spread across sites | Needs BGP and many sites, or a provider | Global edges, DNS, CDNs |
+| Reverse proxy at the edge | One place for TLS, WAF, limits, routing | Extra hop, must itself be redundant, timeouts to tune | Every public service |
+| Forward or egress proxy | One allow-list and log for outbound calls | Another hop, can break TLS if it intercepts | Locked-down backends calling third-party APIs, including LLM providers |
+
+## Failure modes
+
+- **Stale DNS after a failover.** Traffic keeps hitting the old IP long after the TTL. Cause: resolvers or runtimes ignoring TTL, or connection pools that never re-resolve. Fix: recycle pooled connections, honour TTLs in the runtime, keep the old endpoint serving or redirecting.
+- **DNS provider outage.** Every server is healthy but the site is unreachable once caches expire. Fix: two authoritative providers for critical zones.
+- **Spoofed client IPs.** Rate limits or audit logs trust a client-sent `X-Forwarded-For`. Fix: take the address your own proxy appended, and strip inbound copies at the edge.
+- **Buffered or cut-off streams.** SSE or token streams arrive all at once, or end at 60 s with a 504. Fix: disable proxy buffering for streaming routes, raise read and idle timeouts, send heartbeats.
+- **Single reverse proxy.** One Nginx box is a single point of failure. Fix: at least two behind a floating IP, multiple A records or a managed load balancer.
+
+## Likely follow-ups
+
+**Why not use DNS for all load balancing?**
+DNS has no view of server health unless the provider health-checks, and caching makes the split lumpy: one big resolver can send thousands of users to one IP. Removing a dead server takes at least a TTL. Use DNS to pick a region, then a load balancer inside it.
+
+**How does a CDN fit in?**
+A CDN is a globally distributed reverse-proxy cache. DNS (often a CNAME to the CDN) or anycast sends users to the nearest edge. The edge serves cached content and forwards misses and dynamic requests to your origin over warm connections.
+
+**Forward vs reverse proxy, in one sentence?**
+Ask who set it up and whom it protects. If the client's side configured it to control or hide clients, it is a forward proxy. If the service owner put it in front of servers, it is a reverse proxy.
+
+**How would you cut first-request latency for users in India hitting a US region?**
+Terminate TCP and TLS at a nearby edge, so the two handshake round trips are short. The edge keeps warm, reused connections to the origin. Enable HTTP/3 for lossy mobile networks. Cache what is cacheable at the edge, and for dynamic traffic, consider a region in Mumbai.
+
+## Common wrong answers
+
+- **"DNS changes propagate in a few minutes."** Nothing propagates. The new record is live at once on authoritative servers, and caches serve the old one until their TTL ends, sometimes longer.
+- **"The load balancer and the reverse proxy are different things."** A load balancer is a reverse proxy focused on distribution. Say what each layer does, not what it is called.
+- **"UDP is just faster TCP."** UDP drops reliability and ordering. Use it when fresh data beats complete data, or as the base for QUIC.
+- **"Anycast and geo DNS are the same."** Geo DNS returns different IPs by location. Anycast returns one IP and lets BGP routing pick the nearest site.
+
+## Takeaway
+
+DNS picks the region and is slow to change, proxies do the per-request work at the edge, and every hop has a cache or a timeout you must be able to name.
+
+## Further reading
+
+- [RFC 1034: Domain names, concepts and facilities](https://www.rfc-editor.org/rfc/rfc1034)
+- [Cloudflare Learning Center: What is DNS?](https://www.cloudflare.com/learning/dns/what-is-dns/)
+- [Nginx ngx_http_proxy_module reference](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)

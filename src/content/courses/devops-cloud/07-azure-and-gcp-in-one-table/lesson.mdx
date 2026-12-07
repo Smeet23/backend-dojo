@@ -1,0 +1,157 @@
+## "We're an Azure shop. Have you used it?"
+
+Your resume says AWS: Fargate, RDS with pgvector, SQS, Bedrock. The company you are interviewing with runs on Azure because its customers are banks that already buy Microsoft. The interviewer asks: "How would you run your RAG service here, and how does the service authenticate to the model without keys?" Next week a GCP-based startup asks the same question about Cloud Run and Gemini. You don't need three certifications. You need the mapping, the few places where the clouds really differ, and current product names.
+
+## What it means
+
+Every major cloud offers the same building blocks under different names. An AI or backend engineer should be able to:
+
+1. **Map each AWS service to its Azure and GCP equivalent**, so a design translates in one sentence.
+2. **Know where the models differ.** The differences are in how accounts are organized, how networks are scoped and how workloads get identity. Those are what interviewers probe.
+3. **Use current names, with a date.** Vendors rename AI products often. As of December 2026:
+   - **Azure AI Foundry became Microsoft Foundry** at Ignite in November 2025. Azure OpenAI is now offered as "Azure OpenAI in Microsoft Foundry Models", and Azure AI Services became **Foundry Tools**.
+   - **Vertex AI became the Gemini Enterprise Agent Platform** ("Agent Platform") on 2026-04-22. Google's naming table maps Vertex AI Agent Engine to **Agent Runtime**, Vertex AI Search to **Agent Search**, and Vertex AI Studio to **Agent Studio**. Old links redirect.
+   - **AWS App Runner** stopped accepting new customers on 2026-04-30. AWS points new users to **Amazon ECS Express Mode**.
+   - **Azure Cache for Redis** is being retired in favor of **Azure Managed Redis**.
+
+## Example
+
+The service map, as of December 2026. Names marked "formerly" changed in 2024–2026.
+
+| Need | AWS | Azure | GCP |
+| --- | --- | --- | --- |
+| Account boundary | Account (in Organizations, OUs) | Subscription (in management groups), resource groups | Project (in folders, organization) |
+| VMs | EC2 | Virtual Machines | Compute Engine |
+| Managed containers | ECS on Fargate, ECS Express Mode | Container Apps | Cloud Run |
+| Kubernetes | EKS | AKS | GKE |
+| Functions | Lambda | Azure Functions | Cloud Run functions (formerly Cloud Functions) |
+| Container registry | ECR | Container Registry (ACR) | Artifact Registry |
+| Object storage | S3 | Blob Storage | Cloud Storage |
+| Managed Postgres + pgvector | RDS for PostgreSQL, Aurora | Azure Database for PostgreSQL flexible server | Cloud SQL for PostgreSQL, AlloyDB |
+| NoSQL key-value/document | DynamoDB | Cosmos DB | Firestore, Bigtable |
+| In-memory cache | ElastiCache (Valkey, Redis OSS) | Azure Managed Redis | Memorystore (Valkey, Redis) |
+| Queue | SQS | Service Bus queues, Storage queues | Pub/Sub, Cloud Tasks |
+| Pub/sub fan-out | SNS | Service Bus topics, Event Grid | Pub/Sub |
+| Event routing | EventBridge | Event Grid | Eventarc |
+| Streaming log | Kinesis Data Streams, MSK | Event Hubs | Pub/Sub, Managed Service for Apache Kafka |
+| Network | VPC (regional), subnets per AZ | VNet (regional), subnets span zones | VPC (global), subnets per region |
+| Firewall | Security groups, NACLs | Network security groups (NSGs) | VPC firewall rules and policies |
+| Outbound NAT | NAT gateway | NAT Gateway | Cloud NAT |
+| Private access to PaaS | PrivateLink (VPC endpoints) | Private Link (private endpoints) | Private Service Connect |
+| Load balancing, CDN | ALB/NLB, CloudFront | Application Gateway, Load Balancer, Front Door | Cloud Load Balancing, Cloud CDN |
+| Workload identity | IAM roles (task role, Pod Identity) | Entra ID managed identities | Service accounts, Workload Identity Federation |
+| Secrets | Secrets Manager | Key Vault | Secret Manager |
+| Observability | CloudWatch, X-Ray | Azure Monitor, Application Insights | Cloud Monitoring, Logging, Trace |
+| Managed LLMs | Bedrock | Microsoft Foundry (Azure OpenAI in Foundry Models) | Agent Platform (formerly Vertex AI), Gemini |
+| Agent runtime | Bedrock AgentCore | Foundry Agent Service | Agent Runtime (formerly Vertex AI Agent Engine) |
+| Managed search/RAG | OpenSearch Service, Bedrock Knowledge Bases, S3 Vectors | Azure AI Search | Agent Search (formerly Vertex AI Search), Vector Search, RAG Engine |
+
+Your RAG service, translated to Azure in one breath: Container Apps behind Front Door, Blob Storage for uploads with user-delegation SAS URLs (the presigned-URL equivalent), Azure Database for PostgreSQL with pgvector, Service Bus queues with dead-lettering, Key Vault, and Azure OpenAI in Foundry called with a managed identity over a private endpoint.
+
+## Interview answer
+
+"The building blocks map one-to-one, so I think in concepts and translate names. Containers are Fargate, Container Apps or Cloud Run. Postgres with pgvector is RDS, Azure Database for PostgreSQL or Cloud SQL and AlloyDB. Queues are SQS, Service Bus or Pub/Sub. The real differences are structural. Azure groups resources into subscriptions and resource groups, and GCP into projects. GCP's VPC is global while AWS and Azure networks are regional. Identity is where I'd be careful: on Azure my service runs with a managed identity in Entra ID, gets RBAC roles like Cognitive Services OpenAI User, and calls the model with a token, no API key. On GCP the service runs as a dedicated service account. For models, Bedrock, Microsoft Foundry and Google's Agent Platform, which used to be Vertex AI, all offer pay-per-token, provisioned capacity and batch."
+
+## Under the hood
+
+**Identity is the part that differs most.** All three clouds move the same idea, "the platform vouches for the workload, no stored secret", through different machinery.
+
+```text
+AWS    workload → role (trust policy names the service) → STS temporary creds
+       permissions: JSON policies attached to the role
+
+Azure  workload → managed identity (system- or user-assigned, in Entra ID)
+       → OAuth token from the local identity endpoint
+       permissions: RBAC role assignment = principal + role + scope
+                    (scope: management group / subscription / resource group / resource)
+
+GCP    workload → attached service account → short-lived OAuth token
+       permissions: IAM allow policy binding = principal + role, on org / folder / project / resource
+```
+
+On Azure, a **system-assigned** identity is created with the resource and deleted with it. A **user-assigned** identity is a standalone resource you can attach to many apps, and it survives redeploys. Use user-assigned when several replicas or slots need the same permissions.
+
+Calling Azure OpenAI keylessly from Python:
+
+```python
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from openai import AzureOpenAI
+
+token_provider = get_bearer_token_provider(
+    DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
+)
+client = AzureOpenAI(
+    azure_endpoint="https://acme-foundry.openai.azure.com/",
+    azure_ad_token_provider=token_provider,
+    api_version="2024-10-21",
+)
+```
+
+`DefaultAzureCredential` uses the managed identity in Azure and your `az login` session on a laptop. The same code runs in both places. For CI, all three clouds accept GitHub's OIDC token through **workload identity federation**, so no cloud secret is stored in GitHub.
+
+**Networks are scoped differently.**
+
+- An AWS VPC is regional, and each subnet sits in exactly one AZ. High availability means one subnet per AZ.
+- An Azure VNet is regional, and a subnet can hold resources in any zone of that region. NSGs attach to subnets or NICs, are stateful and have priority-ordered allow and deny rules.
+- A GCP VPC is global, and each subnet belongs to one region. One VPC can span `asia-south1` and `us-central1` with no peering. Firewall rules live at the VPC level and target instances by network tag or service account.
+
+**Hierarchy decides blast radius and billing.** An AWS account is the hard isolation boundary, so teams use one account per environment. Azure's equivalent is the subscription. Resource groups are lifecycle folders inside it. GCP uses one project per environment. Quotas also follow this hierarchy. Azure OpenAI quota, for example, is assigned per subscription, per region, per model and per deployment type.
+
+## Numbers to know
+
+- **Azure OpenAI quota:** tokens per minute (TPM), per subscription, per region, per model and per deployment type. For older chat models, each 1,000 TPM of capacity also grants 6 requests per minute.
+- **Azure OpenAI resources:** up to 30 per region per subscription, and quota is shared across them.
+- **Rename dates:** Microsoft Foundry, November 2025. Agent Platform, 2026-04-22. App Runner closed to new customers, 2026-04-30.
+- **Azure Cache for Redis retirement:** Enterprise tiers on 2027-03-31, Basic, Standard and Premium on 2028-09-30. New-customer creation was blocked from 2026-04-01.
+- **Job-post demand:** one 1,000-posting sample found AWS in 40.1%, Azure in 23.9% and GCP in 23.0% of AI engineer roles. Learn one cloud deeply and map the rest.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| AWS-first, map the rest | Most-listed cloud, deepest docs and community | Azure shops will probe Entra ID and RBAC | Default for most candidates |
+| Azure | Entra ID, Microsoft 365 integration, OpenAI and Anthropic models in Foundry | More portal and resource sprawl, subscription quota juggling | Enterprise, banking and Microsoft-centric customers |
+| GCP | Global VPC, Cloud Run simplicity, BigQuery and Gemini | Smaller enterprise footprint in many markets | Data-heavy teams, startups on Google credits |
+| Managed identity or roles | No secrets to rotate or leak | Local dev needs a credential chain | Every workload |
+| API keys for model endpoints | Fast to start | Keys leak, are shared and are hard to attribute | Prototypes only. Disable local auth in production. |
+| Multi-cloud for one app | Model choice, negotiation leverage | Double IAM, networking and on-call | Only with a hard reason, such as one model only on one cloud |
+
+## Failure modes
+
+- **Managed identity has no role.** Symptom: 401 or 403 from Azure OpenAI or Blob Storage after removing keys. Assigning the identity is not enough. It needs an RBAC role at the right scope, such as Cognitive Services OpenAI User on the Foundry resource. Role assignments can take minutes to apply.
+- **Wrong identity picked.** With several user-assigned identities, `DefaultAzureCredential` needs the client ID to choose one. Symptom: auth works on one app and fails on another. Fix: set `AZURE_CLIENT_ID`.
+- **Default service account on GCP.** Workloads run as the Compute Engine default service account, which often has broad project rights. Fix: one dedicated service account per service, with minimal roles.
+- **Stale product names in docs and code.** Searching for "Vertex AI Agent Engine" lands on redirected or legacy docs and old SDK modules. Fix: check the vendor's rename table and the SDK's migration notes before you design.
+- **Building on a closed or retiring service.** A tutorial uses App Runner or Azure Cache for Redis. The new account cannot create it, or it faces a forced migration. Fix: check the lifecycle page before choosing.
+- **Assuming regional parity.** A model or deployment type exists in one region but not another. Fix: check the region and model availability tables before promising data residency.
+
+## Likely follow-ups
+
+**What is the Azure equivalent of an IAM role for a container?**
+A managed identity in Entra ID, attached to the Container App, AKS workload or Function, plus an RBAC role assignment that grants it a role at a scope. The app gets tokens from the platform's identity endpoint through `DefaultAzureCredential`. On AKS, workload identity federation maps a Kubernetes service account to the identity, much like EKS Pod Identity.
+
+**How would you keep Azure OpenAI traffic private?**
+Create a private endpoint for the Foundry resource in the app's VNet, link the private DNS zone so the hostname resolves to the private IP, and disable public network access. That is the same pattern as a PrivateLink interface endpoint on AWS. On GCP it is Private Service Connect, often inside a VPC Service Controls perimeter.
+
+**What is different about networking on GCP?**
+The VPC is global and subnets are regional, so services in two regions share one network without peering. Firewall rules are defined on the VPC and select targets by tag or service account, not by attaching a group to each interface. Cloud NAT and Private Service Connect play the roles of NAT gateways and PrivateLink.
+
+**Why not run the same app on all three clouds?**
+Every cloud doubles the IAM model, network design, quotas, alerts and on-call knowledge. Portability comes cheaper from containers, Terraform, Postgres and a model gateway that can call any provider. Go multi-cloud for a concrete reason, such as a model that only one cloud offers, not as insurance.
+
+## Common wrong answers
+
+- **"Azure OpenAI is just OpenAI's API with a different URL."** It runs inside your Azure subscription with Entra ID auth, RBAC, private endpoints, regional and data-zone deployment types and its own quota system. Model and feature availability also lag or differ by region.
+- **"Vertex AI was discontinued."** Google renamed and extended it as the Gemini Enterprise Agent Platform in April 2026. Its services continue under new names, and old URLs redirect.
+- **"A resource group is like an AWS account."** The subscription is the account-level boundary for billing, quota and isolation. A resource group is a lifecycle and permission grouping inside it.
+- **"GCP service account keys are fine if you store them in Secret Manager."** A downloaded key is a long-lived secret. Attach the service account to the workload, or use workload identity federation.
+
+## Takeaway
+
+Learn AWS deeply, then translate by concept: the same containers, Postgres, queues and private endpoints exist everywhere. Spend your Azure and GCP prep on identity (managed identities, service accounts), hierarchy (subscriptions, projects), network scope, and the current, dated product names.
+
+## Further reading
+
+- [Microsoft Learn: Deployment types in Microsoft Foundry Models](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
+- [Google Cloud: Gemini Enterprise Agent Platform release notes (naming changes, 2026-04-22)](https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes)
+- [Microsoft Learn: Managed identities for Azure resources](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview)

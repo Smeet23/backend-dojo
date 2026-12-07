@@ -2,6 +2,8 @@ import type { Course, Lecture } from "@/lib/types";
 
 export const course: Course = {
   id: "langgraph",
+  track: "ai",
+  archived: true,
   title: "Agentic AI with LangGraph",
   summary: "From LLM calls to real agents: graphs, state, workflows, persistence, tools, MCP, RAG, human-in-the-loop, memory and production patterns.",
   author: "CampusX",

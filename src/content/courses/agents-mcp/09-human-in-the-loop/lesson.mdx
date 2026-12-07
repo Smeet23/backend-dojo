@@ -1,0 +1,167 @@
+import { LgInterruptFlow } from "@/components/widgets/LgInterruptFlow";
+
+## The approval that approved the wrong thing
+
+An ops agent can run database maintenance. Before any write it shows the on-call engineer a card: "Clean up stale sessions older than 30 days. Approve?" The engineer clicks approve. The SQL the agent actually ran had no `WHERE` clause on one table. The card showed the model's summary of the action, not the action itself. A human was in the loop, but the loop checked the wrong thing.
+
+## What it means
+
+**Human in the loop (HITL)** means the agent pauses at chosen points so a person can approve, edit, reject or answer before it continues. Four patterns cover most systems:
+
+| Pattern | When the human acts | Example |
+| --- | --- | --- |
+| Action approval | Before a consequential tool call | Send money, email a customer, delete data |
+| Review and edit | After a draft, before it is used | Edit a reply before it is sent |
+| Clarification | When the request is ambiguous | "This Friday or next Friday?" |
+| Escalation | When the agent should not handle it | Hand an angry customer to a human |
+
+The mechanism is an **interrupt**: the run saves its state, returns the pending question to the caller and stops. When the answer arrives, maybe hours later in another process, the run resumes from the saved state. That is why HITL depends on [durable execution](/courses/agents-mcp/durable-execution).
+
+## Example
+
+An approval request and the reviewer's edit, as the API sees them:
+
+```json
+{
+  "status": "awaiting_approval",
+  "thread_id": "t_77c1",
+  "interrupt_id": "int_3",
+  "action": {
+    "tool": "refunds.create",
+    "args": { "order_id": "ORD-55120", "amount_inr": 12000, "to": "original_payment_method" },
+    "args_sha256": "9f1c...e2"
+  },
+  "context": {
+    "order_total_inr": 1200,
+    "customer_tier": "standard",
+    "policy": "Refund must not exceed order total"
+  },
+  "agent_reason": "Customer reports item missing; full refund.",
+  "risk": "high",
+  "allowed": ["approve", "edit", "reject"],
+  "expires_at": "2026-12-08T10:00:00Z"
+}
+```
+
+The reviewer sees `amount_inr: 12000` next to an order total of 1,200, edits it to 1,200 and approves. The resume carries the decision:
+
+```json
+{ "thread_id": "t_77c1", "interrupt_id": "int_3",
+  "decision": "edit", "args": { "order_id": "ORD-55120", "amount_inr": 1200, "to": "original_payment_method" },
+  "reviewer": "ops.priya", "decided_at": "2026-12-07T14:12:09Z" }
+```
+
+The agent's reason is shown, but it sits below the raw arguments. The reviewer decides from the action and the facts, not from the model's description of them.
+
+## Interview answer
+
+"I gate actions by risk: anything irreversible, expensive, external or touching other people's data needs approval, and read-only tools run freely, because if everything needs approval people click approve by reflex. Mechanically it's an interrupt: the run checkpoints, returns the pending action, and resumes from the checkpoint when the decision comes back, on any worker. The approval card shows the raw action, meaning the exact tool name and arguments, a diff or preview of the effect, and the relevant facts, not the model's summary, because an injected or confused model can describe one thing and do another. I bind the approval to a hash of those arguments so nothing changes after approval. Reviewers can approve, edit or reject, rejections go back to the model as a tool result, pending approvals expire to a safe default, and every decision is logged with who and when."
+
+## Under the hood
+
+**Interrupt and resume (LangGraph).** `interrupt(payload)` inside a node or tool saves state and returns the payload to the caller under `__interrupt__`. `Command(resume=value)` on the same `thread_id` resumes, and `interrupt` returns `value`.
+
+```python
+from langgraph.types import interrupt, Command
+
+@tool
+def create_refund(order_id: str, amount_inr: int) -> dict:
+    """Refund an order. Requires human approval."""
+    decision = interrupt({"tool": "create_refund",
+                          "args": {"order_id": order_id, "amount_inr": amount_inr}})
+    if decision["action"] == "reject":
+        return {"status": "rejected", "reason": decision.get("note", "")}
+    args = decision.get("args", {"order_id": order_id, "amount_inr": amount_inr})
+    return refunds.create(**args, idempotency_key=f"{order_id}-refund")
+
+# Later, possibly another process:
+graph.invoke(Command(resume={"action": "edit", "args": {...}}), config)
+```
+
+Rules that follow from how resume works:
+
+- **The node re-runs from its first line.** Code before `interrupt` runs twice. Put side effects after it, or make them idempotent.
+- **Do not catch the interrupt.** It is raised as a special exception. A bare `except Exception` around it breaks the pause.
+- **Same thread ID.** Resuming a different thread finds nothing waiting.
+- **Several pending interrupts.** If the model calls two gated tools at once, resume with a map from each interrupt ID to its answer.
+
+<LgInterruptFlow />
+
+The widget steps through a stock purchase that pauses for approval. Try resuming with the wrong thread ID or without a checkpointer, and watch a side effect placed before the `interrupt` run twice.
+
+**HITL in a web app.** The request and the decision are separate HTTP calls:
+
+```http
+POST /agent/runs/t_77c1/messages        -> 202 {"status":"awaiting_approval", ...}
+GET  /agent/runs/t_77c1                 -> pending interrupt, so a reload shows the card again
+POST /agent/runs/t_77c1/decisions       -> resumes; returns the reply or the next interrupt
+```
+
+**Showing the raw action.** The approval card is a security control, so build it from data the model cannot rewrite:
+
+1. **Exact tool and arguments**, rendered by your code from the tool call, not paraphrased by the model.
+2. **A preview of the effect**: the diff, the full email body and recipients, the SQL with its estimated row count, the payment amount and payee.
+3. **Trusted context** fetched by your code: order total, account owner, policy limits. Mismatches are what reviewers catch.
+4. **The agent's reasoning, labelled** as the agent's claim. It is useful, but injected content can shape it.
+5. **Binding.** Hash the arguments at approval time and refuse to execute if the hash changed. Expire stale approvals.
+
+OWASP's 2026 agentic Top 10 names this risk ASI09, Human-Agent Trust Exploitation, and lists showing raw actions at approval time as a mitigation. The MCP spec likewise requires hosts to get explicit user consent before invoking tools.
+
+## Numbers to know
+
+- **Gate rate:** aim to gate a small fraction of actions. If reviewers approve nearly everything, the gate is too broad or the card too weak.
+- **Reviewer load:** actions/day × gate rate × seconds per review. 40,000 × 6% × 45 s = 108,000 s = 30 reviewer-hours a day.
+- **Timeouts:** set an expiry per action type (minutes for a live chat, a day for back-office). On expiry, default to reject or escalate, never approve.
+- **Approval latency:** track p50 and p95 time-to-decision. It is often the largest part of the agent's end-to-end time.
+- **Edit rate:** the share of approvals that are edits shows where the agent is weak. Feed it into evals.
+- **Audit:** log reviewer, decision, arguments hash and timestamp for every gated action.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Approve every action | Maximum control | Rubber-stamping, slow, defeats the agent | Early pilots only, briefly |
+| Risk-tiered gates | Humans focus on what matters | Needs a risk policy per tool | Default for production agents |
+| Approve the plan once | One review per task | Later steps can drift from the plan | Plan-then-execute with a frozen plan |
+| Review output before release | Catches tone and facts | Does not stop side effects mid-run | Drafted content: emails, posts |
+| Post-hoc audit only | No latency | Damage is done before anyone looks | Reversible, low-value actions |
+
+## Failure modes
+
+- **Rubber-stamping.** Approval rate near 100% and decision time of a second or two. Cause: too many gates. Fix: narrow gates to risky actions, add auto-approve for safe tiers, show diffs.
+- **Summary-only cards.** A reviewer approves what the model described, not what it did. Fix: render raw arguments and effect previews from code.
+- **Argument swap after approval.** The run resumes and the model regenerates the call with different arguments. Fix: execute the approved arguments, verified by hash.
+- **Lost approvals.** Pending cards disappear after a deploy or page reload. Fix: durable checkpointer and a status endpoint the UI polls on load.
+- **Double execution.** A side effect placed before `interrupt` runs again on resume. Fix: move it after, or add an idempotency key.
+- **Silent rejection.** The model claims the action happened after a reject. Fix: return an explicit "rejected by reviewer" tool result.
+
+## Likely follow-ups
+
+**Which actions would you gate?**
+Irreversible ones (delete, pay, send), external ones (anything leaving your system), expensive ones and anything touching another user's data. Read-only calls run freely. Tune it with data: if a gate is always approved without edits, consider lowering its tier.
+
+**Why show the raw action instead of the model's explanation?**
+The explanation is model output, so a confused or prompt-injected model can describe one thing and request another. The raw arguments and a code-rendered preview are what will actually execute.
+
+**What happens if nobody responds?**
+The run stays paused in the checkpointer. A timer expires it to a safe default, usually reject or escalate to another queue, and the user is told. Never auto-approve on timeout.
+
+**How does HITL interact with prompt injection?**
+It is a backstop after untrusted content has been read, not a fix. Combine it with least-privilege tools and architectural limits. See [Prompt injection and the lethal trifecta](/courses/agents-mcp/prompt-injection-and-lethal-trifecta).
+
+## Common wrong answers
+
+- **"Add an approval step to every tool."** Reviewers stop reading. Gate by risk.
+- **"Keep the request open until the human answers."** Approvals take hours. Checkpoint, return and resume.
+- **"Show the user what the agent says it will do."** Show what it will actually execute.
+- **"Approval makes the action safe."** Only if the approved arguments are the ones executed, once.
+
+## Takeaway
+
+Pause on risky actions with a durable interrupt, show the reviewer the exact action and trusted facts rather than the model's summary, and execute only what was approved.
+
+## Further reading
+
+- [LangGraph interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- [OWASP Top 10 for Agentic Applications for 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026)
+- [Anthropic, Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)

@@ -1,0 +1,153 @@
+## The policy changed, the bot did not
+
+Your HR assistant serves 100,000 questions a day. To cut cost, a teammate added a semantic cache: if a new question embeds close to an old one, return the old answer. Costs fell 30%. Then the leave policy changed on the 1st. For two weeks the bot kept quoting 18 days, and once it answered "How do I cancel my leave?" with the steps for cancelling a laptop request. The interviewer asks: "What would you cache in an LLM app, how would you key it, and how do you keep it fresh?"
+
+## What it means
+
+An LLM app has several caches. They differ in **what** they store and **how** a hit is matched:
+
+| Layer | Stores | Hit when | Skips |
+| --- | --- | --- | --- |
+| Provider prompt cache | KV state of a prompt prefix | Exact token prefix, within minutes | Part of prefill (cheaper input, faster TTFT) |
+| Exact response cache | The final response | Hash of the full normalized request matches | The whole model call |
+| Semantic cache | The final response | Query embedding is within a similarity threshold | Retrieval and the model call |
+| Embedding, retrieval and tool caches | Vectors, top-k results, API results | Hash of input plus version | That one step |
+
+Prompt caching reuses **computation** and still generates a fresh answer. Response caches reuse the **answer**, so they inherit every staleness, correctness and permission risk. Prompt caching mechanics (prefixes, TTLs, write premiums) are covered in [Prompt caching](/courses/llm-fundamentals/prompt-caching). RAG-specific cache keys are covered in [Long context vs RAG, and caching](/courses/rag-fundamentals/long-context-vs-rag-and-caching). This lesson is about combining the layers in an application.
+
+## Example
+
+The HR assistant, with each layer keyed correctly:
+
+```python
+def answer(user, question):
+    q = normalize(question)                       # lowercase, trim, collapse spaces
+    scope = user.acl_scope                        # tenant + groups the user may read
+
+    # 1. Exact cache: identical request, same versions, same permissions
+    key = sha256(f"{MODEL_ID}|{PROMPT_VERSION}|{INDEX_VERSION}|{scope}|{q}")
+    if hit := redis.get(key):
+        return hit
+
+    # 2. Semantic cache: only for the curated, public FAQ intents
+    if is_faq_intent(q):
+        hit = sem_cache.check(q, filter=f"scope:{scope} AND index:{INDEX_VERSION}",
+                              distance_threshold=0.08)
+        if hit and same_entities(q, hit.query):  # "leave" vs "laptop request"
+            return hit.response
+
+    # 3. Full RAG call; static system prompt first, so the provider prefix cache hits
+    docs = retrieve(q, scope)
+    resp = llm(system=STATIC_SYSTEM_PROMPT, context=docs, question=q)
+
+    redis.set(key, resp, ex=24 * 3600)
+    sem_cache.store(q, resp, scope=scope, index=INDEX_VERSION, source_ids=[d.id for d in docs])
+    return resp
+```
+
+When the leave policy document changes, the ingestion job bumps `INDEX_VERSION` and deletes cached answers whose `source_ids` include that document. Old entries can no longer match. The entity check stops "cancel my leave" from matching "cancel my laptop request".
+
+## Interview answer
+
+"I think of caching in layers. First, provider prompt caching: I put tools, the system prompt and few-shot examples first and keep them byte-stable, and I watch the cached-token count. That's free money and doesn't change answers. Second, an exact-match response cache keyed on a hash of everything that affects the answer: model, prompt version, parameters, tool definitions, the user's permission scope, and the normalized input. Third, and only for repetitive, public, stable traffic like FAQs, a semantic cache with a high threshold, an entity check and tenant scoping. Freshness comes from versioned keys: bumping the model, prompt or index version makes old entries unreachable. On top of that, source-document invalidation and a TTL as a backstop. I measure hit rate, savings and a sampled false-hit rate, and I'd turn the semantic cache off before I'd serve wrong answers."
+
+## Under the hood
+
+**1. Make the provider cache hit.** Your job is prompt layout, not mechanics:
+
+- Order the prompt from most stable to least stable: tools → system prompt → examples → retrieved docs → conversation → question.
+- Serialize tool definitions and JSON deterministically, with sorted keys and a fixed tool order. The MCP 2026-07-28 spec says servers SHOULD return tools in deterministic order for this reason.
+- Keep timestamps, user names and request IDs out of the prefix.
+- Read `cached_tokens` (or `gen_ai.usage.cache_read.input_tokens` in traces) and chart the hit ratio per feature. A drop to zero after a deploy means something dynamic moved up.
+
+**2. Exact response cache.** The key must contain everything that can change the answer:
+
+```text
+key = hash(model_id, prompt_version, params, tool_defs_hash, acl_scope, normalized_input)
+```
+
+It is safe when the same input should give the same output: classification, extraction from the same document, summaries of a fixed text, repeated agent tool calls, and LLM-judge scores in CI keyed on (output hash, judge version). It rarely hits on open-ended chat, because conversations differ. Cached answers can be replayed as a stream so the client code stays the same.
+
+**3. Semantic cache.**
+
+```text
+hit = distance(embed(q_new), embed(q_cached)) ≤ τ
+      AND same scope AND same index/prompt/model version
+      AND (optional) same key entities
+```
+
+- **Threshold.** RedisVL's `SemanticCache` uses cosine distance from 0 to 2, where 0 is identical. Its examples use a `distance_threshold` around 0.1. Tune τ on a few hundred labeled pairs (same answer or not) for a target false-hit rate.
+- **Near-misses are the main risk.** "Cancel my order" and "cancel my subscription" embed close together but need different answers. Entity or intent checks catch many of them.
+- **Scope.** Filter by tenant and ACL. A semantic cache keyed only on the question leaks one tenant's answer to another.
+- **Where it fits.** FAQ-style, public, slow-changing answers. Not personalized answers, and not anything that depends on live data.
+
+**4. Staleness.** Use three tools together:
+
+| Mechanism | Handles | Weakness |
+| --- | --- | --- |
+| Versioned keys (model, prompt, index version) | Deploys and re-indexes, at no cost | Old entries linger until evicted |
+| Event invalidation by source document ID | A document changed | Needs source IDs stored with each entry |
+| TTL | Everything else, as a backstop | Stale until expiry; too short kills the hit rate |
+
+Live data such as balances, order status and stock levels should not be cached as answers. Cache the tool result with a short TTL, or not at all.
+
+**5. Measure before you build.** Take a week of real queries. Count exact repeats after normalization, then simulate the semantic cache at several thresholds and hand-label a sample of the would-be hits. That gives you a realistic hit rate and a false-hit rate before anything ships.
+
+## Numbers to know
+
+- **Savings:** savings/day = hits × cost per full call − all lookups × lookup cost. At 100,000 queries, a 30% hit rate, $0.006 per call and $0.00002 per embedding lookup: 30,000 × 0.006 − 100,000 × 0.00002 = $180 − $2 = $178 a day.
+- **False hits scale with hits.** At 30,000 hits a day, a 1% false-hit rate is 300 wrong answers a day.
+- **Latency:** a response-cache hit returns in milliseconds, compared with seconds for a model call. A prompt-cache hit cuts TTFT but still generates every token.
+- **Provider prompt cache:** about 1,024-token minimum prefix, minutes-long TTL by default, roughly 50–90% off cached input. These vary by provider (see the LLM Fundamentals lesson and check the docs).
+- **Semantic threshold:** strict. Start around cosine similarity 0.9+ (distance ≤ 0.1) and loosen only with labeled evidence.
+- **TTL:** match it to how often the source changes. Hours to a day for policy FAQs, seconds or nothing for live data.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Provider prompt cache | Cheaper input, faster TTFT, same answers | Exact prefix rule, short TTL, write premium on some APIs | Always, for long stable prefixes |
+| Exact response cache | Zero model cost on repeats, no false hits | Low hit rate on free text | Deterministic tasks, repeated tool calls, CI judges |
+| Semantic cache | Hits on paraphrases | False hits, staleness, leakage risk | Public, stable FAQ traffic with a strict threshold |
+| Retrieval or embedding cache | Cheaper RAG, cheap re-ingest | Must version by model and index | High query repetition, large re-ingests |
+| No answer caching | Always fresh and correct | Full cost on every request | Personalized, live-data or high-stakes answers |
+
+## Failure modes
+
+- **Stale answers after a content change.** Users get the old policy. Symptom: complaints that cite outdated facts, while traces show cache hits. Fix: store source IDs with each entry, invalidate on update, and bump the index version.
+- **Cross-tenant leakage.** Tenant B gets tenant A's answer from the semantic cache. Fix: put the ACL scope in the key or filter, or don't cache permissioned answers.
+- **Near-miss hits.** A question gets the answer to a different but similar question. Find these by sampling cache hits into the review queue. Fix: raise the threshold, add entity checks, limit to curated intents.
+- **Prompt cache hit rate drops to zero.** A deploy added a timestamp or unsorted tool list to the prefix. Fix: a CI check that the prefix is byte-stable across two requests.
+- **Cache key missing a version.** After a model or prompt upgrade, old-model answers keep being served, and evals of the new version look unchanged. Fix: include model and prompt version in every key.
+- **Thundering herd on expiry.** A popular entry expires and many concurrent requests all call the model. Fix: request coalescing (single-flight) or early refresh.
+
+## Likely follow-ups
+
+**When would you not use a semantic cache?**
+For personalized answers, live data, permissioned documents without reliable scope filtering, or high-stakes domains where one wrong answer costs more than the savings. In those cases I keep exact caches and prompt caching only.
+
+**How do you know the semantic cache is safe?**
+Before launch, I label a few hundred query pairs and pick τ for a target false-hit rate. After launch, I send a sample of cache hits to human review and alert on the measured false-hit rate. I also compare thumbs-down rates for cached and uncached answers.
+
+**Does prompt caching change the output?**
+No. It reuses the prefix's KV state, which is what prefill would have computed anyway. Only cost and TTFT change. That is why it is the safest layer to add first.
+
+**How do caching and the gateway interact?**
+The gateway is a natural place for exact caching and for cost tracking across teams. A fallback to another provider starts with a cold prompt cache, so cost and TTFT rise during failover.
+
+## Common wrong answers
+
+- **"Prompt caching stores the answer."** It stores prefix computation. A semantic or exact cache stores answers.
+- **"A 0.8 cosine threshold is fine, the questions are similar."** Similar questions often need different answers. Tune the threshold on labeled pairs and start strict.
+- **"Set a TTL and you're done with staleness."** A TTL only bounds staleness. Versioned keys and source-based invalidation prevent it.
+- **"Cache everything to cut cost."** Personalized, live-data and permissioned answers turn a cost saving into a correctness or security incident.
+
+## Takeaway
+
+Get the free win first: stable prefixes so the provider's prompt cache hits. Add exact caches keyed on every version and permission that affects the answer. Use semantic caching only for public, stable, repetitive questions, with a strict threshold, scoping and invalidation, and measure its false-hit rate as closely as its savings.
+
+## Further reading
+
+- [RedisVL, Semantic caching for LLMs](https://docs.redisvl.com/en/latest/user_guide/03_llmcache.html)
+- [OpenAI, Prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
+- [Anthropic, Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)

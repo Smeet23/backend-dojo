@@ -1,0 +1,148 @@
+A prompt edit is a production deploy that skips every safety net you built for code. Interviewers ask how you ship prompt and model changes because most teams learn the answer from an incident.
+
+## The one-line edit that broke checkout
+
+A product manager adds one sentence to the support bot's system prompt: "Always offer a discount code if the customer sounds upset." It goes live from a dashboard at 4 pm. By 6 pm the bot is handing out codes to anyone who types "this is annoying", and the JSON it returns to the refund service has a new field that fails validation. Nobody can say which prompt version produced which answer, and rolling back means finding the old text in a Slack thread.
+
+## What it means
+
+**Prompt versioning** treats the prompt as a release artifact: an immutable, numbered version that bundles the template, the pinned model, sampling parameters, tool schemas and the output schema. Every trace records which version produced it.
+
+**Rollouts** move a new version to users in steps, with an automatic way back:
+
+1. **Offline gate.** The version must pass the eval suite before any user sees it.
+2. **Shadow.** It runs on copied live traffic, and users never see its output.
+3. **Canary.** A small share of real users get it while guardrail metrics are compared with the current version.
+4. **Ramp or roll back.** Increase the share if metrics hold, or flip back to the old version in seconds.
+
+A model upgrade is the same kind of change. Swapping the model under an unchanged prompt can break behavior as badly as rewriting the prompt.
+
+## Example
+
+A prompt version as a file in the repo, reviewed like code:
+
+```yaml
+# prompts/ticket_summary/v15.yaml
+id: ticket_summary
+version: 15
+model: provider-model-2026-09-01   # a dated snapshot, never a floating alias
+temperature: 0.2
+max_tokens: 300
+output_schema: schemas/ticket_summary.json
+template: |
+  You summarize support tickets for an on-call engineer.
+  Return JSON that matches the schema. Do not offer discounts or refunds.
+  Ticket:
+  {{ticket_text}}
+changelog: "Shorter summary; added refund prohibition after incident 2026-11-14"
+```
+
+The flag that routes traffic, evaluated per request:
+
+```python
+version = flags.variant(
+    "ticket_summary_prompt",
+    key=tenant_id,            # sticky: one tenant sees one version
+    default="v14",            # current production
+    rollout={"v15": 0.05},    # 5% canary
+)
+prompt = registry.get("ticket_summary", version)
+span.set_attribute("prompt.version", f"ticket_summary@{version}")
+```
+
+Rollback is a flag change: set v15 to 0%. No deploy and no rebuild, and v14 never stopped existing.
+
+## Interview answer
+
+"I treat a prompt version as a release artifact. The template, pinned model snapshot, parameters, tools and output schema are versioned together and immutable, and every trace logs the version. Changes go through code review and an eval gate in CI, the same golden set I use for regressions. Then I roll out in stages. Shadow first, on mirrored traffic with side-effecting tools stubbed, comparing outputs with a judge. Then a canary at 1 to 5% of users, sticky by user or tenant, watching schema-valid rate, refusals, latency, cost per task and online judge scores against the control. I ramp if they hold. Rollback is a flag flip back to the previous version, which is still deployed. I handle model upgrades the same way, because a new model under an old prompt is a new system."
+
+## Under the hood
+
+**Where prompts live.** Two common designs:
+
+- **In the repo.** Prompts are files next to the code, loaded at startup. Changes get PR review, CI evals and the normal deploy. Engineers own the change, and the version is the git SHA or an explicit number.
+- **In a prompt registry.** Tools such as Langfuse or LangSmith store numbered versions with labels. The app fetches by label at runtime, so a domain expert can edit without a deploy. In Langfuse, a fetch without a label returns the version labeled `production`, and moving that label to an older version is the rollback. Its SDKs cache prompts client-side, with a 60-second default TTL and stale-while-revalidate, so a label change reaches every pod within about a minute.
+
+A registry needs the same gates as code: no label moves to `production` unless the version passed evals. Keep a fallback prompt in code for when the registry is unreachable.
+
+**Pin the model.** Provider aliases such as "latest" can point to a new snapshot without a deploy on your side. Pin a dated snapshot in the prompt version and treat the upgrade as a rollout. Watch deprecation notices, because pinned snapshots retire on the provider's schedule.
+
+**Shadow traffic.** Copy each live request, run the candidate in the background, store both outputs and compare them offline: a diff on structured fields, an LLM judge for pairwise preference, and validators for schema and policy. Shadow catches crashes, schema breaks and cost blowups with zero user impact. It has two catches. It doubles token spend on the shadowed share. And any tool with side effects (send email, issue refund) must be stubbed or read-only in the shadow path.
+
+**Canary and guardrail metrics.** Bucket by a hash of user or tenant id so a person doesn't flip between versions mid-conversation. Compare canary against control in the same time window:
+
+```text
+hard gates (auto-rollback):  error rate, schema-valid rate, p95 latency, cost per task
+soft signals (human review): online judge score, refusal rate, thumbs-down rate, escalations
+```
+
+**When a canary needs an A/B test.** Canaries catch breakage. Product effects such as resolution rate need a powered experiment. A quick per-arm sample size for a proportion at about 80% power and 5% significance (Lehr's rule):
+
+```text
+n per arm ≈ 16 × p × (1 − p) / δ²
+
+thumbs-down rate p = 0.05, detect δ = 0.01 (5% → 6%)
+n ≈ 16 × 0.05 × 0.95 / 0.0001 = 7,600 conversations per arm
+```
+
+At 2,000 canary conversations a day, that is about four days. Small effects on rare events take days, not hours.
+
+## Numbers to know
+
+- **Canary ramp:** a common ladder is 1% → 5% → 25% → 50% → 100%, holding each step long enough to collect meaningful traffic.
+- **Lehr's rule:** n per arm ≈ 16 × p(1 − p) / δ² for about 80% power at α = 0.05.
+- **Shadow cost:** shadowing a share s of traffic adds about s × the feature's token bill while it runs.
+- **Rollback target:** seconds, by flag or label flip. A rollback that needs a deploy is too slow.
+- **Langfuse SDK prompt cache:** 60-second default TTL, so a label change propagates in about a minute.
+- **Trace field:** 100% of LLM spans should carry a prompt version. Without it you can't attribute regressions or cost.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompts in the repo | PR review, CI evals, one deploy path | Every edit needs an engineer and a deploy | Small team, engineers own prompts |
+| Prompt registry with labels | Non-engineers iterate; rollback without deploy | Runtime dependency, can bypass review if ungated | Domain experts tune prompts often |
+| Shadow traffic | Zero user impact, real input distribution | Doubles tokens on the share; side effects must be stubbed | Risky changes, model upgrades |
+| Canary by percentage | Real user signal with a small blast radius | Needs good guardrail metrics and enough traffic | Every user-facing change |
+| Full A/B test | Measures product impact with statistics | Days of traffic, experiment tooling | Changes meant to move business metrics |
+| Big-bang release | Simple | Every user is the test set | Never for user-facing prompts |
+
+## Failure modes
+
+- **Unversioned edits.** Quality drops, and traces can't say which prompt produced them. Fix: immutable versions and a `prompt.version` attribute on every span. Block edits to a published version.
+- **Floating model alias.** Behavior changes on a day you shipped nothing. Notice it as a step change in judge scores or output length across all versions. Fix: pin dated snapshots and roll out upgrades.
+- **Shadow with live side effects.** The shadow path sends real emails or creates duplicate tickets. Fix: stub writes in shadow mode, enforced by the tool layer and not by the prompt.
+- **Non-sticky bucketing.** A user gets v14 on one turn and v15 on the next, and the conversation contradicts itself. Fix: hash on user or conversation id.
+- **Registry outage.** The app can't fetch the prompt and fails every request. Fix: client-side cache, plus a fallback prompt bundled in code.
+- **Canary too small to see anything.** 1% of a low-traffic feature is 30 requests a day. Fix: compute required sample size first, or use shadow and offline evals as the main gate.
+
+## Likely follow-ups
+
+**How do you roll back a prompt in production?**
+Flip the flag or registry label to the previous version. That version is still deployed, so it takes effect in seconds, or within the client cache TTL. Then pull the failing traces by version id and add them to the golden set so CI catches it next time.
+
+**How is a model upgrade different from a prompt change?**
+It isn't, operationally. Pin the new snapshot in a new prompt version, run the eval suite, shadow it and canary it. The difference is scope: a model change touches every prompt that uses it, so you run every feature's evals and often retune several prompts.
+
+**Shadow or canary, which first?**
+Shadow first for risky changes, because it costs no user exposure and catches crashes, schema breaks and cost spikes. It can't measure user reactions, so a canary follows. For a small wording fix with strong offline evals, going straight to a 5% canary is reasonable.
+
+**Who should be allowed to edit prompts?**
+Anyone who understands the domain, as long as the gate is the same for everyone: a new immutable version, an eval run and a staged rollout. The control is on what reaches production, not on who types the text.
+
+## Common wrong answers
+
+- **"Prompts are config, so we just update them."** Config changes still need versions, review and staged rollout. Prompt changes alter behavior more than most code changes.
+- **"We version the prompt text in git, that's enough."** The model, parameters, tools and schema are part of the version. Changing any one changes outputs.
+- **"Our canary metric is the error rate."** LLM regressions are usually wrong answers with HTTP 200. Add schema validity, judge scores, refusals and cost per task.
+- **"Roll back by redeploying the old commit."** That takes minutes to hours. Keep old versions live and roll back by flag.
+
+## Takeaway
+
+Version the whole prompt config immutably, log the version on every trace, gate on evals, then shadow, canary and ramp. Rollback is a flag flip, never a deploy.
+
+## Further reading
+
+- [Google SRE Workbook: Canarying releases](https://sre.google/workbook/canarying-releases/)
+- [Langfuse: Prompt version control](https://langfuse.com/docs/prompt-management/features/prompt-version-control)
+- [Martin Fowler: Feature Toggles](https://martinfowler.com/articles/feature-toggles.html)

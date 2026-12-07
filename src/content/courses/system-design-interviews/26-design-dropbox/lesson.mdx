@@ -1,0 +1,216 @@
+import { MultipartUploadSim } from "@/components/widgets/MultipartUploadSim";
+
+## The prompt
+
+"Design Dropbox or Google Drive. Users upload files from any device, the files sync to their other devices, and they can share a folder with other people."
+
+It is the standard test of the large-blobs pattern and is on every must-do list (DesignGurus tags it at Google, Meta, Amazon, Microsoft and Dropbox). The interviewer is grading four things: that **file bytes never flow through your API servers**, how you make **multi-GB uploads resumable** with chunking and presigned URLs, how **sync** tells other devices what changed and moves only the changed parts, and what happens when two devices edit the same file. Metadata design and conflict handling separate a senior answer from a mid-level one.
+
+## Requirements
+
+**Functional**
+
+- Upload and download files up to 50 GB, from desktop, mobile and web.
+- Automatic sync: a change on one device appears on the user's other devices.
+- Share a folder with other users (view or edit).
+- File history: restore earlier versions for 30 days.
+- Out of scope unless asked: real-time co-editing (that is [Google Docs](/courses/system-design-interviews/design-google-docs)), search inside files, previews.
+
+**Non-functional**
+
+- 100M registered users, 20M daily active; 10 GB stored per user on average.
+- Durability: **eleven nines**; losing a file is the worst possible failure.
+- Availability: 99.99% for metadata and download.
+- Sync latency: a small change visible on other online devices within **about 10 seconds**.
+- Uploads resume after a dropped connection without starting over.
+- Efficient: don't upload bytes the server already has.
+
+## Estimates
+
+```text
+Stored data      = 100M users × 10 GB              = 1 EB logical (before dedup and redundancy)
+Writes           = 20M DAU × 20 file changes/day   = 400M commits/day ≈ 4,600 /s
+New bytes        = 400M × 2 MB average change      = 800 TB/day ≈ 9 GB/s ≈ 75 Gbps ingress
+Metadata         = 100M users × 1,000 files × 500 B ≈ 50 TB, plus versions and block lists
+Blocks per file  : 4 MB blocks → a 1 GB file is 256 blocks; a 50 GB file is 12,800
+Sync polls       : 20M devices each holding one long-poll or socket open
+```
+
+Two conclusions. Ingress of tens of Gbps must go straight to object storage, so app servers handle only small JSON. Metadata is tens of TB and transactional, so it is a separate, sharded database, not the blob store.
+
+## Core entities and API
+
+Entities: **User**, **Namespace** (a user's root or a shared folder; the unit of sharing and of sharding), **File** (namespace_id, path, file_id), **Version** (file_id, rev, size, block list, modified_at), **Block** (SHA-256 hash, storage key, ref count), **Journal entry** (namespace_id, seq, change), **Device cursor** (device_id, namespace_id, last seq).
+
+```http
+POST /v1/files/upload-intent
+Content-Type: application/json
+
+{ "namespaceId": "ns_42", "path": "/reports/q4.pdf", "size": 9437184,
+  "blocks": ["9f2c…", "a71b…", "03de…"], "parentRev": "r_17" }
+
+200 OK
+{ "uploadId": "up_88",
+  "missing": [ { "hash": "a71b…", "url": "https://blocks.s3.amazonaws.com/a71b…?X-Amz-Signature=…" } ] }
+```
+
+```http
+POST /v1/files/commit
+{ "uploadId": "up_88" }
+
+200 OK                       { "rev": "r_18" }
+409 Conflict                 { "currentRev": "r_19" }     (someone else changed it first)
+```
+
+```http
+GET /v1/changes?namespaceId=ns_42&cursor=c_10457        → entries after the cursor + new cursor
+GET /v1/changes/longpoll?cursor=c_10457&timeout=60      → returns early when something changes
+GET /v1/blocks/{hash}                                   → 302 to a presigned GET or CDN URL
+```
+
+## High-level design
+
+```text
+                     ┌──────── metadata path (small JSON) ────────┐
+client ──▶ LB ──▶ API / metadata service ──▶ Metadata DB (sharded by namespace_id)
+  │                     │        │                 files, versions, blocks, journal
+  │                     │        └──▶ Notification service (long poll / WebSocket)
+  │                     ▼
+  │              presigned URLs (15 min, scoped to one key and checksum)
+  │
+  └── PUT/GET blocks directly ──▶ Object storage (content-addressed by SHA-256) ──▶ CDN
+```
+
+Upload of an edited file:
+
+1. The client splits the file into **4 MB blocks** and hashes each with SHA-256. (Dropbox described exactly this: 4 MB blocks identified by SHA-256, with a file stored as its block list.)
+2. It sends `upload-intent` with the path, block list and the revision it edited (`parentRev`).
+3. The metadata service checks which hashes it already stores and returns **presigned PUT URLs only for missing blocks**. An edit in the middle of a 1 GB file usually uploads one or two blocks, not 256.
+4. The client uploads missing blocks **directly to object storage**, in parallel, retrying only failed blocks.
+5. The client calls `commit`. The service verifies every block exists, then in one transaction writes the new version and its block list, bumps block ref counts and appends a **journal entry** to the namespace.
+6. The notification service wakes every other device subscribed to the namespace. Each calls `GET /changes` with its cursor, gets the new block list, and downloads only blocks it lacks.
+
+## Deep dives
+
+### Uploading large files: chunking and presigned URLs
+
+App servers should never proxy file bytes: it wastes their bandwidth and memory and makes them the bottleneck. A **presigned URL** is a short-lived URL that the server signs with its credentials. It lets one client PUT or GET one specific key in object storage until it expires (SigV4 presigned URLs last at most 7 days; use minutes).
+
+Two ways to move big files, both with presigned URLs:
+
+| | Content-addressed blocks (sync clients) | S3 multipart upload (web, one-off uploads) |
+| --- | --- | --- |
+| Unit | Fixed 4 MB blocks, key = SHA-256 | Parts of 5 MiB to 5 GiB, up to 10,000 per object |
+| Resume | Re-send missing blocks | Re-send failed parts, then `CompleteMultipartUpload` |
+| Dedup and delta sync | Yes: unchanged blocks are never re-sent | No: the object is one blob |
+| Download | Reassemble from the block list | One object, ranged GETs |
+
+**Choice:** blocks for the desktop and mobile sync clients, because dedup and delta sync are the product. Multipart is fine for a web upload of a single large file. As of 2026, S3 allows 10,000 parts and objects up to 48.8 TiB (check the docs). With fixed 5 MiB parts a single upload caps at about 48.8 GiB, so size parts as `max(16 MiB, file size ÷ 10,000)`.
+
+Security details that earn points:
+
+- **Sign the checksum.** Include `x-amz-checksum-sha256` in the presigned PUT so storage rejects bytes that don't match the claimed hash. Otherwise a client could upload garbage under someone else's hash.
+- **Scope and expire.** One key per URL, 15-minute expiry, and the server records the intent before signing.
+- **Cross-user dedup is a side channel.** If "upload skipped" reveals that another user already has a file, an attacker can test for it. Dedup within a user or namespace, or require the client to prove it has the bytes.
+- **Abandoned uploads.** Blocks uploaded but never committed are garbage; a lifecycle rule or sweeper removes them (and `AbortMultipartUpload` for stale multipart uploads).
+
+<MultipartUploadSim />
+
+The planner compares a fixed 5 MB part size with a dynamic size of at least 16 MB against the 10,000-part cap for 2 GB, 60 GB and 250 GB files. Then it uploads a file part by part at a chosen concurrency, with an optional flaky network, so you can watch a failed part retry without restarting the upload.
+
+### Sync: journals, cursors and notifications
+
+Each namespace has an append-only **journal**: every commit, rename and delete gets the next sequence number. Each device stores a **cursor** per namespace, the last sequence it has applied.
+
+- **Catch up:** `GET /changes?cursor=…` returns entries after the cursor and a new cursor. A device that was offline for a week replays the journal (or, if the cursor is too old, does a full listing).
+- **Notify:** a device keeps one **long poll** or WebSocket open to the notification service, which answers "namespace 42 changed" and nothing more. The device then pulls changes. Dropbox's public API uses this long-poll-then-list pattern. The comparison of options lives in [real-time delivery](/courses/system-design-interviews/real-time-delivery).
+- **Why a hint, not the data:** notifications can be lost or duplicated without harm, because the cursor is the source of truth. This is the same "durable log plus best-effort push" split as in [chat](/courses/system-design-interviews/design-chat-system).
+- **Download:** the client diffs the new block list against its local blocks and fetches only the missing ones through presigned GETs or the CDN.
+
+Twenty million devices idle on long polls is a connection-tier problem: thin notification servers, a registry of namespace → subscribed connections, and backoff with jitter on reconnect.
+
+### Conflicts and versioning
+
+Two laptops edit `/reports/q4.pdf` offline, then both reconnect. Use **optimistic concurrency**: each commit carries `parentRev`. The metadata service commits only if the file's current revision still equals `parentRev`; otherwise it returns `409 Conflict`. This is the If-Match pattern from [idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency).
+
+```sql
+UPDATE files SET latest_rev = 'r_18'
+WHERE namespace_id = 'ns_42' AND file_id = 'f_9' AND latest_rev = 'r_17';
+-- 0 rows updated → conflict
+```
+
+On a conflict, don't merge binary files and don't silently pick a winner. Keep both: the second writer's version is saved as "q4 (Laptop B's conflicted copy).pdf", and the user decides. Versions are cheap because they share blocks: a new version is a new block list, and history is just older lists. Retention (30 days) decides when old block lists stop holding references.
+
+Commits must also be **idempotent**: a client that times out and retries `commit` with the same `uploadId` gets the same revision back, not a second version.
+
+### Metadata storage and block garbage collection
+
+Metadata needs transactions (commit a version, bump ref counts, append a journal entry atomically), so use a relational store such as MySQL or Postgres, **sharded by namespace_id**. Everything a commit touches lives in one namespace, so commits stay single-shard. A shared folder is its own namespace, mounted into each member's tree, which is why sharing doesn't need cross-shard transactions. (Partitioning mechanics: [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).)
+
+```text
+files         (namespace_id, file_id, path, latest_rev)          PK (namespace_id, file_id)
+versions      (file_id, rev, size, block_list, modified_at)
+journal       (namespace_id, seq, op, file_id, rev)              PK (namespace_id, seq)
+blocks        (hash, storage_key, ref_count)
+```
+
+Blocks are shared across versions and files, so deletion is reference counting. When a version expires, decrement its blocks; a block at zero becomes a candidate. Delete it only after a grace period, and re-check, because a concurrent upload intent may have just been told "you don't need to upload this block". A periodic mark-and-sweep catches ref-count drift. Durability comes from the object store's replication or erasure coding across zones; never let GC be faster than your ability to notice a bug in it.
+
+## Interview answer
+
+"File bytes never touch the API tier. The client splits files into 4 MB blocks hashed with SHA-256 and sends the block list to the metadata service, which returns presigned PUT URLs only for blocks it doesn't have, so edits and duplicates upload almost nothing and uploads resume block by block. On commit, a transaction in the metadata DB, sharded by namespace, writes the new version, bumps block ref counts and appends to the namespace journal. Other devices hold a long poll to a notification service; when it fires they read the journal from their cursor and download only missing blocks via presigned GETs or the CDN. Commits carry the parent revision, so concurrent edits return 409 and become a conflicted copy instead of a silent overwrite."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Proxy uploads through API servers | Simple; easy validation | API tier carries tens of Gbps; no resume | Tiny files only |
+| Presigned direct upload | API tier stays small; storage scales | Signing, checksum and cleanup logic | Default |
+| Fixed-size blocks | Simple; parallel; easy dedup | An insertion shifts all later blocks | Default; most edits overwrite in place |
+| Content-defined chunking | Insertions change few chunks | CPU for rolling hashes; variable sizes | Backup tools, large text-like files |
+| Long poll for notifications | Works through proxies; simple | One open request per device | Default for sync hints |
+| WebSocket | Lower overhead, two-way | Stateful tier to run | Clients already hold a socket |
+| Conflicted copy | Never loses data | User has to resolve | Binary files |
+| Last writer wins | No user friction | Silently loses edits | Never for user files |
+
+## Failure modes
+
+- **Commit before upload finishes.** A version references a block that isn't stored, and downloads fail with missing blocks. Verify every block's existence (and checksum) at commit time.
+- **Lost notifications.** A device misses a change hint and stays stale. Long polls time out and re-check the cursor regularly, so staleness is bounded; the journal, not the push, is the truth.
+- **Hot namespace.** A company-wide shared folder with thousands of members gets a commit storm and a notification fan-out storm. Batch notifications per namespace, and rate-limit change listing.
+- **Reconnect storm.** A notification server restart drops millions of long polls at once. Clients back off with jitter.
+- **GC deletes a live block.** A race between "block exists, skip upload" and ref count reaching zero. Use a grace period, re-check at delete time, and keep deleted blocks recoverable for a while.
+- **Abandoned uploads.** Storage grows with blocks never committed. Lifecycle rules and a sweeper for uncommitted intents older than a day.
+
+## Likely follow-ups
+
+**How does it scale 10×?** Object storage scales on its own; ingress grows to about 750 Gbps, spread across regions. Metadata grows to about 500 TB, so add shards (namespaces move whole). Notification connections grow to about 200M, so add notification servers and keep them thin. Dedup and delta sync matter more, because they cut ingress.
+
+**How do you make downloads fast worldwide?** Serve blocks through a CDN with signed URLs, since popular shared files are read many times. Download blocks in parallel and start writing the file as blocks arrive.
+
+**How would you support a 200 GB file?** Blocks already handle it: 51,200 blocks of 4 MB, uploaded in parallel and resumable. With S3 multipart, raise the part size to at least 200 GB ÷ 10,000 ≈ 20 MB.
+
+**How do you handle sharing permissions?** Check access on the namespace at `upload-intent`, `commit` and when minting any presigned GET. Short URL expiry limits what a revoked user can still fetch; block hashes alone never grant access.
+
+## What changes by level
+
+- **Mid-level:** separates metadata from blob storage, uses presigned URLs, chunks files for resumable uploads, and sketches a sync mechanism.
+- **Senior:** content-addressed blocks with dedup and delta sync, the journal-plus-cursor sync model with notification hints, optimistic concurrency and conflicted copies, and idempotent commits.
+- **Staff:** checksum-signed uploads and the cross-user dedup side channel, ref-count GC races, namespace sharding as the reason sharing stays single-shard, and cost (ingress saved by dedup, storage tiering for cold versions).
+
+## Common wrong answers
+
+- "Upload the file to our API server, which saves it to S3." That makes the API tier carry every byte; use presigned direct uploads.
+- "Store the file in the database as a BLOB." Metadata belongs in the DB; bytes belong in object storage.
+- "Re-upload the whole file on every change." Block-level hashing sends only changed blocks.
+- "Last write wins on conflict." That silently loses a user's work; detect with a revision check and keep both.
+
+## Takeaway
+
+Split metadata from bytes: content-addressed 4 MB blocks go straight to object storage through presigned URLs, and a sharded metadata DB commits versions and journals changes. Devices sync by cursor after a notification hint, and revision checks turn concurrent edits into conflicted copies.
+
+## Further reading
+
+- [Dropbox: Streaming file synchronization (2014)](https://dropbox.tech/infrastructure/streaming-file-synchronization)
+- [Amazon S3 multipart upload limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)
+- [Hello Interview: Design Dropbox](https://www.hellointerview.com/learn/system-design/problem-breakdowns/dropbox)

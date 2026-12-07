@@ -1,0 +1,156 @@
+import { SdRateLimiterCompare } from "@/components/widgets/SdRateLimiterCompare";
+
+"Design a rate limiter" is one of the most-asked system design questions, and it also appears as a five-minute deep dive inside almost every API design. You need the algorithms, how to make them correct across many servers, and, for AI products, how to limit by tokens rather than requests.
+
+## One tenant eats the GPU budget
+
+You run an LLM API for 2,000 business customers behind 30 gateway instances. One customer's batch script sends 400 requests a second, each with a 6,000-token prompt. Other customers see timeouts, and your provider starts returning 429s for your whole organisation. The interviewer asks: "Design the limiter. What do you count, where does the count live, and what does the client see?"
+
+## What it means
+
+A **rate limiter** caps how much a client can do per unit of time and rejects or delays the excess, cheaply, before it reaches expensive work. It protects capacity, enforces fairness between tenants, blocks abuse (credential stuffing, OTP brute force, scraping) and caps cost.
+
+Every limit has three parts:
+
+- A **key**: what is counted. IP, user, API key, tenant, `(user, route)`, or a global key for a fragile dependency.
+- A **rule**: how much per period, such as 100 requests per second with bursts of 200, or 1M tokens per minute.
+- An **action**: reject with `429 Too Many Requests` and `Retry-After`, queue, or degrade.
+
+There are five classic algorithms. **Token bucket** allows bursts up to a capacity, then a steady refill rate. **Leaky bucket** queues requests and drains them at a constant rate. **Fixed window** counts per calendar window. **Sliding window log** stores every timestamp. **Sliding window counter** blends the current and previous windows.
+
+## Example
+
+The tenant from the hook has a token bucket of 1,000,000 LLM tokens per minute. The gateway estimates each request's cost before calling the model, then corrects it afterwards:
+
+```text
+bucket: capacity 1,000,000 tokens, refill 16,667 tokens/s (1M per minute)
+
+request arrives: prompt 6,000 tokens, max_tokens 1,000
+  reserve 7,000 → bucket 1,000,000 → 993,000            allowed
+model replies: 6,000 in + 250 out = 6,250 actual
+  refund 750    → bucket 993,750
+
+script fires 400 such requests in 1 s:
+  first ~142 reserve 7,000 each → bucket near 0         allowed
+  remaining ~258 → 429, Retry-After: 1                  rejected
+  refill adds 16,667/s → about 2 more requests per second sustained
+```
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 1
+X-RateLimit-Limit-Tokens: 1000000
+X-RateLimit-Remaining-Tokens: 0
+Content-Type: application/problem+json
+
+{"type": "https://api.example.com/errors/rate-limited",
+ "title": "Token rate limit exceeded", "status": 429}
+```
+
+Other tenants have their own buckets, so their traffic is untouched.
+
+<SdRateLimiterCompare />
+
+The widget runs five limiters, each set to 5 requests per 10 seconds, on the same traffic. Load a preset (a burst at a window boundary, an idle period then a burst of 8, or one request every 2 s) or send your own. In the boundary preset, the fixed window admits all 10 requests while the sliding log and sliding counter admit 5. After idle time, the token bucket admits a burst of 5 and then only its refill rate.
+
+## Interview answer
+
+"I'd enforce limits at the API gateway, with counters in a sharded Redis cluster so all 30 instances share one count per key. I'd default to a token bucket: two numbers per key, tokens and last-refill time, updated in one atomic Lua script, so it allows short bursts and enforces the average. Rules stack: per-IP at the edge for floods, per API key per second for bursts, per tenant per day for the plan, and strict per-route limits on login and OTP. For an LLM API I'd also limit tokens per minute per tenant: reserve the estimated input plus `max_tokens`, then refund the difference when the real usage comes back. Rejections return 429 with Retry-After and remaining-quota headers. The limiter call has a few-millisecond timeout and fails open for general traffic, but fails closed for security limits."
+
+## Under the hood
+
+**Token bucket, lazily refilled.** No timer is needed. On each request, add the tokens earned since the last check, capped at capacity, then try to take the cost:
+
+```python
+def allow(b, now, cost=1, capacity=200, rate=100.0):
+    b.tokens = min(capacity, b.tokens + (now - b.last) * rate)
+    b.last = now
+    if b.tokens >= cost:
+        b.tokens -= cost
+        return True
+    return False
+```
+
+Capacity sets the burst and rate sets the sustained throughput, independently. Stripe has described using token buckets for its API limits. With `cost` set to estimated tokens instead of 1, the same code limits LLM tokens per minute.
+
+**Leaky bucket** is a bounded FIFO drained at a fixed rate. The output is perfectly smooth, but bursts wait, which adds latency. Use it in front of a downstream with a hard TPS contract. NGINX's `limit_req` is a leaky-bucket design with an optional `burst` queue.
+
+**Fixed window** is one `INCR` per window key with a TTL. Its flaw is the **boundary burst**: 100 requests at 12:00:59 and 100 at 12:01:00 both pass, so 200 arrive in two seconds.
+
+**Sliding window log** stores each accepted timestamp in a Redis sorted set, trims entries older than the window, and counts. It is exact, but memory grows with the limit. Use it for low, strict limits such as 5 password resets per hour.
+
+**Sliding window counter** keeps two counters and weights the previous one by its overlap:
+
+```text
+estimate = current + previous × (1 − elapsed_fraction_of_current_window)
+limit 100/min, 15 s into the minute (0.25), previous = 80, current = 30
+estimate = 30 + 80 × 0.75 = 90 → allowed
+```
+
+It assumes the previous window's requests were evenly spread. Cloudflare reported that only about 0.003% of requests were wrongly allowed or limited with this method in production.
+
+**Distributed correctness.** With N gateway instances, local counters give N × the limit, so state goes to Redis. The naive `GET`, compare, `SET` is a check-then-act race: two instances both read 99 and both allow. Fix it with `INCR` first and check the returned value, or a Lua script that reads, refills, decrements and writes atomically. Use one clock, for example Redis `TIME` inside the script, so skewed servers do not corrupt refill maths. Set a TTL so idle keys expire.
+
+**Scaling the store.** Redis Cluster hashes each key to one shard, so one key never needs cross-shard coordination. For a hot key, let each gateway **lease a batch** (take 100 tokens at once and spend them locally) or keep local counters that sync every few hundred milliseconds. Both trade a small overshoot for no network hop per request, so name the trade-off.
+
+**LLM-specific limits.** Providers limit requests per minute and tokens per minute, so a token-heavy app hits TPM first. For your own API, meter per tenant in tokens: reserve `input + max_tokens` up front, reconcile with actual usage, and cap concurrent streams per tenant, because a single long stream holds GPU time for its whole duration. Put interactive and batch traffic in separate buckets so a backfill cannot starve chat. Handling the provider's limits from the client side is covered in [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries).
+
+## Numbers to know
+
+- **Redis round trip:** about 0.5–1 ms in the same zone. Give the limiter call a timeout of a few milliseconds.
+- **State size:** token bucket is two numbers, roughly 50–100 bytes per key in Redis. 10M active keys ≈ 1 GB.
+- **Fixed window worst case:** 2 × the limit within a short span around a boundary.
+- **Sliding window counter:** 2 counters per key; about 0.003% misjudged in Cloudflare's measurement.
+- **Token budget:** sustainable requests/min = TPM ÷ tokens per request. 1,000,000 TPM at 5,000 tokens per request is 200 requests per minute, whatever the RPM limit says.
+- **Login limits:** around 5 attempts per minute per account turns online brute force into a hopeless attack.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Token bucket | Bursts up to capacity, steady average, tiny state | Two knobs to tune; a full bucket lets a burst through | Default for API and LLM token limits |
+| Leaky bucket | Perfectly smooth output | Bursts queue and add latency | Fragile downstream with a fixed TPS |
+| Fixed window | One counter, trivial | Up to 2× at boundaries | Daily or monthly quotas |
+| Sliding window log | Exact | One entry per request | Low, strict security limits |
+| Sliding window counter | Near-exact, constant memory | Approximation | High-volume edge limits |
+| Local counters + periodic sync | No network hop per request | Brief overshoot | Very high QPS, hot keys |
+
+## Failure modes
+
+- **Limit multiplied by instance count.** A tenant gets 30× its quota. Cause: in-memory counters per instance. Fix: shared store or batch leasing from it.
+- **Race overshoot.** Load tests show 101–120 accepted against a limit of 100. Cause: `GET` then `SET`. Fix: atomic `INCR` or a Lua script.
+- **Limiter outage takes down the API.** Redis slows and every request waits on it. Fix: millisecond timeout, fail open for general limits, fail closed for login and OTP, or fall back to local limits.
+- **Retry storm after 429s.** Rejected clients retry at the same instant and cause another spike. Fix: `Retry-After`, client backoff with jitter.
+- **Shared-NAT victims.** A whole office or mobile carrier is blocked by a per-IP limit. Fix: prefer per-user or per-key limits once authenticated, and keep per-IP limits coarse.
+- **Token limit blown by long outputs.** Tenants exceed TPM though request counts look fine. Cause: counting requests, not tokens, or ignoring `max_tokens`. Fix: reserve-then-reconcile on tokens.
+
+## Likely follow-ups
+
+**Where should the limiter live?**
+Coarse per-IP and per-key limits at the edge or API gateway, so floods never reach services. Business limits, such as "3 exports a day on the free plan", go in service middleware, where the plan and resource are known. Client-side throttling is a courtesy, never enforcement.
+
+**What happens if Redis is down?**
+I decide per rule. General API limits fail open, because availability beats strict limits. Security limits such as OTP attempts fail closed. A middle option is falling back to per-instance limits set to the global limit divided by the instance count.
+
+**When do you return 429 versus 503?**
+429 means this client is over its limit and should back off. 503 means the service is overloaded for everyone. Monitoring and clients treat them differently, so do not mix them.
+
+**How do you rate limit an LLM endpoint fairly?**
+Meter tokens per tenant, not just requests, cap concurrent streams, and keep separate buckets for interactive and batch traffic. Reserve the estimate up front and refund the difference, so long prompts pay for what they use.
+
+## Common wrong answers
+
+- **"Use a fixed window counter in each server's memory."** It is wrong twice: it ignores the other instances and allows 2× bursts at boundaries.
+- **"Read the count, then increment it."** That is a race. Increment atomically, then check.
+- **"Client-side rate limiting protects the server."** Anyone can bypass the client. Enforce on the server.
+- **"Requests per minute is enough for an LLM API."** One 100K-token request costs as much as hundreds of short ones. Limit tokens.
+
+## Takeaway
+
+Token bucket per key in a shared, atomic store, stacked rules from edge to service, 429 with Retry-After, and, for LLM APIs, count tokens instead of requests.
+
+## Further reading
+
+- [Stripe, Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters)
+- [Cloudflare, How we built rate limiting capable of scaling to millions of domains](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/)
+- [OpenAI API rate limits guide](https://developers.openai.com/api/docs/guides/rate-limits)

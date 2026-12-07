@@ -1,0 +1,144 @@
+import { SdFencingLock } from "@/components/widgets/SdFencingLock";
+
+Leader election and distributed locks are the same problem in two costumes: make sure at most one process does something at a time, across machines that can pause, crash and lose messages. Interviewers use this topic to find out whether you know that a lock alone cannot guarantee that.
+
+## The billing job that ran twice
+
+Your nightly billing job runs on three replicas for high availability, and a Redis lock picks which one runs. One night the lock holder hits a 20-second garbage-collection pause. Its 10-second lock expires, a second replica takes over and starts charging, and then the first one wakes up and keeps charging too. 4,000 customers are billed twice. The interviewer asks: "How would you make sure only one worker charges, even when a process freezes?"
+
+## What it means
+
+A **distributed lock** gives mutual exclusion across machines: at most one holder per resource, granted by a shared service every node can reach. **Leader election** is a long-lived lock on "the leader role": one node accepts writes, runs the cron job or assigns partitions, and the others stand by.
+
+Both rest on three ideas:
+
+- **Lease.** A lock that expires on its own after a TTL, so a crashed holder cannot block everyone forever. The holder renews it while working.
+- **Quorum.** A decision counts only when a majority of nodes agree. Two disjoint majorities cannot exist, so a network partition cannot produce two leaders.
+- **Fencing token.** A number that increases on every grant. The protected resource remembers the highest token it has seen and rejects lower ones, which stops a holder that paused past its lease.
+
+Two uses need different strength. An **efficiency lock** avoids duplicate work, and a rare double grant only wastes effort. A **correctness lock** protects money or data, and a double grant is an incident. Ask which one you are building before choosing the tool.
+
+## Example
+
+A worker takes a lease on the billing job from etcd and uses the lease's revision as its fencing token:
+
+```text
+t=0s   worker A: acquire lock "billing-2026-12-07", lease 10 s   → granted, revision 3301
+t=1s   A: UPDATE invoices SET status='charging', fence=3301 WHERE run='2026-12-07' AND fence < 3301   → 1 row
+t=2s   A: stop-the-world GC pause (20 s), no renewals
+t=12s  lease expires; etcd deletes A's key
+t=13s  worker B: acquire → granted, revision 3317
+t=14s  B: UPDATE ... fence=3317 WHERE ... AND fence < 3317   → 1 row, B charges
+t=22s  A wakes up and retries its write with fence=3301
+       UPDATE ... WHERE ... AND fence < 3301   → 0 rows. A's write is rejected as stale.
+```
+
+The lock service never saw A's late write. Only the database did, so that is where the check must live.
+
+<SdFencingLock />
+
+The widget replays this story on a Redis lock for order 42: A gets token 33, freezes in a GC pause, the lease expires, and B gets token 34. Step through it, then switch on the two defences, safe release and fencing, and replay. Without fencing, A's late write lands as a duplicate charge. With fencing, storage rejects it because 33 is lower than 34.
+
+## Interview answer
+
+"I treat a lock as a lease, not a guarantee. A holder can pause for longer than its TTL and keep acting, so for anything correctness-critical I add a fencing token that the protected resource checks. For leader election or correctness locks I use a consensus store such as etcd or ZooKeeper. A write there is committed by a majority, so failover never forgets a lock, and its revision or zxid is a free monotonic fencing token. For efficiency locks, where a rare duplicate only wastes work, Redis `SET key token NX PX ttl` with a compare-and-delete release is fine. I renew at about a third of the TTL, and I'd avoid Redlock for correctness because it depends on timing and gives no fencing token. Often the best answer is no lock at all: a unique constraint, a conditional update or a single-partition queue."
+
+## Under the hood
+
+**Redis lock, done right.** Acquire and expiry must be one command, and release must check ownership atomically:
+
+```bash
+SET lock:billing 9f1c-e2 NX PX 30000     # OK = acquired, nil = taken
+```
+
+```lua
+-- release: delete only if the value is still my token
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+```
+
+A plain `DEL` can delete someone else's lock after yours expired. `SET` followed by a separate `EXPIRE` leaves a lock with no TTL if the client crashes in between. With async replication, a primary can grant a lock and die before the replica copies it. The promoted replica then grants it again.
+
+**Why a lease cannot be enough.** A process cannot tell how long it was frozen. GC pauses, VM migration, a swapped-out page or a slow disk can stop it for seconds, and the renewal thread freezes too. When it resumes, it still believes it holds the lock. Only a check at the resource (fencing) or making the operation itself idempotent closes this gap.
+
+**Consensus at a high level (Raft).** A cluster of 2f + 1 nodes tolerates f failures.
+
+```text
+1. Followers expect heartbeats from the leader. Each waits a randomised election timeout.
+2. A follower that times out becomes a candidate, increments the term and asks for votes.
+3. Each node votes once per term, and only for a candidate whose log is at least as up to date.
+4. A candidate with votes from a majority becomes leader for that term.
+5. The leader appends client writes to its log and commits an entry once a majority has stored it.
+6. Any node that sees a higher term steps down. A stale leader learns it is stale.
+```
+
+Randomised timeouts make split votes rare. The term number acts as a fencing token for the leader's own writes. The minority side of a partition cannot elect anyone, so it stops accepting writes, which is the C in CAP being chosen over A.
+
+**ZooKeeper and etcd recipes.**
+
+- **ZooKeeper:** each contender creates an **ephemeral sequential** znode under `/election`. The lowest sequence number is the leader. Each other node watches only the node just before it, which avoids a herd of watchers on every change. Ephemeral nodes vanish when the session expires, which is the lease. The `zxid` is a monotonic fencing token.
+- **etcd:** attach a key to a **lease** with a TTL and keep it alive. The concurrency API's `Campaign` and `Lock` build election and locks on this. The key's create revision is a monotonic fencing token.
+- **Kubernetes:** controllers elect a leader with a `Lease` object in the API server, which is backed by etcd.
+
+**Redlock and its caveats.** Redlock acquires the same lock on a majority (for example 3 of 5) of independent Redis primaries within a validity time. It survives one Redis node dying. Martin Kleppmann's critique: it assumes bounded network delay, bounded pauses and bounded clock drift, and it produces no fencing token. So it is heavier than one Redis node for efficiency locks and not safe enough for correctness locks. Redis's author disputed parts of this, but the practical advice holds: use consensus plus fencing when correctness matters.
+
+## Numbers to know
+
+- **Quorum size:** 3 nodes tolerate 1 failure, 5 tolerate 2. Even sizes add cost without extra tolerance (4 still tolerates 1).
+- **etcd defaults:** heartbeat interval 100 ms, election timeout 1,000 ms. The Raft paper suggests randomised timeouts of 150–300 ms.
+- **Kubernetes leader election (client-go defaults):** lease duration 15 s, renew deadline 10 s, retry period 2 s.
+- **Renewal cadence:** renew at about one third of the TTL, for example a 30 s TTL renewed every 10 s.
+- **Concurrent locks (Little's law):** acquisitions per second × hold time. 50,000/s held 80 ms is 4,000 locks at once. At about 200 bytes each that is under 1 MB, so throughput, not memory, is the limit.
+- **Failover gap:** with a lease, a crashed holder blocks the resource for up to one TTL. Shorter TTLs fail over faster but risk expiring under a slow but healthy holder.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single Redis `SET NX PX` | Sub-millisecond, simple | Lost on async failover, no built-in fencing | Efficiency locks: dedupe cron runs, cache rebuilds |
+| Redlock (majority of Redis nodes) | Survives one Redis failure | Timing assumptions, no fencing, more nodes | Rarely the best choice |
+| etcd / ZooKeeper / Consul | Majority-committed, monotonic fencing tokens, watches | A few ms per quorum write, a cluster to operate | Leader election, correctness locks |
+| Database row lock or advisory lock | No new system, transactional with your data | Load on the primary, held only as long as the session or transaction | The protected data lives in that database |
+| No lock: unique constraint or conditional update | No lease timing problems at all | Must reshape the operation | Insert-once and compare-and-set updates |
+
+## Failure modes
+
+- **Zombie holder.** Duplicate side effects after a long GC pause or VM migration. Logs show two holders acting with overlapping timestamps. Fix: fencing tokens checked at the resource, and idempotent operations.
+- **Lock deleted by the wrong client.** Two workers run concurrently right after one finishes. Cause: plain `DEL` on release. Fix: compare-and-delete script with a per-acquire random token.
+- **Lost lock on failover.** After a Redis primary failover, two holders exist. Cause: async replication. Fix: consensus store for correctness locks.
+- **Split brain.** Two leaders accept writes during a network partition. Cause: election by timeouts without a majority quorum. Fix: quorum-based election, with the minority side refusing writes.
+- **Leader flapping.** Elections every few minutes and write unavailability each time. Cause: election timeout too close to normal heartbeat jitter or GC pauses. Fix: raise timeouts, fix pauses, monitor term changes.
+- **Herd on release.** Thousands of waiters wake on every unlock. Fix: watch only your predecessor (ZooKeeper recipe) or back off with jitter.
+
+## Likely follow-ups
+
+**Why not just use Redis for everything?**
+For efficiency locks, Redis is ideal. For correctness, a single async-replicated Redis can grant the same lock twice after a failover, and it gives no fencing token. I'd use etcd or ZooKeeper, whose writes are committed by a majority, plus fencing at the resource.
+
+**What if the protected resource can't check fencing tokens, like a third-party payment API?**
+Then the lock only reduces duplicates. I'd pass an idempotency key derived from the job, for example the invoice ID, so the provider itself rejects repeats. Idempotency at the side effect is the real guarantee.
+
+**How does a new leader avoid acting on stale state?**
+It must have every committed entry, which Raft guarantees by voting only for up-to-date candidates. Its higher term number fences off the old leader's writes. In application code, the leader's epoch goes along with every write, and stores reject lower epochs.
+
+**When would you avoid a lock entirely?**
+When a conditional write does the job: `INSERT ... ON CONFLICT DO NOTHING`, `UPDATE ... WHERE version = n`, or routing all work for one key to one partition of a queue. These have no lease to expire. See [Contention and distributed transactions](/courses/system-design-interviews/contention-and-distributed-transactions).
+
+## Common wrong answers
+
+- **"The TTL guarantees only one holder."** It guarantees the lock service grants one holder at a time. A paused client can still act after its lease expired.
+- **"Redlock makes Redis locks safe."** It narrows one failure window but relies on timing assumptions and offers no fencing token.
+- **"Bully or ring algorithms are how production elects leaders."** They assume accurate timeouts and split-brain under partitions. Production uses quorum consensus (Raft, ZAB) or leases from a store built on it.
+- **"Use 4 nodes for more safety."** A 4-node quorum needs 3 votes and still tolerates only 1 failure, the same as 3 nodes.
+
+## Takeaway
+
+A lock is a lease, and leases expire under paused processes. Use quorum consensus for leadership, fence every write at the resource, and prefer no lock when a conditional write will do.
+
+## Further reading
+
+- [Martin Kleppmann, How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)
+- [Ongaro and Ousterhout, In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf)
+- [ZooKeeper recipes: locks and leader election](https://zookeeper.apache.org/doc/r3.9.3/recipes.html)

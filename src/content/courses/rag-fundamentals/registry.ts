@@ -51,6 +51,12 @@ import L23Lesson from "./24-debugging-rag/lesson.mdx";
 import { quiz as L23Quiz } from "./24-debugging-rag/quiz";
 import L24Lesson from "./25-rag-system-design/lesson.mdx";
 import { quiz as L24Quiz } from "./25-rag-system-design/quiz";
+import L25Lesson from "./26-index-freshness-and-incremental-ingestion/lesson.mdx";
+import { quiz as L25Quiz } from "./26-index-freshness-and-incremental-ingestion/quiz";
+import L26Lesson from "./27-context-assembly/lesson.mdx";
+import { quiz as L26Quiz } from "./27-context-assembly/quiz";
+import L27Lesson from "./28-permission-aware-retrieval/lesson.mdx";
+import { quiz as L27Quiz } from "./28-permission-aware-retrieval/quiz";
 
 /** Lesson bodies and quizzes for each available lecture, keyed by slug. */
 export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }> = {
@@ -79,4 +85,7 @@ export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }
   "evaluating-rag-answers": { Lesson: L22Lesson, quiz: L22Quiz },
   "debugging-rag": { Lesson: L23Lesson, quiz: L23Quiz },
   "rag-system-design": { Lesson: L24Lesson, quiz: L24Quiz },
+  "index-freshness-and-incremental-ingestion": { Lesson: L25Lesson, quiz: L25Quiz },
+  "context-assembly": { Lesson: L26Lesson, quiz: L26Quiz },
+  "permission-aware-retrieval": { Lesson: L27Lesson, quiz: L27Quiz },
 };

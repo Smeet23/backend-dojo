@@ -1,0 +1,158 @@
+import { LgRefineLoop } from "@/components/widgets/LgRefineLoop";
+
+## Five problems, one whiteboard
+
+The interviewer lists five features for a support product. Draft a reply, then translate it. Send billing, bug and sales emails to different handlers. Check every reply for policy violations while it is being written. Fix a bug that may touch any number of files. Polish a refund-denial email until legal signs off. "Which of these need an agent?" Arguably only the bug fix does. The other four are workflow patterns, and naming the right one for each is what the round is testing.
+
+## What it means
+
+A **workflow** orchestrates LLM calls and tools through code paths you write. Anthropic's "Building effective agents" names five patterns that cover most production LLM features. Each is a few lines on top of the provider API, with no framework needed:
+
+1. **Prompt chaining.** A fixed sequence of calls, each processing the previous output, with optional programmatic **gates** between steps.
+2. **Routing.** Classify the input, then send it to a specialised prompt, tool set or model.
+3. **Parallelization.** Run calls at the same time and aggregate in code. **Sectioning** splits a task into independent parts. **Voting** runs the same task several times for diverse outputs or a majority.
+4. **Orchestrator-workers.** A central LLM breaks a task into subtasks it decides at run time, delegates them to workers, and synthesises the results.
+5. **Evaluator-optimizer.** One call generates, another evaluates against criteria and gives feedback, in a loop until it passes or hits a cap.
+
+The first three have a fixed shape. Orchestrator-workers lets the model choose the subtasks, and evaluator-optimizer lets an evaluator decide when to stop. Those two are the bridge from workflows to agents.
+
+## Example
+
+The five patterns in plain Python, with `llm(prompt) -> str` and `llm_json(prompt, Schema)` as thin wrappers around one provider call:
+
+```python
+# 1. Chaining with a gate: cheap outline check before the expensive write
+outline = llm(f"Outline a help article on: {topic}")
+if outline.count("\n- ") < 3:                     # programmatic gate
+    raise RetryableStep("outline too thin")
+article = llm(f"Write the article from this outline:\n{outline}")
+spanish = llm(f"Translate to Spanish, keep markdown:\n{article}")
+
+# 2. Routing: classify, then dispatch to a specialised path (and a cheaper model)
+route = llm_json(f"Classify this email: {email}", Route)   # billing | bug | sales | other
+handler = {"billing": billing_flow, "bug": bug_flow, "sales": sales_flow}
+reply = handler.get(route.label, human_queue)(email)        # default branch
+
+# 3. Parallelization: sectioning (guardrail runs beside the answer) and voting
+answer, verdict = await asyncio.gather(
+    allm(f"Answer the customer: {question}"),
+    allm_json(f"Does this request ask for anything off-policy? {question}", Verdict),
+)
+votes = await asyncio.gather(*[allm_json(f"Is this code vulnerable? {diff}", Vote) for _ in range(5)])
+flag = sum(v.vulnerable for v in votes) >= 3                # majority
+
+# 4. Orchestrator-workers: the LLM decides the subtasks at run time
+plan = llm_json(f"List the files to change and what to do in each: {issue}", Plan)
+results = await asyncio.gather(*[allm(f"Make this change to {t.file}: {t.instructions}")
+                                 for t in plan.tasks])
+summary = llm(f"Summarise these changes for the PR:\n{results}")
+
+# 5. Evaluator-optimizer: generate, critique, revise, with a hard cap
+draft = llm(f"Write a refund-denial email. Facts: {facts}")
+for i in range(3):
+    review = llm_json(f"Check against the rubric:\n{RUBRIC}\n\n{draft}", Review)
+    if review.passed:
+        break
+    draft = llm(f"Revise. Fix only this: {review.top_fix}\n\n{draft}\nFacts: {facts}")
+```
+
+Step through an evaluator-optimizer loop below. Pick how strict the evaluator is (lenient, balanced or strict) and the iteration cap (2, 3, 5 or 8). Then step one node at a time or run to the end. The scripted drafts improve, then plateau around a score of 89, so a strict bar is never met and the cap decides. Switch the stop condition to "approved and capped (bug)" and the loop runs until a safety limit stops it. A stop rule written with `and` instead of `or` is the classic refinement-loop bug.
+
+<LgRefineLoop />
+
+## Interview answer
+
+"I start from five workflow patterns and only reach for an agent when none fits. Prompt chaining when the task splits into fixed steps, with code gates between them so a bad intermediate result fails early. Routing when inputs fall into distinct categories, which also lets me send easy ones to a cheaper model. Parallelization for speed, with independent sections run at once, or for confidence, with several votes and a majority. Orchestrator-workers when the subtasks can't be known in advance, like a code change across an unknown set of files. Evaluator-optimizer when I have clear, checkable criteria and iteration measurably helps, always with a max-iterations cap. Chaining adds latency, parallelization cuts latency but not cost, and the two looping patterns need stop conditions and evals."
+
+## Under the hood
+
+**Latency and cost per pattern.** With `tᵢ` the latency of call i and `cᵢ` its token cost:
+
+```text
+Chaining:              latency = Σ tᵢ            cost = Σ cᵢ
+Routing:               latency = t_classify + t_branch    cost = classifier + one branch
+Parallel (sectioning): latency = max tᵢ (+ t_aggregate)    cost = Σ cᵢ   (same as sequential)
+Parallel (voting, k):  latency ≈ t                cost = k × c
+Orchestrator-workers:  latency = t_plan + max t_worker + t_synth    cost = plan + Σ workers + synth
+Evaluator-optimizer:   latency ≈ (rounds × (t_eval + t_revise)) + t_first    cost grows per round
+```
+
+Parallelism reduces latency, never tokens. Ten parallel calls also hit provider rate limits ten times faster, so cap concurrency.
+
+**Prompt chaining.** Give each call one job and pass forward only what the next step needs. The gates are the real value: a cheap check after step 1 stops you paying for step 2 on bad input. Anthropic's example is writing marketing copy, then translating it.
+
+**Routing.** The classifier can be an LLM call, a small fine-tuned classifier, or rules. Return a closed set of labels with structured output (see [Structured outputs](/courses/llm-fundamentals/structured-outputs)), and always have a default branch. Routers are plain functions of their input, so unit-test every branch and the boundaries. Routing by difficulty, with easy queries to a small model and hard ones to a large one, is one of the main cost levers in [Cutting LLM cost](/courses/shipping-llm-apps/cutting-llm-cost).
+
+**Parallelization.** Sectioning fits independent subtasks: for example, one call answers while another screens for policy violations. Guardrails tend to work better as a separate call than as extra instructions in the main prompt. Voting fits judgments where one sample is noisy, such as several prompts checking code for vulnerabilities. Check for hidden dependencies: "summarise" then "score the summary" is a chain, not a parallel pair. Handle one branch's failure inside that branch, so one timeout doesn't sink the others.
+
+**Orchestrator-workers.** It looks like parallelization, but the subtasks are decided by the model at run time, not fixed in code. Anthropic's examples are coding changes across multiple files and search across many sources. The orchestrator's plan is a structured list, so code can validate it, cap its length and fan out. The multi-agent version, with workers as agents in their own loops, is covered in [Multi-agent patterns](/courses/agents-mcp/multi-agent-patterns).
+
+**Evaluator-optimizer.** It works when evaluation criteria are clear and a human could articulate useful feedback, as with literary translation or a constrained email. The rubric decides whether the loop converges:
+
+- **Checkable criteria.** "Does the first line state the decision?" can be judged. "Is it engaging?" can't.
+- **Auto-reject rules.** Length limits and required facts fail a draft regardless of style.
+- **One fix per round.** "Cut the second sentence, which repeats the first" is actionable. "Make it punchier" is not.
+- **A different judge.** The same model with a similar prompt tends to approve its own style. Use a separate prompt at temperature 0, or a different model.
+
+Stop on `approved or iteration >= cap`. Scores usually plateau after a few rounds, so a cap of 2 to 3 rounds is a common starting point. Ship the best draft or escalate to a human when the cap hits.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Chain of three 2-second calls | about 6 s; three calls of cost |
+| Orchestrator 2 s, workers 3 / 4.5 / 2.5 / 3.5 s in parallel, synthesis 2 s | 8.5 s, versus 17.5 s run one after another |
+| Parallel calls | lower latency, identical token cost |
+| Voting with k = 5 | 5x the cost of one call, about one call's latency |
+| Evaluator-optimizer cap | usually 2 to 3 rounds; stop on approved or capped |
+| Patterns needing a framework | none; each is a few lines on the raw API |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompt chaining | Easier sub-tasks, gates catch errors early | Latency adds up per step | Task splits into fixed steps |
+| Routing | Specialised prompts, cheap model for easy inputs | Misroutes send work down the wrong path | Distinct input categories |
+| Parallelization: sectioning | Lower latency, focused calls | Same tokens, rate-limit pressure | Independent subtasks, guardrails beside answers |
+| Parallelization: voting | Higher confidence, tunable threshold | k times the cost | Noisy judgments such as safety or vulnerability checks |
+| Orchestrator-workers | Handles subtasks unknown in advance | Plan quality bounds everything, harder to test | Multi-file changes, multi-source research |
+| Evaluator-optimizer | Measurable quality gains | Several times the calls, can oscillate | Clear criteria, iteration demonstrably helps |
+
+## Failure modes
+
+- **Chain error propagation.** A bad outline produces a bad article and a bad translation. Fix: gates after early steps, and evals per step, not only on the final output.
+- **Misrouting.** The classifier sends refund requests to sales. Symptom: per-branch quality drops while overall volume looks fine. Fix: a labelled routing eval set, an "other" branch, and confusion-matrix monitoring.
+- **Fake parallelism.** Branches secretly depend on each other, so one reads stale or missing data. Fix: draw the dependency graph before fanning out.
+- **Runaway orchestration.** The planner emits 40 subtasks for a small issue. Fix: validate the plan, cap its length, and log plan size per task.
+- **Refinement that never converges.** The cap is always hit, or feedback alternates between "too long" and "too thin". Fix: actionable one-fix feedback, pass a short feedback history to the reviser, and check the rubric for contradictions.
+- **The `and` bug.** A stop condition of approved and capped runs every input to the cap, or forever. Fix: `or`, plus a test.
+
+## Likely follow-ups
+
+**What's the difference between parallelization and orchestrator-workers?**
+In parallelization, my code fixes the branches: always three evaluators. In orchestrator-workers, an LLM decides at run time how many subtasks there are and what each does, so the fan-out size varies per input.
+
+**Is evaluator-optimizer the same as an LLM-as-judge eval?**
+They share a mechanism, but evaluator-optimizer uses the judge inside the request path to improve one output. An eval uses a judge offline to measure a system. Both need checkable criteria and a judge you have calibrated, as covered in [Automated evaluators](/courses/shipping-llm-apps/automated-evaluators).
+
+**How would you combine these patterns?**
+Routing first, then a different chain per route, with a parallel guardrail beside the answer step. Patterns compose. I add one only when an eval shows the simpler version failing.
+
+**Where does the step from workflow to agent happen?**
+When the model, not my code, decides the sequence of tool calls and when to stop. Orchestrator-workers is the closest workflow to that, because the model already picks the subtasks.
+
+## Common wrong answers
+
+- **"Parallelization makes it cheaper."** It cuts latency. Tokens are the same, and voting multiplies them.
+- **"Routing and orchestrator-workers are the same thing."** A router picks one branch from a fixed set. An orchestrator creates subtasks at run time.
+- **"Just loop the evaluator until it approves."** Without a cap the loop can run forever or oscillate. Always stop on approved or capped.
+- **"You need a framework to build these."** Each pattern is a few lines of code on the raw API.
+
+## Takeaway
+
+Chaining, routing, parallelization, orchestrator-workers and evaluator-optimizer cover most LLM features without an agent. Name the pattern, its latency and cost shape, and its stop condition before you name a framework.
+
+## Further reading
+
+- [Anthropic, Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+- [Claude cookbooks, agent and workflow patterns](https://github.com/anthropics/claude-cookbooks/tree/main/patterns/agents)

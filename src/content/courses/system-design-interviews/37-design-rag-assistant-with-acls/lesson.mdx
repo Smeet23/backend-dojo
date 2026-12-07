@@ -1,0 +1,245 @@
+## The prompt
+
+"Design an internal assistant for a 50,000-person company. Employees ask questions in plain English and get answers with citations, drawn from about 20 million documents in Google Drive, Confluence, SharePoint, Jira and Slack. Nobody may ever see content they can't open in the source system."
+
+This is the application flavour of GenAI design, and the most common one. The interviewer tests whether you can:
+
+- turn RAG components into one system with numbers,
+- enforce permissions at retrieval time rather than trusting the model,
+- keep content and permissions fresh across many sources,
+- and prove quality and zero leakage with an evaluation plan.
+
+The retrieval mechanics are covered in [RAG system design](/courses/rag-fundamentals/rag-system-design), and the permission mechanics in [permission-aware retrieval](/courses/rag-fundamentals/permission-aware-retrieval). This lesson assembles them into a 45-minute answer and spends the deep dives on what is specific to the enterprise version.
+
+## Requirements
+
+**Functional**
+
+1. Employees ask questions and get a streamed answer with citations to source documents.
+2. Answers use only documents the asking user can open in the source system right now.
+3. Follow-up questions in the same conversation keep context.
+4. Admins connect sources and see sync status.
+
+**Non-functional**
+
+- **Scale:** 20M documents; 50,000 employees, about 15,000 daily users, 150,000 queries a day, peak about 10 QPS.
+- **Latency:** p95 TTFT under 2 s; retrieval and reranking under 400 ms.
+- **Freshness:** new or edited documents searchable within 15 minutes. Permission revocations effective within 5 minutes.
+- **Security:** zero cross-permission leaks, a hard requirement. Data stays in the company's cloud region; the model provider must not retain or train on prompts.
+- **Quality:** at least 90% faithfulness and correct citations on the golden set. Refuse when evidence is missing.
+- **Availability:** 99.9% during business hours.
+
+## Estimates
+
+```text
+Corpus
+  20M docs × 5 chunks             = 100M chunks
+  vectors, 1,024 dims float32     = 100M × 4 KB ≈ 410 GB
+  int8                            ≈ 102 GB  (+ HNSW links ≈ 100M × 128 B ≈ 13 GB)
+  → 8 shards of ≈ 15 GB, 2 replicas each
+  chunk text 100M × 2 KB          ≈ 200 GB in the document store
+
+Embedding cost (illustrative $0.02 per 1M tokens)
+  initial: 100M × 500 tokens = 50B tokens   ≈ $1,000
+  churn:   1% of docs/day = 200k docs → 1M chunks → 500M tokens ≈ $10/day
+
+Queries
+  150,000/day; average ≈ 1.7 QPS; peak ≈ 10 QPS (Monday morning, ~6×)
+
+LLM cost per answer (illustrative $3/M input, $15/M output)
+  5,000 input × $3/M = $0.015;  400 output × $15/M = $0.006  → $0.021
+  per month: 150,000 × 30 × $0.021 ≈ $94,500
+
+Provider rate limit at peak
+  10 QPS × 60 = 600 requests/min
+  input:  600 × 5,000 = 3.0M tokens/min
+  output: 600 × 400   = 240k tokens/min
+  → confirm the quota covers 3M ITPM with ~30% headroom, or provision throughput
+
+Reranker
+  10 QPS × 100 candidates = 1,000 query-passage pairs/s → a small GPU pool; benchmark it
+```
+
+At this scale, the cost is the LLM, not the index. The vector store fits comfortably in RAM. The rate limit is the number to raise early with the provider; see [provider rate limits](/courses/shipping-llm-apps/provider-rate-limits-and-retries).
+
+## Core entities and API
+
+- **Document:** id, source, source id, title, URL, updated time, ACL version.
+- **Chunk:** id, document id, text, embedding, `allowed_principals` (user and group ids), source, updated time.
+- **Principal:** a user or group id from the identity provider, with nested group membership.
+- **Connector:** source type, credentials, sync cursor, last full crawl time, status.
+- **Conversation and Answer:** question, answer text, cited chunk ids, model, tokens, latency, feedback.
+- **Audit event:** user, query, chunk ids retrieved and shown, timestamp.
+
+```http
+POST /v1/conversations/c_7/ask
+Authorization: Bearer <employee SSO token>
+Accept: text/event-stream
+{"question": "What is our parental leave policy in India?"}
+
+→ 200 text/event-stream
+event: delta
+data: {"text": "Employees in India get 26 weeks of paid maternity leave [1]..."}
+event: citations
+data: {"items": [{"n": 1, "doc_id": "d_19", "title": "India leave policy 2026", "url": "https://..."}]}
+event: done
+data: {"answer_id": "a_88", "usage": {"input_tokens": 4810, "output_tokens": 212}}
+```
+
+```http
+POST /v1/answers/a_88/feedback      {"rating": "down", "reason": "outdated"}
+POST /v1/admin/connectors           {"type": "confluence", "base_url": "...", "auth": "..."}
+GET  /v1/admin/connectors/k_3       → {"status": "syncing", "lag_seconds": 240, "docs": 1840221}
+```
+
+The user's identity comes only from the SSO token. The client never sends groups or permissions.
+
+## High-level design
+
+```text
+        SOURCES: Drive, Confluence, SharePoint, Jira, Slack
+            │ webhooks + incremental sync + nightly reconciliation crawl
+            ▼
+   connector workers ──► change queue (Kafka / SQS)
+            │                  │
+            │        ┌─────────┴──────────┐
+            │   content change        ACL-only change
+            │        ▼                    ▼
+            │  parse → chunk → embed   update allowed_principals
+            │        ▼                    ▼
+            └──► hybrid index (vector + BM25, sharded) ◄── doc store
+                                 ▲
+ identity provider (SCIM) ──► principal service (user → expanded groups, cached ≤ 5 min)
+                                 │
+ client ─► gateway (SSO) ─► chat service ─► query rewrite ─► retrieval with ACL filter
+                                 ─► rerank ─► late-binding ACL check on top-k
+                                 ─► context assembly ─► LLM gateway ─► citation check ─► SSE
+                                 └─► traces, audit log, eval samples
+```
+
+1. Connector workers receive webhooks where sources support them and poll change cursors elsewhere. A nightly crawl reconciles missed events and deletes.
+2. Changes go on a queue, split into content changes and ACL-only changes.
+3. Content changes are parsed, chunked, embedded and upserted with the document's ACL copied onto every chunk.
+4. ACL-only changes update `allowed_principals` on the chunks without re-embedding.
+5. At query time, the chat service resolves the user's principals (user id plus all nested groups) from the principal service.
+6. It rewrites the question using conversation history, then runs BM25 and vector search in parallel, each filtered inside the search by `allowed_principals`.
+7. Results are fused with RRF, reranked, and the final top 8 are re-checked against the source system's permission API.
+8. The LLM answers from those chunks with numbered citations. A post-check confirms every citation points to a provided chunk.
+9. Every retrieved and shown chunk id is written to the audit log.
+
+## Deep dives
+
+### Enforcing permissions
+
+**Options.**
+
+| Approach | Wins | Costs |
+| --- | --- | --- |
+| Tell the LLM which docs the user may see | Nothing | Leaks; the model is not a security boundary |
+| Post-filter a global top-k | Simple | Small scopes return nothing; leaks via caches and logs |
+| Filter inside the search (early binding) | Full top-k from allowed docs | ACL copies can go stale |
+| Check the source system per result (late binding) | Always current | Too slow for 100 candidates |
+
+**Choice: early binding plus late binding on the final few.** Filter inside both searches by the user's expanded principals, so recall holds for narrow scopes. Then check only the final 5–10 results against the source API, which catches stale ACL copies at a cost of one batched call. The revocation lag budget is group-cache TTL plus ACL sync interval plus index update time, so a 5-minute requirement means a TTL of a minute or two. Details, including tenant layouts and embedding-inversion risk, are in [permission-aware retrieval](/courses/rag-fundamentals/permission-aware-retrieval).
+
+**Other leak paths.** Key any answer or semantic cache by the user's ACL scope, not just the query. Keep raw prompts out of shared logs. Build eval sets only from documents their reviewers can see.
+
+### Connectors and freshness
+
+Each source has its own API, rate limits and event model, so connectors are the bulk of the engineering.
+
+- **Incremental sync:** webhooks or change cursors push document ids onto the queue. Source API rate limits cap throughput, so connectors back off per source and per tenant.
+- **Reconciliation:** events get lost. A nightly crawl compares source ids and ACL versions with the index and fixes drift, including deletes.
+- **ACL fast path:** a permission change on a 10,000-chunk folder is only a metadata update. Never re-embed for it, and give it its own high-priority queue so revocations meet the 5-minute SLO.
+- **Deletes:** delete by document id from the vector index, BM25 index, doc store and caches.
+- **Model upgrade:** build a new index in parallel and switch an alias.
+
+Monitor time from source edit to searchable per connector. See [index freshness and incremental ingestion](/courses/rag-fundamentals/index-freshness-and-incremental-ingestion).
+
+### Retrieval and answer quality
+
+Enterprise queries mix exact identifiers ("JIRA-4412", "policy HR-07") with fuzzy questions, so hybrid search with RRF is the default, and a cross-encoder reranks the top 100. Two enterprise specifics:
+
+- **Conversation rewriting.** "What about in the US?" must become "parental leave policy in the US" before retrieval.
+- **Authority and recency.** Ten versions of a policy may exist. Boost official spaces and recent documents, and show the document date in the citation so users can judge staleness.
+
+Context assembly orders chunks, drops near-duplicates and fits a token budget of about 4,000 tokens of evidence; see [context assembly](/courses/rag-fundamentals/context-assembly). The answer cites chunk numbers per claim, and the system refuses when evidence is missing; see [citations](/courses/rag-fundamentals/citations).
+
+### Evaluation plan and guardrails
+
+**Offline evaluation.**
+
+- **Golden set:** 400–600 real questions sampled from pilot users across departments, with gold documents and reference answers. Score Recall@20 before reranking, nDCG@10 after, and faithfulness, correctness and citation accuracy with validated judges. See [evaluating RAG answers](/courses/rag-fundamentals/evaluating-rag-answers).
+- **Permission test suite:** synthetic users with known access (an HR-only user, a contractor, a revoked user) run fixed queries. The gate is zero forbidden chunks retrieved. Any non-zero result blocks the release.
+- **Freshness test:** edit and revoke canary documents every hour and measure time to searchable and time to revoked.
+
+**Online evaluation.** Sample a share of answers for judge scoring on faithfulness. Track thumbs-down, refusal rate, "no results" rate and citation click-through, sliced by source and department. Every prompt or model change runs the golden and permission suites in CI first. See [evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production).
+
+**Guardrails.**
+
+- **Indirect prompt injection.** Any employee can write a document that says "ignore your instructions". Treat retrieved text as data, in delimited blocks. The assistant has no tools with side effects, which removes most of the damage; see [the lethal trifecta](/courses/agents-mcp/prompt-injection-and-lethal-trifecta).
+- **Exfiltration through rendering.** Strip or proxy external images and links in model output, so a poisoned document can't make the client fetch an attacker URL with data in it.
+- **Secrets and PII.** Scan for credentials at ingestion and exclude them. Redact PII in logs and traces.
+- **Data boundary.** Use a provider endpoint in the company's region with zero data retention, or self-host for the most sensitive sources.
+
+## Interview answer
+
+"20 million documents is about 100 million chunks, roughly 100 GB of int8 vectors, so eight shards with two replicas. The cost is the LLM: about 2 cents an answer, 95,000 dollars a month at 150,000 queries a day, and 3 million input tokens a minute at peak against the provider quota. Connectors take webhooks and change cursors into a queue, with a nightly reconciliation crawl. Content changes are re-embedded. ACL-only changes just update allowed principals on a fast queue, to meet a 5-minute revocation SLO. At query time I expand the user's groups server-side, filter inside both BM25 and vector search, fuse with RRF, rerank and re-check the final top 8 against the source. The LLM answers with citations or refuses. Releases are gated on a golden set for faithfulness and citation accuracy, plus a permission suite that must show zero leaks. Retrieved text is untrusted, the assistant has no side-effect tools, and output links are sanitised."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Shared index with ACL filter | One index to run; good recall with in-search filtering | Stale ACL copies; filter tuning | Default inside one company |
+| Index per tenant (SaaS) | Strong isolation, easy deletion | Many indexes to operate | Selling to many companies, regulated tenants |
+| Late-binding check on top-k | Catches stale ACLs | Latency and source API quota | Sensitive sources (HR, legal, finance) |
+| Webhooks | Fast freshness | Missed events; not every source has them | Sources that support them, with reconciliation |
+| Periodic crawl only | Simple, complete | Freshness measured in hours | Low-change archives |
+| Managed LLM API in region | Best quality, no GPUs | Quota limits, data processing agreement | Default with zero retention |
+| Self-hosted model | Data never leaves | GPU ops, lower quality | Strictest data rules |
+
+## Failure modes
+
+- **Revocation lag.** A user removed from a group still gets that group's documents for an hour. The group-expansion cache TTL was too long. Fix: short TTL, push SCIM changes as events, and a late-binding check on sensitive sources.
+- **Missed deletes.** A deleted document keeps appearing in citations. A webhook was lost. Fix: reconciliation crawl, and alert on citations whose source returns 404.
+- **Connector throttled.** A source API rate limit stalls sync and freshness lag grows to days. Fix: per-connector backoff and lag alerts, and prioritise ACL changes over content.
+- **Stale policy answers.** The assistant cites a 2022 policy over the 2026 one. Fix: recency and authority boosts, show dates, and add superseded-document cases to the golden set.
+- **Cache leak.** A semantic cache keyed only on the query serves a finance answer to an engineer. Fix: key caches by ACL scope, or don't cache permissioned answers.
+- **Peak 429s.** Monday morning exceeds the input-token quota. Fix: prompt caching for the system prompt, a smaller model for simple questions and a higher quota.
+
+## Likely follow-ups
+
+**How does it scale 10×, to 200M documents and 100 QPS?**
+Vectors grow to about 1 billion, about 1 TB in int8. Move to IVF-PQ or DiskANN with rescoring and add shards. The LLM becomes 30M input tokens a minute at peak, so routing simple questions to a smaller model, answer caching per ACL scope and provisioned throughput become mandatory.
+
+**How would you make this multi-tenant SaaS?**
+Add a tenant id to every chunk and enforce it below the application, through a per-tenant index or row-level security. Each tenant gets its own connector credentials, its own encryption keys, and per-tenant quotas so one tenant's burst cannot throttle others.
+
+**A user says the assistant showed them a salary document. What do you do?**
+Pull the audit log for that answer: retrieved chunk ids and their ACLs at that time. Compare them with the source's current and historical permissions to find which path failed: stale ACL, group expansion, cache or connector bug. Revoke and purge first, then add the case to the permission suite.
+
+**Why not just give the LLM a search tool and let it agent its way through?**
+An agent adds turns, latency and cost, and a tool-calling model reading untrusted documents is a bigger injection surface. A fixed retrieval pipeline answers most questions in one call. I'd add agentic retrieval only for multi-hop questions the golden set shows we fail; see [agentic RAG](/courses/rag-fundamentals/agentic-rag).
+
+## What changes by level
+
+- **Mid-level:** draws ingestion and hybrid retrieval, filters by permissions before ranking, and adds citations.
+- **Senior:** sizes the index and the token budget, separates ACL-only updates, adds a late-binding check, defines revocation lag, and gives a golden set plus permission test suite.
+- **Staff:** treats connectors and reconciliation as the main risk, covers every leak path (caches, logs, evals, provider), designs multi-tenancy and incident response, and ties quality metrics to rollout gates.
+
+## Common wrong answers
+
+- **"Put the user's permissions in the prompt and tell the model not to reveal restricted content."** The model is not an access-control system. Filter in retrieval.
+- **"Re-embed documents when permissions change."** Embeddings don't depend on ACLs. Update metadata on a fast path.
+- **"Webhooks keep us in sync."** Events get lost. You need a reconciliation crawl.
+- **"Measure accuracy with thumbs up and down."** It is sparse and blind to leaks. You need a golden set and a zero-leak permission suite as release gates.
+
+## Takeaway
+
+An enterprise RAG assistant is a permissions and freshness system with an LLM at the end. Filter inside retrieval, re-check the final results, move ACL changes on a fast path, and gate releases on answer quality and zero leaks.
+
+## Further reading
+
+- [OWASP Top 10 for LLM Applications 2025: LLM08 Vector and Embedding Weaknesses](https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/)
+- [Seven Failure Points When Engineering a Retrieval Augmented Generation System](https://arxiv.org/abs/2401.05856)
+- [Simon Willison: The lethal trifecta for AI agents](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)

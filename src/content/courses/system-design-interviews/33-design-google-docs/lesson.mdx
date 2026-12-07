@@ -1,0 +1,219 @@
+import { SdOtConflictLab } from "@/components/widgets/SdOtConflictLab";
+
+## The prompt
+
+"Design Google Docs. Several people edit the same document at once and see each other's changes and cursors live. Nobody presses save, and every screen ends up with the same text."
+
+Storage is the easy part: a document is a few hundred kilobytes. The problem tests **concurrency**. Two people edit the same version of the same paragraph at the same instant, over networks with different delays. Can your system converge on one sensible result? It is usually a senior-level question, and the deep dive is operational transformation (OT) versus CRDTs.
+
+## Requirements
+
+**Functional**
+
+- Create, open, share and edit documents.
+- Real-time collaborative editing; concurrent edits never corrupt the text.
+- Presence: who is in the document and where their cursors are.
+- Version history, restore, and undo of your own changes.
+
+**Non-functional**
+
+- 100M daily active users; 1% editing at peak, so 1M concurrent editors.
+- Your own keystrokes appear instantly, even on a slow link.
+- Other people's edits appear within about 200–500 ms.
+- An acknowledged edit survives a server crash.
+- Most documents have a handful of editors; a few have thousands of viewers.
+
+## Estimates
+
+```text
+Ops/s          1M editors × 5 chars/s           = 5M ops/s
+Bandwidth      5M × 50 B per op                 ≈ 250 MB/s inbound
+Documents      100M users × 2 docs              = 200M docs
+Content        200M × 100 KB                    = 20 TB
+With history   ≈ 5× content                     ≈ 100 TB
+
+Client batching (send one op per 50–100 ms of typing) cuts message
+count several times. Load spreads over many documents with few
+editors each, so one server can own each active document.
+```
+
+The workload is millions of tiny writes. That rules out "save the whole document on every keystroke".
+
+## Core entities and API
+
+- **Document**: doc_id, owner_id, title, latest_version.
+- **Permission**: doc_id, user_id, role (owner, editor, commenter, viewer).
+- **Operation**: doc_id, version, client_id, seq, op, author_id. The append-only log is the source of truth.
+- **Snapshot**: doc_id, version, content. Written every N operations.
+- **Presence**: doc_id, user_id, cursor, selection. In memory only.
+
+An operation describes one edit:
+
+```json
+{ "type": "insert", "pos": 2, "text": "X", "baseVersion": 14, "clientId": "c-17", "seq": 9 }
+```
+
+`baseVersion` is the version the client was looking at. It makes conflict detection possible. `clientId` and `seq` let the server spot a retried operation.
+
+```http
+POST /v1/docs                       -> 201 { "doc_id": "d_1" }
+GET  /v1/docs/d_1                   -> 200 { "snapshot": "...", "version": 1042 }
+GET  /v1/docs/d_1/history           -> 200 [ { "version": 1000, "at": "..." } ]
+POST /v1/docs/d_1/share             { "user_id": "u_9", "role": "editor" }
+
+GET  wss://collab.example.com/docs/d_1   (WebSocket upgrade)
+client -> server   { op, baseVersion, clientId, seq }
+server -> client   { ack, seq, version }          # your op became version N
+server -> client   { op, version, author }        # someone else's op
+both directions    { presence: { cursor, selection } }
+```
+
+Editing uses a WebSocket because the server must push other people's edits continuously (see [real-time delivery](/courses/system-design-interviews/real-time-delivery)).
+
+## High-level design
+
+```text
+Browser (editor + client OT + pending queue)
+   │ WebSocket
+   ▼
+WebSocket gateway ─► Router: docId → owning collaboration server
+                              │
+                              ▼
+               Collaboration server (one owner per active doc)
+               • sequencer: arrival order = version order
+               • OT engine: transform, apply, bump version
+               • broadcast to all editors of the doc
+                 │                  │                 │
+                 ▼                  ▼                 ▼
+           Redis (hot ops,    Kafka op log       Presence
+           current version)  (partition=docId)   (memory, TTL)
+                                    │
+                    ┌───────────────┼───────────────┐
+                    ▼               ▼               ▼
+             Persistence writer  Warm standby   Search/history
+             (ops + snapshots)   (follows log)  indexers
+```
+
+1. The client applies each keystroke locally at once and queues it as pending.
+2. The gateway authenticates the user and checks their permission when the socket opens.
+3. The router sends every editor of a document to the **same** collaboration server, using consistent hashing or a lookup in a coordination service.
+4. That server transforms the incoming op past any concurrent ops, applies it, bumps the version and appends it to Kafka.
+5. Once the op is durable, the server acks the sender and broadcasts the op to the other editors.
+6. Consumers persist ops and snapshots to a store partitioned by doc_id, feed a standby, and update search.
+
+## Deep dives
+
+### Why naive merging breaks, and operational transformation
+
+Start with `abcde` at version 0. Alice inserts `X` at position 2. Bob, at the same moment, deletes position 3 (the `d`). If each side applies the other's op as received:
+
+```text
+Alice: abXcde, then "delete 3" removes c   -> abXde
+Bob:   abce,   then "insert X at 2"        -> abXce
+```
+
+The screens differ forever, and Alice's copy deleted the wrong letter. Locking paragraphs makes editors wait. Last-writer-wins on the document throws away work.
+
+**OT** rewrites a late op so it means the same thing on the changed document. The server keeps the current version n and the op log. An op based on version k is transformed past ops k+1 to n, then applied.
+
+```text
+handle(op):
+    if seen(op.clientId, op.seq): re-send ack; return        # a retry
+    for L in log[op.baseVersion+1 .. current]:
+        op = transform(op, L)
+    apply(op); current += 1; log.append(op)
+    persist, then ack sender; broadcast to others
+```
+
+The rule for plain text: **an edit before your position shifts you (right for inserts, left for deletes); an edit after it does not.** Two deletes of the same character turn the second into a no-op. An insert inside a range someone deleted snaps to the start of that range. Two inserts at the same spot need a deterministic tie-break, such as server order or lower client ID. Every participant must apply the same rule.
+
+<SdOtConflictLab />
+
+The lab above walks through seven conflict cases, from insert-versus-insert at the same spot to an insert inside a deleted range. Pick a case and choose whether A or B reaches the server first. Turn OT off to watch the two copies drift apart, then on to see them converge.
+
+### The client side and cursors
+
+Clients apply edits optimistically, so typing never waits for the network. Each client keeps **one op in flight**. Keystrokes typed meanwhile are buffered and sent after the ack. Incoming remote ops are transformed past the client's own unacked ops before they are applied. This client-server style of OT comes from the Jupiter system and is far simpler than peer-to-peer OT.
+
+Cursors are positions, so they get the same transform. An insert of length L before your cursor moves it right by L. A delete that contains your cursor moves it to the start of the deleted range. Presence is ephemeral and lossy: throttled to one update per 50–100 ms, no acks, no log, and removed on heartbeat timeout.
+
+### OT or CRDT
+
+A **CRDT** gives every character a permanent unique ID, such as client ID plus counter. Inserts say "after character c17:42", so ops commute and can be applied in any order on any replica. Deleted characters stay as hidden tombstones.
+
+| | OT | CRDT |
+|---|---|---|
+| Central ordering server | Practically required | Not needed |
+| Metadata per character | None | ID per character plus tombstones |
+| Complexity lives in | Transform functions | Data structure |
+| Offline and peer-to-peer | Weak; long backlogs are slow | Natural fit |
+| Examples | Google Docs | Yjs, Automerge, local-first apps |
+
+Choice: OT with a single sequencer per document, because a hosted editor already has a server per document. Pick a CRDT when long offline editing or peer-to-peer sync is a core requirement.
+
+### Ownership, durability and failover
+
+The collaboration server is a single sequencer per document. Two servers must never sequence the same document, or you get two version histories. Ownership is a **lease with a fencing token**, held in etcd or ZooKeeper (see [leader election and locks](/courses/system-design-interviews/leader-election-and-distributed-locks)).
+
+- **Ack after durability.** Write the op to replicated Kafka before acking, or a crash loses an edit the user thinks is saved.
+- **Snapshots.** Every 100–1,000 ops, write the full text. Loading means latest snapshot plus the tail of the log.
+- **Failover.** Sockets drop and clients reconnect. The router picks a new owner, which loads the snapshot and replays the Kafka tail. Clients resend pending ops with their original client ID and seq. Logged ones are re-acked, the rest are transformed. A warm standby that already follows the log takes over in seconds.
+
+## Interview answer
+
+"Clients send small operations with a base version over a WebSocket, never whole documents. Each active document is owned by one collaboration server, found by consistent hashing and protected by a fenced lease. That server is the sequencer. It transforms each late op past concurrent ones with OT, applies it, appends it to Kafka, acks after it is durable and broadcasts it. Clients apply edits optimistically with one op in flight and transform incoming ops past their pending ones. Cursors use the same transforms; presence is ephemeral. Snapshots every few hundred ops keep loading fast. I chose OT because there is always a server; I would switch to CRDTs for offline-first or peer-to-peer."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Lock document or paragraph | Simple, no conflicts | Editors wait; not real time | Forms, low concurrency |
+| Last writer wins | Trivial | Silently loses work | Never for shared text |
+| OT with central sequencer | Convergence, small ops, no per-char metadata | Single owner per doc; failover work | Hosted editors |
+| CRDT | Any order, offline, peer-to-peer | ID per character, tombstones, more memory | Local-first and offline apps |
+| Ack after durable write | No lost edits | Adds a few ms per op | Always for edits |
+
+## Failure modes
+
+- **Two owners for one document (split brain).** Symptom: users see different text that never converges. Fix: leases with fencing tokens; the store rejects writes with stale tokens.
+- **Acking before persistence.** Symptom: after a crash, users lose recent edits they saw as saved. Fix: ack only after the Kafka write is replicated.
+- **Retry applied twice.** Symptom: duplicated characters after reconnects. Fix: dedup on (client_id, seq).
+- **Popular document overload.** Symptom: one server melts when 10,000 people open a company-wide doc. Fix: separate viewers onto read-only broadcast fan-out servers.
+- **Slow open of old docs.** Symptom: opening a doc replays thousands of ops. Fix: snapshot more often and compact old ops.
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+Load is spread across documents, so you add collaboration servers and rebalance with consistent hashing. Kafka partitions by doc_id and scales the same way. The real limit is one very hot document, which you handle by splitting viewers from editors and batching ops.
+
+**How does undo work with other people editing?**
+Undo reverts your own last change, not the latest change overall. The client computes the inverse op, transforms it past everything since, and sends it as a new op. History is never rewritten.
+
+**How do you support offline editing?**
+The client queues ops and replays them on reconnect. Short offline sessions work with OT. Long ones create big transform backlogs, which is where CRDTs win.
+
+**How is version history stored?**
+Named versions point at a snapshot or version number. Restore writes a new op that sets the old text, so the log stays append-only.
+
+## What changes by level
+
+- **Mid-level:** operations over WebSocket, a server that orders them, snapshots plus a log.
+- **Senior:** OT transform rules, client one-in-flight logic, ack after durability, and OT versus CRDT with a reasoned choice.
+- **Staff:** single-sequencer ownership with fencing, failover replay, hot documents, and rich-text operations such as formatting and comments anchored to text.
+
+## Common wrong answers
+
+- "Send the whole document on every change and diff it." Too much data at millions of ops per second, and diffs are ambiguous. Correct: send operations.
+- "Order edits by client timestamps." Clocks drift across machines. Correct: the owning server's arrival order is the order.
+- "Use a distributed lock per paragraph." Editors block each other. Correct: OT or CRDT so nobody waits.
+- "CRDTs are strictly better." They cost per-character metadata and tombstones. Correct: choose by offline and peer-to-peer needs.
+
+## Takeaway
+
+Collaborative editing is a concurrency problem: send small operations, give each document one sequencer, and transform late operations so every copy converges with each author's intent preserved.
+
+## Further reading
+
+- [Google Drive blog: What's different about the new Google Docs, conflict resolution](https://drive.googleblog.com/2010/09/whats-different-about-new-google-docs_22.html)
+- [Figma: How Figma's multiplayer technology works](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/)
+- [Yjs documentation](https://docs.yjs.dev/)

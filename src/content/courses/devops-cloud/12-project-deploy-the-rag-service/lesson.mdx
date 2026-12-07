@@ -1,0 +1,190 @@
+A take-home that runs on `localhost` shows you can code. The same service live on AWS, built from Terraform and deployed by a pipeline with no stored keys, shows you can ship. This project deploys the service from [Capstone: RAG take-home](/courses/shipping-llm-apps/capstone-rag-take-home). It leaves you with a URL, a repo, and a decision log you can defend.
+
+## The brief
+
+> "Take the RAG service you built and put it on AWS the way you would at work. Infrastructure in Terraform with remote state. Deploys from GitHub Actions on merge to main, with no long-lived AWS keys anywhere. The database is managed Postgres with pgvector. Secrets come from a secrets manager. Logs and a basic alarm are in CloudWatch. Tell us what it costs per month and show that you can tear it all down."
+
+Budget: one or two weekends. What it tests: whether you can connect the pieces from this course (containers, IAM, networking, CI/CD, Terraform, observability) into one working system, and explain each choice and its cost.
+
+**Runtime choice, as of December 2026.** AWS App Runner stopped accepting new customers on 2026-04-30. Existing customers can keep using it, but it gets no new features. So this project uses **ECS on Fargate behind an Application Load Balancer**, which you define yourself in Terraform. AWS's suggested App Runner replacement is ECS Express Mode (announced November 2025). It creates a similar Fargate service, ALB and autoscaling for you. It's worth naming in the interview, but writing the pieces yourself is what this project is for.
+
+## Requirements
+
+Functional:
+
+- The capstone's endpoints (`POST /documents`, `POST /query`, `GET /healthz`) are reachable over HTTPS on the ALB DNS name, or a custom domain if you have one.
+- A merge to `main` builds the image, runs tests and the eval gate, pushes to ECR with the git SHA as the tag, runs migrations, and rolls out the new task definition.
+- A failed deploy rolls back on its own.
+
+Non-functional:
+
+- **No static AWS keys.** GitHub Actions assumes an IAM role through OIDC, scoped to your repo's `main` branch.
+- **Secrets** (the LLM API key and the DB password) live in AWS Secrets Manager and reach the container as environment variables through the task definition. They never appear in Terraform variables, the image or Git.
+- **The database is private.** RDS sits in private subnets, and its security group allows port 5432 only from the app's security group.
+- **Infrastructure is in Terraform** with S3 remote state and `use_lockfile = true`. `terraform destroy` removes everything except the state bucket.
+- **Observability:** JSON logs in CloudWatch with 14-day retention, plus an alarm on ALB target 5xx and p95 target response time.
+- **Cost** is under about $100 a month while running, with an AWS Budget alert. Teardown is documented.
+
+Stack: Python 3.12, FastAPI, Uvicorn, psycopg 3, `pgvector`, Docker, Terraform 1.11+ with the `hashicorp/aws` provider 6.x, `aws-actions/configure-aws-credentials` (v6 as of December 2026), and `aws-actions/amazon-ecr-login`. Use RDS for PostgreSQL 17 (pgvector is a supported extension), ECR, ECS Fargate, ALB, Secrets Manager and CloudWatch.
+
+## Suggested architecture
+
+```text
+GitHub Actions ──OIDC──▶ IAM role (deploy)
+   │ build, test, eval gate
+   ├──▶ ECR  (rag-api:<git-sha>, immutable tags)
+   └──▶ ECS: run-task (migrate) → update-service (new task def)
+
+Internet ──HTTPS──▶ ALB (public subnets, 2 AZs)
+                     │ target group, health check /healthz
+                     ▼
+              ECS service on Fargate, 2 tasks (public subnets, SG: only from ALB)
+                     │  secrets injected at start from Secrets Manager
+                     │  logs ──▶ CloudWatch Logs
+                     ├──▶ RDS PostgreSQL 17 + pgvector (private subnets, SG: 5432 from app)
+                     └──▶ LLM / embeddings API (outbound HTTPS via public IP)
+```
+
+Terraform layout:
+
+```text
+infra/
+  bootstrap/        # S3 state bucket (versioned, encrypted); applied once, local state
+  modules/
+    network/        # VPC, 2 public + 2 private subnets (terraform-aws-modules/vpc)
+    data/           # RDS, subnet group, SG, parameter group
+    app/            # ECR, ECS cluster/service/task def, ALB, SGs, log group, alarms
+    ci/             # GitHub OIDC provider + deploy role
+  envs/prod/        # backend "s3" { use_lockfile = true }, module calls, variables
+```
+
+The key Terraform fragments:
+
+```hcl
+resource "aws_db_instance" "main" {
+  engine                      = "postgres"
+  engine_version              = "17"
+  instance_class              = "db.t4g.micro"
+  allocated_storage           = 20
+  storage_encrypted           = true
+  manage_master_user_password = true      # RDS stores the password in Secrets Manager
+  db_subnet_group_name        = aws_db_subnet_group.db.name
+  vpc_security_group_ids      = [aws_security_group.db.id]
+  publicly_accessible         = false
+  skip_final_snapshot         = true      # project only; false in real prod
+}
+
+resource "aws_iam_role" "deploy" {
+  name = "gha-rag-deploy"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:you/rag-service:ref:refs/heads/main"
+        }
+      }
+    }]
+  })
+}
+```
+
+In the task definition, secrets use `valueFrom`, never `value`:
+
+```json
+"secrets": [
+  { "name": "LLM_API_KEY", "valueFrom": "arn:aws:secretsmanager:...:secret:rag/llm-api-key" },
+  { "name": "DB_PASSWORD", "valueFrom": "arn:aws:secretsmanager:...:secret:rds!db-...:password::" }
+]
+```
+
+### Cost estimate
+
+US East (N. Virginia) on-demand list prices, checked December 2026. Prices in ap-south-1 (Mumbai) differ slightly, so run your region through the AWS Pricing Calculator. LLM API usage is extra.
+
+```text
+Fargate, 2 tasks × (0.5 vCPU, 1 GB) × 730 h
+  0.5 × $0.04048 + 1 × $0.004446 = $0.0247/task-hour  →  ≈ $36
+ALB: $0.0225/h × 730 + ~1 LCU                         →  ≈ $22
+Public IPv4: 2 (ALB) + 2 (tasks) × $0.005/h × 730     →  ≈ $15
+RDS db.t4g.micro single-AZ ~$0.016/h + 20 GB gp3      →  ≈ $14
+Secrets Manager: 2 × $0.40                            →  ≈ $1
+ECR storage, CloudWatch Logs (light traffic)          →  ≈ $2–5
+                                                         ≈ $90/month, about $3/day
+```
+
+The design avoids a NAT gateway on purpose. Tasks sit in public subnets with public IPs, and the security group only admits traffic from the ALB. A NAT gateway would add about $33 a month before data charges. Running one task instead of two saves about $22.
+
+## Build steps
+
+Each step ends with a check.
+
+1. **Prepare the app.** Confirm the capstone reads all config from env vars, logs JSON to stdout, serves `/healthz` and handles SIGTERM. Add a separate `migrate` entrypoint that runs your SQL migrations, including `CREATE EXTENSION IF NOT EXISTS vector`. Check: `docker run` with env vars against local Postgres passes `/healthz`.
+2. **Production image.** Multi-stage Dockerfile on `python:3.12-slim`, uv-installed deps, non-root user, `uvicorn` on port 8000. Check: the image is a few hundred MB, and `docker run --user` shows a non-root UID.
+3. **Bootstrap state.** Apply `infra/bootstrap` to create a versioned, encrypted S3 bucket. Point `envs/prod` at it with `use_lockfile = true`, then run `terraform init`. Check: two `plan` runs at once show a lock error for the second.
+4. **Cost guardrail first.** Add an `aws_budgets_budget` with an email alert at $50 and $100. Check: the budget shows in the Billing console.
+5. **Network.** VPC with two public and two private subnets across two AZs, and no NAT gateway. Check: `terraform plan` shows no `aws_nat_gateway`.
+6. **Database.** RDS PostgreSQL 17 in private subnets, with `manage_master_user_password`, encryption on and a security group allowing 5432 only from the app's security group. Check: the instance shows `publicly_accessible = false`, and its master secret appears in Secrets Manager.
+7. **Registry and secrets.** ECR repo with immutable tags, scan on push and a lifecycle rule that keeps the last 20 images. A Secrets Manager secret for the LLM key, with its value set from the CLI, not from Terraform. Check: `docker push` of a SHA tag works, and pushing the same tag twice fails.
+8. **ECS service.** Cluster, task definition (0.5 vCPU, 1 GB, `secrets` from Secrets Manager, `awslogs` driver), an execution role allowed to pull from ECR and read those two secrets, and a task role with only what the app calls. Service of 2 tasks with the deployment circuit breaker and rollback on, behind an ALB target group with health check `/healthz`. Check: both targets healthy, and `/query` answers through the ALB URL.
+9. **Migrations as a one-off task.** Run the same image with the `migrate` command using `aws ecs run-task` in the app subnets. Check: the task exits 0, and the `chunks` table has its HNSW index.
+10. **Ingest.** Load the help-center articles through `POST /documents` from a small script. Check: the chunk count matches your local run, and your eval set gives the same recall@5 against the deployed URL.
+11. **CI/CD with OIDC.** In Terraform, create the GitHub OIDC provider and the deploy role trusted only for `repo:<you>/<repo>:ref:refs/heads/main`. Give it ECR push, `ecs:RegisterTaskDefinition`, `ecs:UpdateService`, `ecs:RunTask`, `ecs:DescribeServices` and `iam:PassRole` on the two task roles only. The workflow sets `permissions: id-token: write`, runs tests and the eval gate, builds, pushes `:${{ github.sha }}`, runs migrations, then deploys with `aws-actions/amazon-ecs-deploy-task-definition` and `wait-for-service-stability: true`. Check: no `AWS_ACCESS_KEY_ID` in repo secrets, and a merge deploys on its own.
+12. **Observability.** Log group with 14-day retention. CloudWatch alarms on ALB `HTTPCode_Target_5XX_Count` and p95 `TargetResponseTime`, sending to an SNS email topic. Log tokens, latency and prompt version per request. Check: a deliberate 500 storm fires the alarm email.
+13. **Prove rollback.** Merge a commit whose `/healthz` returns 500. Check: the circuit breaker fails the deployment and the service returns to the previous task definition, with no downtime for the ALB URL.
+14. **Teardown.** Set `force_delete = true` on ECR and `recovery_window_in_days = 0` on the secret Terraform manages, then run `terraform destroy` in `envs/prod`. Delete the state bucket last if you're done for good. Check: the next day, Cost Explorer shows charges trending to zero, and the console lists no RDS instance, load balancer or Elastic IP.
+
+## Decision log to write
+
+One entry per decision: context, options, choice, why, and what would change your mind.
+
+- **Runtime.** ECS Fargate vs App Runner (closed to new customers since April 2026) vs ECS Express Mode vs EKS vs Lambda. Fargate: containers with no servers, long streaming responses fit, and the Lambda 15-minute limit and EKS control-plane cost don't apply.
+- **No NAT gateway.** Tasks in public subnets with locked-down security groups, versus private subnets plus a NAT (about $33 a month more). Revisit when compliance requires no public IPs on tasks, or when you add VPC endpoints for ECR, Logs and Secrets Manager.
+- **Database.** RDS PostgreSQL with pgvector vs Aurora Serverless v2 vs a dedicated vector DB. One small instance is cheapest at this size, and pgvector keeps the capstone's schema. Single-AZ is a stated risk. Multi-AZ doubles the instance cost.
+- **Secrets.** RDS-managed master secret plus one app secret in Secrets Manager, injected by ECS. Why not SSM Parameter Store (cheaper, fewer features), and why secrets never go through Terraform variables.
+- **Deploy identity.** OIDC role scoped by the `sub` claim to `main`, versus access keys stored in GitHub.
+- **Migrations.** A one-off ECS task before the rollout, with expand/contract changes so the old and new versions both work against the same schema.
+- **Rollback.** ECS deployment circuit breaker plus immutable SHA tags, versus blue/green with CodeDeploy.
+
+## How to defend it
+
+Open with a 2-minute tour: the diagram, the monthly cost, and the one thing you'd change first for real production. Then expect:
+
+- **"Why not Lambda?"** The invocation time limit (30 minutes since November 2026), concurrency limits, cold starts, and awkward streaming of long LLM responses. Fargate keeps the container unchanged.
+- **"Your tasks have public IPs. Isn't that insecure?"** Inbound is only allowed from the ALB security group, so the public IP is only used for outbound calls. The production upgrade is private subnets with a NAT or VPC endpoints. You chose not to spend $33 a month on a demo, and the log says so.
+- **"How does GitHub get into AWS?"** GitHub issues a signed OIDC token per job. AWS STS checks the audience and the `sub` claim against the role's trust policy, then returns credentials that last about an hour. Nothing long-lived exists to leak.
+- **"Walk me through a bad deploy."** The eval gate blocks quality regressions before build. Health checks plus the circuit breaker catch a crashing release and roll back. CloudWatch alarms catch a release that is up but returning 5xx.
+- **"What breaks at 10× traffic?"** Add ECS service autoscaling on CPU or ALB request count per target. The DB connection count is the first limit, so add pooling (RDS Proxy or PgBouncer) and a bigger instance class. LLM provider rate limits come next (see [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries)).
+- **"What would you add for real production?"** Multi-AZ RDS, private subnets with VPC endpoints, WAF on the ALB, OTel traces, SLO burn-rate alerts (see [Observability, SLOs and incidents](/courses/devops-cloud/observability-slos-and-incidents)), and a staging environment.
+
+## Rubric
+
+| Criterion | Weak | Strong |
+| --- | --- | --- |
+| Infrastructure as code | Console clicks, or Terraform with local state | Every resource in Terraform, remote locked state, pinned providers, modules by layer |
+| Credentials | Access keys in GitHub secrets | OIDC role scoped to the repo and branch, least-privilege policies, `iam:PassRole` limited |
+| Secrets | Env values in the task definition or tfvars | Secrets Manager with `valueFrom`, RDS-managed master password, nothing in Git or state |
+| Network | RDS publicly accessible | RDS in private subnets, security group chained from app to DB, NAT trade-off written down |
+| Pipeline | Manual `docker push` and console deploys | Tests and eval gate, SHA tags, migrations task, waits for stability, automatic rollback shown |
+| Observability | Logs only, no retention set | JSON logs with retention, 5xx and latency alarms tested, per-request token and latency fields |
+| Cost | "It's probably cheap" | Line-item estimate, budget alert, teardown performed and verified |
+| Defense | Lists services | Explains each choice, its cost and its production upgrade |
+
+## Stretch goals
+
+- HTTPS on a custom domain with Route 53 and an ACM certificate, with HTTP redirected to HTTPS.
+- ARM64 (Graviton) Fargate tasks, about 20% cheaper per vCPU-hour, built on an ARM runner.
+- Private subnets with VPC interface endpoints for ECR, CloudWatch Logs and Secrets Manager, plus an S3 gateway endpoint. Compare the cost with a NAT gateway.
+- Async ingestion with S3 presigned uploads, an SQS queue, a dead-letter queue and a worker service (see [AWS storage, data and messaging](/courses/devops-cloud/aws-storage-data-and-messaging)).
+- Swap the LLM provider for Amazon Bedrock with the task role and a VPC endpoint, so model traffic never leaves AWS (see [Managed LLM platforms](/courses/devops-cloud/managed-llm-platforms)).
+- A staging environment from the same modules, with a manual approval before prod.
+
+## Further reading
+
+- [GitHub Docs: Configuring OpenID Connect in Amazon Web Services](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
+- [Amazon ECS: Pass Secrets Manager secrets through environment variables](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html)
+- [AWS App Runner availability change](https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html)

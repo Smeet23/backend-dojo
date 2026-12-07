@@ -1,0 +1,177 @@
+import { HldStampedeSim } from "@/components/widgets/HldStampedeSim";
+
+## The key that took down the database
+
+A product page for a phone launch is read 5,000 times per second, all from Redis. Its 60-second TTL expires. The database query behind it takes 200 ms, so about 1,000 requests miss in that window and all run the same query. The database slows, the window widens, clients retry, and a cache built to protect the database is now the reason it is down. The interviewer asks how you would design the cache so this cannot happen.
+
+## What it means
+
+A cache is a fast **copy** of data whose source of truth lives elsewhere. At scale, caching is less about "add Redis" and more about four questions:
+
+1. **Where** does each copy live: browser, CDN edge, in-process memory, a distributed cache such as Redis, or the database's own buffer pool?
+2. **How** does data get in and stay in step: cache-aside, read-through, write-through, write-back or write-around?
+3. **When** does a copy stop being trusted: TTLs, explicit invalidation, events from the database log?
+4. **What happens under stress**: stampedes, hot keys, misses for keys that do not exist, and losing a cache node.
+
+The basics (what a cache is, LRU, Redis data types) are in the backend [Caching](/courses/backend/caching) lesson. This lesson is the distributed, interview-depth version.
+
+## Example
+
+A read-heavy catalog service: 20,000 reads per second, a 98% hit rate, four Redis shards.
+
+```text
+database reads   = 20,000 × (1 − 0.98)          = 400 rps
+one shard dies   = 25% of keys become misses
+                 = 20,000 × 0.25 + 15,000 × 0.02 = 5,300 rps   (13× normal)
+hit rate 98 → 95 = 400 → 1,000 rps               (2.5× the DB load for a 3-point drop)
+```
+
+The database is sized for the *miss* path, so the hit rate and the loss of one node are the numbers that matter. A safe read path with stampede protection:
+
+```python
+def get_product(pid):
+    key = f"product:{pid}"
+    val = redis.get(key)
+    if val is not None:
+        return decode(val)                      # includes a soft expiry
+    if redis.set(f"lock:{key}", token, nx=True, px=2000):
+        row = db.fetch_product(pid)             # only one caller rebuilds
+        ttl = 300 + random.randint(-30, 30)     # jittered TTL
+        redis.set(key, encode(row), ex=ttl)
+        return row
+    time.sleep(0.05)                            # others wait briefly, then retry the cache
+    return get_product(pid)
+```
+
+The widget simulates both sides of that story. In "hot key" mode, 400 requests arrive while one 200 ms load runs on four app servers. Compare the database queries with no protection, with per-process single-flight (one per server) and with a distributed lock (one in total). In "many keys" mode, 1,000 keys written together expire in the same minute unless you turn on TTL jitter.
+
+<HldStampedeSim />
+
+## Interview answer
+
+"I default to cache-aside with a TTL on every key: read the cache, on a miss load from the database and populate. On writes I update the database first, then delete the key, because delete is idempotent and set can race. For writes from other services, I drive invalidation from the database change log with CDC, so a missed delete gets replayed. Under load I protect the database from stampedes with request coalescing or a short lock per key, stale-while-revalidate for hot keys, and jittered TTLs. Hot keys get a tiny in-process cache or split copies. Missing keys get negative caching or a Bloom filter. I shard with consistent hashing or hash slots, replicate each shard, and size the database for the miss rate when one cache node is gone. Static and public responses go to a CDN with `Cache-Control`."
+
+## Under the hood
+
+**Layers.** Each layer absorbs most of the traffic that reaches it:
+
+```text
+browser cache → CDN edge → L1 in-process (1–5 s TTL) → L2 Redis (minutes) → database
+```
+
+An in-process cache costs no network hop but is per server, so ten servers hold ten copies that drift. A distributed cache is shared, grows by adding nodes and survives deploys.
+
+**Patterns.**
+
+| Pattern | Read miss | Write | Risk |
+| --- | --- | --- | --- |
+| Cache-aside | App loads DB, fills cache | App writes DB, deletes key | Stale until delete or TTL |
+| Read-through | Cache library loads DB | Pairs with a write pattern | Coupling to the data source |
+| Write-through | Usually a hit | Cache and DB synchronously | Slower writes, caches cold data |
+| Write-back | Usually a hit | Cache now, DB later in batches | Loses acknowledged writes if a cache node dies |
+| Write-around | Fills on later read | DB only | First read after a write misses |
+
+Write-back suits view counters, likes and metrics. Never use it for money.
+
+**Invalidation: delete beats set.** Two writers race:
+
+```text
+t1 A: UPDATE price = 10        t3 B: SET cache = 12
+t2 B: UPDATE price = 12        t4 A: SET cache = 10   ← cache wrong until TTL
+```
+
+If both had deleted the key, the next reader would load 12. Order matters too. Update the database, *then* delete. Deleting first lets a reader refill the old row in between. A rare race remains: a slow reader loads the old row and writes it after the delete. Bound it with TTLs, a delayed second delete, or versioned writes that refuse to overwrite newer data. Facebook's memcache paper solves the same race with **leases**: the cache hands one loader a token and rejects stale sets.
+
+**Stampede defences.**
+
+- **Request coalescing (single flight):** one in-flight load per key per process, others wait for its result.
+- **Distributed lock:** `SET lock:key token NX PX 2000`, one loader across all servers.
+- **Stale-while-revalidate:** keep a soft expiry inside the value. Past it, serve the old value and refresh in the background.
+- **Probabilistic early refresh (XFetch):** each reader refreshes early with a probability that rises near expiry and with recompute cost:
+
+```text
+refresh if  now − delta × beta × ln(rand())  ≥  expiry
+delta = time to recompute, beta ≈ 1, rand() uniform in (0, 1]
+```
+
+- **TTL jitter:** 300 s ± 10% so keys written together do not expire together.
+- **Pre-warming** before known events, such as a sale at 10:00.
+
+**Hot keys.** Consistent hashing spreads *keys*, not *traffic*. A celebrity profile at 200,000 reads per second lands on one shard. Fixes: an L1 in-process cache with a 1-second TTL (one network read per app server per second), split copies `profile:celeb#0` to `#9` read at random, or reads from replicas. Detect them with `redis-cli --hotkeys` or proxy metrics.
+
+**Penetration.** Lookups for ids that do not exist always miss. Cache a "not found" marker with a short TTL, or put a Bloom filter of valid ids in front.
+
+**Distribution.** Never use `hash(key) % N`: going from 4 to 5 nodes remaps about 80% of keys, a near-total flush. Use consistent hashing or Redis Cluster's 16,384 hash slots (`CRC16(key) mod 16384`). Hash tags such as `{user:42}:cart` keep related keys on one slot. Replicas are asynchronous, so a failover can lose recent writes. That is fine for cache-aside and dangerous for write-back.
+
+**Eviction vs TTL.** TTL removes data that may be *wrong*. Eviction removes data because there is *no room*. Set both: a TTL per key and `maxmemory-policy allkeys-lru` or `allkeys-lfu`. `noeviction` makes writes fail when memory is full, which is right for a primary store and wrong for a cache.
+
+**CDN.** A CDN is a distributed reverse-proxy cache. Control it with headers:
+
+```http
+Cache-Control: public, max-age=60, s-maxage=300, stale-while-revalidate=30
+```
+
+`s-maxage` applies to shared caches only. Version static assets in the file name (`app.3f9c.js`) and cache them for a year. For dynamic pages, use short TTLs plus purge APIs. Keep the cache key small (path plus the few headers that change the response), or the hit rate collapses.
+
+**LLM angle.** Exact-match response caches work for repeated prompts. Semantic caches match by embedding similarity and risk wrong answers. Provider prompt caching reuses the KV cache of an identical prefix. All three follow the same rules: define the key, bound staleness and measure the hit rate.
+
+## Numbers to know
+
+- **Latency:** in-process lookup well under a microsecond. Redis `GET` about 0.2–1 ms including the network hop. An indexed database read is typically a few ms.
+- **Database load = reads × (1 − hit rate).** A drop from 99% to 95% hit rate is 5× the database reads.
+- **Node loss:** with N equal shards and no replicas, losing one turns about 1/N of all reads into misses.
+- **Stampede size ≈ request rate × rebuild time.** 5,000 rps × 0.2 s = 1,000 duplicate queries.
+- **Mod-N remap:** N → N+1 nodes moves about N/(N+1) of keys. Consistent hashing moves about 1/(N+1).
+- **Redis Cluster:** 16,384 hash slots.
+- **TTL jitter:** ±10% is a common starting point.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Cache-aside + delete on write | Simple, cache is optional, no data loss | First read misses, brief staleness | The default for read-heavy data |
+| Write-through | Read-after-write hits | Slower writes, caches data nobody reads | Data read right after it is written |
+| Write-back | Very fast writes, coalesces updates | Data loss on cache crash, DB lags | Counters, likes, metrics |
+| Short TTL only | Self-healing, no invalidation code | Bounded staleness, more misses | Data that tolerates seconds to minutes of lag |
+| CDC-driven invalidation | Catches every writer, replayable | Pipeline to run (Debezium, Kafka) | Many services write the same tables |
+| L1 in-process cache | No network hop, absorbs hot keys | Per-server copies drift | The hottest keys, with TTLs of seconds |
+
+## Failure modes
+
+- **Stampede on a hot key.** Symptom: database CPU and query count spike at a regular interval, matching the TTL. Fix: coalescing or a lock, stale-while-revalidate, early refresh.
+- **Synchronised expiry.** A warm-up job writes 1 million keys with the same TTL, and an hour later the database falls over. Fix: TTL jitter, staggered warming.
+- **Hot shard.** One Redis node at 100% CPU while others idle. Fix: find the key, add an L1 cache or split it.
+- **Stale data that never heals.** The delete after a write failed and the key has no TTL. Fix: a TTL on every key, retries, CDC or outbox-driven invalidation.
+- **Cold start after a flush or deploy.** A changed key format (`v2:product:42`) empties the cache in effect. Fix: warm before switching, shift traffic gradually, rate-limit the miss path.
+- **Penetration attack.** A bot iterates random ids and every request hits the database. Fix: negative caching, Bloom filter, rate limits.
+
+## Likely follow-ups
+
+**How do you keep cache and database consistent?**
+You do not get strict consistency, so you bound the staleness. Update the database, then delete the key, with a TTL as the safety net. For multi-service writes, invalidate from CDC so no writer can forget. Data that must be exact, such as balances and stock checks at purchase, is read from the primary.
+
+**What do you do about a celebrity key?**
+Detect it first. Then absorb it with an in-process cache with a 1-second TTL, or store N copies under suffixed keys and read one at random. Writes then update or delete all copies.
+
+**What if the cache cluster goes down entirely?**
+Cache-aside degrades to direct database reads, so the real question is whether the database survives. Protect it with rate limits on the miss path, load shedding and serving stale data from an L1 or CDN. Replicate cache shards so one node loss is not a 1/N miss storm.
+
+**How would you size a Redis cluster?**
+Working set × bytes per entry, plus about 30% overhead, divided by usable memory per node gives the shard count. Check that peak ops per shard fit, including hot keys. Add one replica per shard.
+
+## Common wrong answers
+
+- **"Update the cache on every write."** Concurrent sets can leave an older value cached. Delete instead, and let the next read load fresh data.
+- **"Delete the cache, then update the database."** A reader can refill the old value between the two steps. Database first, then delete.
+- **"Consistent hashing fixes hot keys."** It balances key counts, not traffic. One hot key still has one owner.
+- **"Add a cache and the database can be smaller."** The database must survive the miss path, including a lost cache node and a cold start.
+
+## Takeaway
+
+Treat the cache as a copy with a staleness budget: cache-aside plus delete-on-write by default, and design explicitly for stampedes, hot keys and the day a cache node disappears.
+
+## Further reading
+
+- [Nishtala et al., Scaling Memcache at Facebook (NSDI 2013)](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala)
+- [Vattani et al., Optimal Probabilistic Cache Stampede Prevention (VLDB 2015)](https://www.vldb.org/pvldb/vol8/p886-vattani.pdf)
+- [MDN: Cache-Control](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control)

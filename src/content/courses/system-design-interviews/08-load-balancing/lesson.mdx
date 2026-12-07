@@ -1,0 +1,146 @@
+import { HldLbAlgoRace } from "@/components/widgets/HldLbAlgoRace";
+
+## One slow server, everyone's p99
+
+Your API runs on ten identical servers behind a round-robin load balancer. One of them has a noisy neighbour and answers in 400 ms instead of 40 ms. Round robin keeps handing it a tenth of all traffic, so p99 latency for the whole service jumps. Meanwhile your gRPC service, behind a different balancer, sends almost all traffic to two pods after a deploy. The interviewer asks why, and what you would change.
+
+## What it means
+
+A **load balancer (LB)** is a reverse proxy that spreads traffic across a pool of servers and stops sending to unhealthy ones. It gives you horizontal scale, survival of server failures, zero-downtime deploys and one stable address.
+
+Two questions define any LB:
+
+- **At which layer does it decide?** A **layer 4** LB sees IPs and ports and picks a backend once per **connection**. A **layer 7** LB parses HTTP and picks a backend per **request**, using path, host, headers or cookies.
+- **Which algorithm picks the server?** Static ones (round robin, weighted, hashing) ignore load. Dynamic ones (least connections, least response time, power of two choices) react to it.
+
+Balancing works best when servers are **stateless**, so any server can take any request. Sessions belong in Redis or a signed token.
+
+## Example
+
+Ten servers, 2,000 requests per second, one server degraded to 10× latency.
+
+```text
+Round robin             every server gets 200 rps, including the slow one
+                        → its queue grows, ~10% of requests are slow, p99 = slow server
+
+Least connections       the slow server holds more open requests,
+                        so it is picked less often → load shifts to healthy servers
+
+Power of two choices    sample 2 random servers, send to the one with fewer in flight
+                        → nearly as good as checking all 10, no herding across LBs
+```
+
+The gRPC puzzle: gRPC runs over HTTP/2, which keeps one long-lived connection and multiplexes every request on it. An L4 balancer picks a backend once per connection. Clients that connected during the deploy all landed on the first two ready pods and stay there. Fix: an L7 balancer that understands HTTP/2 and balances per request (Envoy, a service mesh, or a gRPC-aware cloud LB), or client-side balancing. Setting a maximum connection age also helps, so connections are recycled.
+
+The widget races four algorithms (round robin, least connections, least response time, power of two choices) over 240 requests on servers A to D. Toggle "degraded" to make server D four times slower, and compare how many requests each algorithm still sends to D and what that does to tail latency.
+
+<HldLbAlgoRace />
+
+## Interview answer
+
+"I put an L7 load balancer in front of stateless app servers across at least two availability zones. L7 lets me route by path and host, terminate TLS, run canaries and balance HTTP/2 and gRPC per request. For very high throughput or non-HTTP protocols, an L4 tier goes in front. My default algorithm is least outstanding requests, or power of two choices at large scale, because request costs vary and it routes around slow servers. Round robin is fine only for uniform work. Health checks are both active, a `/healthz` probe that checks only the instance, and passive, ejecting servers that return 5xx. I drain connections on removal and slow-start new servers. I avoid sticky sessions for correctness, and the LB tier itself is redundant, usually a managed multi-AZ LB."
+
+## Under the hood
+
+**L4 vs L7.**
+
+| | Layer 4 | Layer 7 |
+| --- | --- | --- |
+| Sees | IPs and ports | Full request: path, headers, cookies |
+| Balances | Connections | Requests |
+| TLS | Usually passes through | Usually terminates |
+| Cost | Very cheap, millions of connections | More CPU per request |
+| Examples | AWS NLB, HAProxy TCP mode, IPVS, Maglev | AWS ALB, Nginx, Envoy, HAProxy HTTP mode |
+
+Large systems stack them: an L4 tier spreads connections across a fleet of L7 proxies, which route requests to services.
+
+**Algorithms.**
+
+- **Round robin:** A, B, C, A… Fair only when servers and requests are uniform.
+- **Weighted round robin:** weight by capacity, or give a canary weight 1 of 20 for 5% of traffic. Nginx interleaves (smooth weighted round robin) instead of bursting.
+- **Least connections / least outstanding requests:** pick the server with the fewest in flight. A strong default when request durations vary.
+- **Least response time:** pick by recent latency. Reacts to GC pauses and noisy neighbours, but can over-react.
+- **Power of two choices:** pick two at random, use the less loaded. Cheap, avoids every LB piling onto the same "best" server, and lands close to full least-loaded.
+- **IP hash:** `hash(client_ip) % N`. Sticky without cookies, but NAT groups many users on one IP, and changing N remaps almost everyone.
+- **Consistent hashing:** remaps only about 1/N of keys when a server joins or leaves. Use it when *where* a request lands matters, such as cache affinity. See [Sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).
+
+**Health checks.**
+
+```text
+active:  GET /healthz every 5 s, timeout 2 s
+         unhealthy after 3 failures, healthy after 2 successes
+         → about 15 s to notice a dead server
+passive: eject a backend after N consecutive 5xx or connect errors
+         (Envoy outlier detection, Nginx max_fails / fail_timeout)
+```
+
+Thresholds stop **flapping** but slow detection. Passive checks react within a few requests, but only for servers that receive traffic. Keep `/healthz` about the instance itself. If it also pings the shared database, one database blip fails every check and the LB ejects the whole pool.
+
+**Draining and slow start.** On scale-in or deploy, stop new requests to a server and let in-flight ones finish, up to a timeout. A new server gets a ramping share of traffic so a cold JVM or empty local cache is not flooded. Least connections needs slow start most, because an empty server looks like the best choice.
+
+**Sticky sessions.** The LB pins a client to a server, usually with a cookie (`SERVERID=app3`) at L7, or by IP hash at L4. The costs: uneven load, lost in-memory sessions when that server dies, new servers that only receive new users, and harder deploys. Use stickiness only as a performance hint, such as keeping a user near their warm cache, never for correctness. WebSockets are sticky by nature, which is why they need reconnect handling and rebalancing after deploys.
+
+**LB high availability.** An active-passive pair shares a floating IP through VRRP (for example keepalived), and the standby claims it within a second or two. Active-active setups publish several IPs in DNS. The largest L4 tiers use ECMP routing across many identical nodes. Managed cloud LBs are already distributed across zones.
+
+**Global load balancing.** GeoDNS or latency-based DNS picks a region, limited by DNS caching. Anycast reroutes in seconds. A typical stack: DNS or anycast → regional L4 → L7 proxies → services across zones. See [Networking, DNS and proxies](/courses/system-design-interviews/networking-dns-and-proxies).
+
+**LLM serving twist.** Inference requests vary from 50 to 50,000 tokens, so round robin is a poor fit. Balance on outstanding requests or queue depth. Some gateways also route requests that share a prompt prefix to the same replica, so that replica's KV cache is reused. That is consistent hashing on the prefix, traded against even load.
+
+## Numbers to know
+
+- **Detection time ≈ interval × unhealthy threshold.** 5 s × 3 ≈ 15 s. Requests sent to a dead server in that window ≈ its share of RPS × detection time.
+- **N+1 sizing:** if N servers carry peak, run N+1. With three zones, size so any two can carry full load, about 67% utilisation per zone at peak.
+- **IP hash or mod-N remap:** going from N to N+1 servers moves about N/(N+1) of clients. Consistent hashing moves about 1/(N+1).
+- **Floating IP failover:** about 1–2 s with VRRP. DNS-based failover: at least one TTL.
+- **Cloud defaults that matter:** AWS ALB idle timeout 60 s, which you must raise for long streams (as of 2026, check the docs).
+- **Power of two choices:** two random samples per request, close to the full least-loaded result at a fraction of the cost.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| L4 balancer | Cheapest, fastest, any TCP or UDP protocol | Blind to content, balances connections not requests | Non-HTTP traffic, first tier in front of L7 proxies |
+| L7 balancer | Per-request routing, TLS, canaries, gRPC balancing | More CPU and latency, must terminate TLS | HTTP APIs, microservices, gRPC |
+| Round robin | Simple, stateless | Ignores load and slow servers | Uniform requests on identical servers |
+| Least outstanding requests | Adapts to slow servers and variable work | LB must track in-flight counts, new servers get flooded without slow start | Most APIs, LLM inference |
+| Power of two choices | Near-optimal, no herding across many LBs | Slightly worse than a perfect global view | Large fleets with many independent LBs |
+| Sticky sessions | Keeps local caches warm, supports legacy session state | Skewed load, lost sessions, harder scale-in | Performance hint only, or legacy apps you cannot change |
+
+## Failure modes
+
+- **Slow server drags p99.** One degraded node gets an equal share under round robin. Symptom: p99 spikes while p50 is fine, and per-backend latency shows one outlier. Fix: least outstanding requests or power of two choices, plus outlier ejection.
+- **Health check takes out the whole pool.** `/healthz` checks the database, the database blips, every server fails at once and the LB returns 503 for everything. Fix: shallow liveness checks per instance. Report dependency health separately.
+- **Connection stickiness after deploys.** HTTP/2, gRPC or WebSocket connections stay on old pods, and new pods sit idle. Fix: L7 per-request balancing, maximum connection age, client reconnect with jitter.
+- **Thundering reconnect.** An LB node restarts and 100,000 WebSocket clients reconnect in the same second. Fix: exponential backoff with jitter on clients, admission limits on the LB.
+- **The LB is the single point of failure.** One self-managed HAProxy box dies. Fix: active-passive pair with a floating IP, or a managed multi-AZ LB.
+
+## Likely follow-ups
+
+**Why does the load balancer not fix uneven load for gRPC?**
+gRPC multiplexes many requests on one long-lived HTTP/2 connection. An L4 balancer decides once per connection, so all of a client's requests go to one backend. Use an L7 balancer or a service mesh that balances each request, or client-side balancing.
+
+**How do you deploy with zero downtime behind an LB?**
+Start new instances, wait for readiness checks to pass, and slow-start them into the pool. Then drain old instances: no new requests, in-flight ones finish within a timeout. Rolling or blue-green both rely on the same draining mechanism.
+
+**Where do you keep session state if not sticky sessions?**
+In a shared store such as Redis, keyed by a session id cookie, or in a signed token the client carries. Then any server can handle any request, and losing a server loses no sessions.
+
+**How does the LB itself scale and stay up?**
+Inside one region, managed LBs are distributed across zones. Self-managed tiers use a floating-IP pair or ECMP across many nodes. Across regions, DNS or anycast sits in front of per-region LBs.
+
+## Common wrong answers
+
+- **"Round robin is fair, so it is the best default."** It is fair in request count, not in work. With variable request costs, it overloads slow servers.
+- **"Health checks should verify every dependency."** Deep checks fail together and empty the pool. Check the instance. Handle dependency failures with timeouts, breakers and degradation.
+- **"Sticky sessions are how you scale stateful apps."** They skew load and lose state on failure. Move state out of the server.
+- **"An L4 balancer balances requests."** It balances connections. With HTTP/2, gRPC or WebSockets, that difference decides whether load is even.
+
+## Takeaway
+
+Pick L7 with least outstanding requests by default, keep servers stateless, check health per instance, and make the balancer itself redundant.
+
+## Further reading
+
+- [Envoy documentation: load balancing overview](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/overview)
+- [Eisenbud et al., Maglev: A Fast and Reliable Software Network Load Balancer (NSDI 2016)](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/)
+- [Mitzenmacher, The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/mythesis.pdf)

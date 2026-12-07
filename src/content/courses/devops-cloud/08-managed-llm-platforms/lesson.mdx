@@ -1,0 +1,148 @@
+## 429s at 40% of quota
+
+Your support assistant calls a model on Amazon Bedrock. The account's tokens-per-minute (TPM) quota for the model is 400,000. At the Monday 10 a.m. peak, users get errors, and the logs show `ThrottlingException` (HTTP 429). CloudWatch says you used only about 160,000 tokens that minute. Every request sets `max_tokens: 8192`, although answers average 400 tokens. The interviewer asks: "What's happening, and how would you design capacity, residency and safety for this on a managed platform?"
+
+## What it means
+
+A **managed LLM platform** hosts foundation models inside a cloud account. You call them with the cloud's identity, network, logging and billing, instead of a vendor's public API. There are three big ones, with names as of December 2026:
+
+- **Amazon Bedrock.** Models from Anthropic, Amazon, Meta, Mistral, OpenAI and others. Bedrock Guardrails and Bedrock AgentCore sit around them.
+- **Microsoft Foundry**, formerly Azure AI Foundry. It offers Azure OpenAI in Foundry Models plus other vendors' models, including Anthropic's. Safety features are Foundry guardrails (content filters and Prompt Shields) and Foundry Agent Service.
+- **Gemini Enterprise Agent Platform**, formerly Vertex AI and renamed on 2026-04-22. It offers Gemini plus partner models from Model Garden. Model Armor handles safety.
+
+Model menus change monthly, so interviewers test five decisions that stay the same across all three platforms:
+
+1. **Where data is processed.** Single region, a geography or data zone, or global.
+2. **How quota works.** TPM and RPM limits, and what counts against them.
+3. **Capacity mode.** On-demand (with priority and flex variants), provisioned or reserved capacity, or batch.
+4. **Network path.** Public endpoint, or a private endpoint inside your network.
+5. **Guardrails.** A managed filter for harmful content, prompt attacks and PII, applied to inputs and outputs.
+
+The managed-vs-self-hosted decision itself is covered in [Managed APIs vs self-hosting](/courses/shipping-llm-apps/managed-apis-vs-self-hosting). This lesson is about operating the managed option well.
+
+## Example
+
+The hook is a quota-accounting problem. Bedrock deducts quota in two steps (per the Bedrock docs, December 2026):
+
+```text
+At request start:  deduct  input_tokens + max_tokens
+At request end:    settle  input_tokens + cache_write_tokens + output_tokens × burndown_rate
+                   (unused reservation is returned; cache reads don't count)
+Billing:           actual input + output tokens only
+```
+
+With 2,000 input tokens and `max_tokens` of 8,192, each request reserves 10,192 tokens when it starts. In a burst, the first 39 requests reserve about 397,000 tokens before any of them finish, so the 40th is throttled. The settled usage is far lower: with a 5× output burndown and 400-token answers, each request settles at 2,000 + 2,000 = 4,000. Forty requests settle at 160,000 tokens. The dashboard shows settled numbers, so you appear to be at 40%.
+
+The fix, in order:
+
+```text
+1. Set max_tokens near the real p99 answer length (say 1,024)   → reservation drops to 3,024
+2. Retry 429s with exponential backoff + jitter, capped           (see provider rate limits lesson)
+3. Use a geographic cross-Region inference profile                → more capacity, same geography
+4. If peaks stay throttled: Priority tier, or Reserved/Provisioned for the steady baseline
+5. Move offline work (evals, backfills) to batch at ~50% off
+```
+
+On Azure the same symptom has a different cause. Azure OpenAI counts actual input and generated tokens, not `max_tokens`, but it enforces RPM over 1–10 second windows. A burst of requests within one second can trigger 429s even when the per-minute total is under the limit.
+
+## Interview answer
+
+"I treat the platform as five decisions. Residency: pick the narrowest processing scope the rules require, such as a single region, a Bedrock geographic cross-Region profile or an Azure Data Zone deployment, and use global routing only when residency allows, because it's cheaper and has more capacity. Quota: know what counts. Bedrock reserves input plus `max_tokens` up front, so I size `max_tokens` tightly, and Azure enforces RPM in short windows, so I smooth bursts. Capacity: on-demand for spiky traffic, provisioned or reserved for a steady baseline that needs predictable latency, and batch at about half price for offline jobs. Network: private endpoint, PrivateLink on AWS, private endpoints on Azure, Private Service Connect on GCP, with public access disabled. Safety: Bedrock Guardrails, Foundry guardrails or Model Armor on inputs and outputs, plus my own checks. A gateway in front handles retries, fallback and per-tenant cost tracking."
+
+## Under the hood
+
+**Processing location.** Each platform offers a ladder of scopes:
+
+```text
+Bedrock      in-Region on-demand  → geographic cross-Region profile (US, EU, APAC...)
+                                  → global cross-Region profile (~10% cheaper)
+Azure        Standard / Regional Provisioned (Azure geography)
+             → Data Zone Standard / Provisioned / Batch (US, EU, APAC)
+             → Global Standard / Provisioned / Batch (any region; cheapest, models land first)
+Agent Plat.  regional endpoint → multi-region endpoint → global endpoint
+```
+
+The scope controls where inference runs. On Azure, data stored at rest stays in your designated geography for every deployment type. Bedrock cross-Region traffic stays on the AWS network, and CloudTrail records the Region that served each request in `additionalEventData.inferenceRegion`. Compliance teams can audit that field. For an Indian regulated workload, an APAC-wide scope may still leave India. Check whether the model you need is offered in-Region before promising "processed in India". Then encode the scope in policy: an Azure Policy can block specific deployment SKUs, and an AWS SCP can restrict Regions.
+
+**Quotas.** The units differ by platform:
+
+- **Bedrock:** per-model TPM, RPM and tokens per day, per account and Region. Some models use an output **burndown rate** (for example 5× or 10×, per the model card), so output tokens drain quota faster than they bill.
+- **Azure OpenAI:** TPM per subscription, region, model and deployment type. You split it across deployments, and RPM is derived from TPM (6 RPM per 1,000 TPM for older chat models). Some 429s are temporary capacity adjustments on shared Standard pools. In that case the `x-ratelimit-limit-tokens` response header shows a lower limit than you configured.
+- **Agent Platform:** Gemini on Standard PayGo uses shared capacity with organization-level usage tiers measured in TPM. A 429 means temporary contention, not a fixed per-project quota. Google recommends backoff, the global endpoint and smoothing traffic.
+
+**Capacity modes.**
+
+| Mode | Bedrock | Azure (Foundry) | Agent Platform |
+| --- | --- | --- | --- |
+| Pay per token | Standard tier, plus Flex (cheaper, best effort) and Priority (premium, fewer throttles) | Global/Data Zone/Standard, plus Flex and Priority processing | Standard PayGo, plus Priority PayGo |
+| Reserved capacity | Reserved tier (1 or 3 months). Provisioned Throughput in model units (none, 1 or 6 months), required for custom models | Provisioned Throughput Units (PTUs): global, data zone or regional | Provisioned Throughput in GSUs, with throughput per GSU set per model |
+| Async discount | Batch: ~50% off, 24 h default timeout (max 168 h), completion not guaranteed | Global/Data Zone Batch: 50% off, 24 h target | Batch inference ~50% off; Deferred tier (GA Nov 2026) 50% off |
+
+Two traps: on Azure, **approved PTU quota is a limit, not reserved capacity**, so check regional capacity before you buy. On Bedrock, **inference profiles don't support Provisioned Throughput**, so you can't combine cross-Region routing with reserved model units.
+
+**Private networking.** Bedrock: an interface VPC endpoint for `bedrock-runtime` with an endpoint policy (see [AWS networking and IAM](/courses/devops-cloud/aws-networking-and-iam)). Azure: a private endpoint on the Foundry resource, a private DNS zone, public network access disabled, and managed identity auth. GCP: Private Service Connect to Google APIs, and a VPC Service Controls perimeter that blocks access from outside.
+
+**Guardrails.** Bedrock Guardrails offers content filters (including a prompt-attack category), denied topics, word filters, PII masking, contextual grounding checks and Automated Reasoning checks. The `ApplyGuardrail` API runs them on any text, including output from models outside Bedrock. Foundry guardrails offer harm-category content filters and Prompt Shields for direct and document (indirect) prompt attacks. Google's Model Armor screens prompts and responses. These are one layer, not your whole defense. See [Input and output guardrails](/courses/agents-mcp/input-and-output-guardrails).
+
+## Numbers to know
+
+- **Batch:** about 50% off on-demand on all three platforms. Plan for "within 24 hours", not "in 24 hours".
+- **Bedrock global cross-Region inference:** about 10% cheaper than geographic profiles, as of December 2026.
+- **Bedrock Reserved tier:** AWS cites 30–50% savings for a committed steady load. Break-even depends on utilization.
+- **Prompt caching:** up to 90% off cached input tokens on Bedrock. Cache reads also don't count toward Bedrock TPM. See [Caching for LLM apps](/courses/shipping-llm-apps/caching-llm-apps).
+- **Bedrock quota reservation:** `input + max_tokens` per request at start. With 2,000 input tokens, `max_tokens` of 8,192 versus 1,024 means over 3× more concurrent requests fit in the same TPM.
+- **Azure RPM enforcement:** in 1–10 s windows. 600 RPM means no more than about 10 requests in any one second.
+- **Azure Batch:** separate enqueued-token quota, so batch jobs don't consume your online TPM.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| On-demand, global scope | Cheapest per token, most capacity, new models first | Data may be processed anywhere; latency varies | No residency rule, spiky traffic |
+| On-demand, regional or data zone | Meets residency rules | Lower quota, models arrive later | Regulated data with variable load |
+| Priority on-demand | Fewer throttles with no commitment | Premium per-token price | User-facing peaks that occasionally throttle |
+| Provisioned/Reserved (PTU, model units, GSU) | Guaranteed throughput, steadier latency | Paid whether used or not; capacity may be scarce | Steady high-volume baseline with a latency SLO |
+| Batch / Deferred | ~50% off, separate quota | Hours of latency, completion not guaranteed | Evals, backfills, enrichment, re-embedding |
+| Private endpoint | No public path, network-level control | Hourly endpoint cost, DNS setup | Any production use of sensitive data |
+| Platform guardrails | Managed classifiers, PII masking, audit | Added latency and cost per call, false positives | Consumer-facing or regulated outputs |
+
+## Failure modes
+
+- **Throttled far below quota (Bedrock).** `max_tokens` is set to the model maximum, so each request reserves far more than it uses. Fix: set it near the p99 output length and watch the CloudWatch input and output token metrics.
+- **Burst 429s below RPM (Azure).** A fan-out sends 50 requests in one second against a 600 RPM deployment. Fix: client-side token buckets, jittered scheduling, or splitting traffic across deployments.
+- **Treating capacity 429s as quota problems.** Shared pools temporarily lower effective limits. Teams file quota increases that change nothing. Fix: read the error message and the `x-ratelimit-limit-tokens` header, retry with `retry-after-ms`, and move the baseline to provisioned capacity if 429s persist.
+- **Residency drift.** A developer switches to a global profile or Global Standard for capacity, and prompts with personal data are processed abroad. Fix: block disallowed SKUs and Regions with Azure Policy or SCPs, and audit `inferenceRegion` in CloudTrail.
+- **Bought PTUs that can't deploy.** Quota was approved, but the region has no capacity. Fix: check model capacity first, consider global or data zone provisioned, and buy the reservation after the deployment exists.
+- **Batch treated as a deadline.** The nightly eval job sometimes finishes after the morning release gate. Fix: start batch early, gate on completion rather than the clock, and fall back to on-demand for the critical subset.
+- **Guardrail blocks legitimate answers.** Denied topics or PII filters are too broad, and support answers that contain order IDs get masked. Fix: run guardrails on an eval set, tune thresholds, and filter only the user-input portion of the prompt where the platform supports it.
+
+## Likely follow-ups
+
+**When would you buy provisioned throughput?**
+When a steady baseline is large enough that the reserved price beats on-demand at your real utilization, or when you need a latency SLO that shared pools can't give. Size it to the baseline, not the peak. Let on-demand or priority absorb spikes, and send offline work to batch. Re-check monthly, because a model upgrade can change throughput per unit.
+
+**How do you keep an Indian customer's prompts in India?**
+Pick a model offered in an Indian region and call it in-Region: on-demand Bedrock without a cross-Region profile, or an Azure Standard (geography) deployment. Disable global and broader routing with policy, use a private endpoint, and confirm logging and abuse-monitoring storage terms with the provider. If the model isn't offered in-region, the honest answer is a different model or self-hosting. See [Managed APIs vs self-hosting](/courses/shipping-llm-apps/managed-apis-vs-self-hosting).
+
+**Bedrock vs Foundry vs Agent Platform: how would you choose?**
+Mostly by where the company already lives: IAM, networking, data and procurement. Then check that the specific model, region and deployment type you need exist, and compare guardrails and agent runtimes. Models are increasingly available on more than one platform, so lock-in sits in identity, networking and agent tooling more than in the model.
+
+**How do you survive a regional outage or a throttling storm?**
+Put an LLM gateway in front with bounded retries, then fallback to a second Region or profile, then a second model or provider with a tested prompt. Keep the fallback warm with a small share of traffic so you know it works. See [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks).
+
+## Common wrong answers
+
+- **"Just request a quota increase."** Quota does not create capacity. Many 429s come from bursts, `max_tokens` reservation or shared-pool contention. Diagnose the type of 429 first.
+- **"Global deployments send our data over the internet."** Bedrock states that cross-Region traffic stays on the AWS network and is encrypted in transit, and Azure keeps data at rest in your geography. The issue is where inference runs, which matters for residency rules, not for transport security.
+- **"Provisioned throughput is always cheaper at scale."** It is cheaper only at high, steady utilization. A PTU that is idle at night costs the same as one at full load.
+- **"The platform guardrail handles prompt injection."** Classifiers lower the risk but miss novel attacks. Least-privilege tools and output validation are still required.
+
+## Takeaway
+
+Managed LLM platforms differ in names, not in decisions: processing scope, quota accounting, capacity mode, private network path and guardrails. Know how each platform counts tokens against quota, and you can explain most production 429s.
+
+## Further reading
+
+- [AWS docs: How tokens are counted in Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html)
+- [Microsoft Learn: Deployment types in Microsoft Foundry Models](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
+- [Microsoft Learn: Manage Azure OpenAI in Microsoft Foundry Models quota](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/quota)

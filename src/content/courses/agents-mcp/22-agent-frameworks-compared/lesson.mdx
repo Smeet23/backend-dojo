@@ -1,0 +1,145 @@
+Agent frameworks churn faster than any other part of the AI stack. What survives the churn is a short list of primitives that every framework implements in its own words. Learn the primitives, map each framework onto them, and you can answer "which framework would you use?" in any loop.
+
+## The framework question in a first round
+
+You are interviewing at a Bengaluru AI startup. Your resume says you built an agent on the OpenAI Agents SDK. The interviewer says: "We run LangGraph in production, and our platform team is evaluating Microsoft Agent Framework. Why would we pick one over the other, and how long would it take you to be productive in ours?" A tutorial answer lists features. A strong answer maps both onto the same primitives and names the one that matters for their product.
+
+## What it means
+
+An **agent framework** is a library that runs the agent loop for you and adds the pieces you would otherwise build by hand. Every serious framework covers the same seven primitives:
+
+1. **Agent.** A model plus instructions plus tools, run in a loop until it stops.
+2. **Tools.** Functions with a JSON Schema the model can call, plus MCP servers as a tool source.
+3. **Orchestration.** How several steps or agents connect: a graph, handoffs, agents-as-tools or a crew.
+4. **State and persistence.** Thread state saved as checkpoints, so a run survives crashes and long waits.
+5. **Human in the loop.** Pause before a risky action, resume with the human's answer.
+6. **Guardrails.** Checks on inputs, outputs and tool calls.
+7. **Tracing.** One span per model call and tool call.
+
+Frameworks differ in which primitive they put at the center. LangGraph centers the **graph and its state**. The vendor SDKs center the **agent loop**. CrewAI centers **roles**. Pydantic AI centers **typed outputs**.
+
+## Example
+
+The same task in three styles: a support agent that looks up an order and, with approval, issues a refund.
+
+```python
+# Raw API: you own the loop (see /courses/agents-mcp/the-agent-loop)
+for step in range(MAX_STEPS):
+    resp = client.responses.create(model=MODEL, input=messages, tools=TOOLS)
+    calls = [c for c in resp.output if c.type == "function_call"]
+    if not calls:
+        break
+    for call in calls:
+        if call.name == "issue_refund" and not ask_human(call):
+            messages.append(tool_result(call, "denied by reviewer"))
+            continue
+        messages.append(tool_result(call, run_tool(call)))
+```
+
+```python
+# OpenAI Agents SDK: the Runner owns the loop
+from agents import Agent, Runner, function_tool
+
+@function_tool
+def lookup_order(order_id: str) -> dict: ...
+
+support = Agent(name="support", instructions="Resolve order issues.",
+                tools=[lookup_order, issue_refund])
+result = Runner.run_sync(support, "Refund order 8812, it arrived broken")
+```
+
+```python
+# LangGraph: you own the graph, the framework owns state and pauses
+builder = StateGraph(State)
+builder.add_node("agent", call_model)
+builder.add_node("tools", ToolNode([lookup_order, issue_refund]))
+builder.add_conditional_edges("agent", tools_condition)
+builder.add_edge("tools", "agent")
+graph = builder.compile(checkpointer=PostgresSaver(conn))
+```
+
+The raw loop is 15 lines and hides nothing. The SDK version is shorter but its system prompt and retry logic live inside the library. The LangGraph version is longer, but a crash or a day-long approval resumes from the last checkpoint.
+
+## Interview answer
+
+"I compare frameworks on seven primitives: agent loop, tools and MCP, orchestration, state and checkpoints, human-in-the-loop, guardrails and tracing. LangGraph is a low-level graph runtime: typed state, reducers, checkpointers per thread, `interrupt()` for approvals. I pick it when the workflow needs durable state and explicit control flow. The OpenAI Agents SDK and Claude Agent SDK are loop-first: agents, tools, handoffs or subagents, guardrails or permission hooks, built-in tracing. They are fastest to ship when one vendor's model is fine. Microsoft Agent Framework replaced AutoGen and Semantic Kernel and went GA in April 2026; it fits .NET and Azure shops. CrewAI is role-based crews plus Flows, Pydantic AI is type-safe agents with validated outputs, Google ADK is Gemini-first with workflow agents and A2A. I prototype on the raw API first, then adopt a framework when I need checkpoints and interrupts. The state model and tool contracts are what I keep; the framework is replaceable."
+
+## Under the hood
+
+The comparison below was checked against each project's docs and PyPI on 2026-12-07. Versions move monthly, so quote the date when you cite them.
+
+| Framework (PyPI, 2026-12-07) | Core abstraction | Multi-agent | State and persistence | Human in the loop | Guardrails | MCP |
+|---|---|---|---|---|---|---|
+| LangGraph (`langgraph` 1.2.x) | `StateGraph`: nodes, edges, typed state with reducers | Subgraphs, supervisor graphs, `Send` fan-out | Checkpointer per `thread_id` (`InMemorySaver`, `SqliteSaver`, `PostgresSaver`); `Store` for cross-thread memory | `interrupt()` plus `Command(resume=...)` | No dedicated primitive; write check nodes | Via `langchain-mcp-adapters` |
+| OpenAI Agents SDK (`openai-agents` 0.26.x) | `Agent` (instructions + tools) run by `Runner` | Handoffs and agents-as-tools | Sessions | Built-in HITL mechanisms | Input and output guardrails as a core primitive | MCP server tool calling |
+| Claude Agent SDK (`claude-agent-sdk` 0.2.x) | Claude Code's loop as a library, with built-in file, shell and web tools | Subagents with their own context and tool list | Sessions you can resume or fork; automatic compaction | Permission modes plus a `canUseTool` callback | `PreToolUse` and other hooks can block calls | Native |
+| Microsoft Agent Framework (`agent-framework` 1.x) | Agents plus graph-based Workflows | Sequential, concurrent, handoff and group-chat orchestrations | Agent sessions; checkpointed workflows | Workflow pauses for human input | Middleware intercepts agent actions | MCP clients |
+| CrewAI (`crewai` 1.x) | Crews of role-based agents (role, goal, backstory) doing Tasks | Sequential or hierarchical process | Flows hold state and persist across runs | Human input on tasks | Task output checks | Supported |
+| Pydantic AI (`pydantic-ai` 2.x) | `Agent` with a validated `output_type` and typed `deps` | Agent delegation; Pydantic Graph for control flow | Durable execution via Temporal, DBOS or Prefect | Deferred tools for approval | Output validation is the core idea | `MCP` capability |
+| Google ADK (`google-adk` 2.x) | `LlmAgent` plus workflow agents | Sequential, Parallel and Loop agents; graph workflows (new in 2.0) | Sessions, state, memory | Callbacks and tool confirmation | Callbacks before and after model and tool calls | MCP tools; A2A support |
+
+Three dated facts carry most framework conversations:
+
+- **Microsoft consolidated.** Agent Framework is the direct successor to AutoGen and Semantic Kernel, built by the same teams. Public preview Oct 1, 2025, release candidate Feb 19, 2026, 1.0 GA Apr 3, 2026 for .NET and Python, with Go in preview. AutoGen and Semantic Kernel are in maintenance mode.
+- **OpenAI replaced Swarm.** The Agents SDK is the production successor of the experimental Swarm library. Its stated philosophy is few primitives: agents, handoffs or agents-as-tools, and guardrails.
+- **The Claude Agent SDK is Claude Code as a library.** It ships the same tools, loop, permissions, hooks and compaction, in Python and TypeScript. See [How coding agents work](/courses/agents-mcp/how-coding-agents-work).
+
+**DSPy is a different idea.** DSPy (`dspy` 3.5 as of 2026-12-07) is not an orchestration framework. You declare a **signature** (inputs and outputs), compose **modules**, define a metric, and an **optimizer** such as MIPROv2 or GEPA searches over instructions and few-shot examples to maximize that metric on your dataset. It "compiles" prompts instead of you hand-writing them. Mention it when the interviewer asks about prompt brittleness or model migration: re-run the optimizer against the new model instead of re-tuning prompts by hand. It needs a labeled dev set and a trustworthy metric, which is its main cost.
+
+## Numbers to know
+
+- **Hidden prompt overhead.** A framework that adds 1,200 tokens of system prompt and tool schemas to each of 8 model calls, over 10,000 runs a day, sends 1,200 × 8 × 10,000 = 96M extra input tokens a day. Read what the framework actually sends.
+- **Token multipliers.** Anthropic measured agents at about 4x the tokens of chat and multi-agent systems at about 15x. A framework that makes multi-agent easy makes this cost easy too.
+- **Release cadence.** As of 2026-12-07 every framework in the table shipped a release in the past five weeks. Pin versions and read changelogs before upgrading.
+- **Microsoft timeline.** Preview to GA took about six months (Oct 2025 to Apr 2026). Two predecessor frameworks went to maintenance mode in that time.
+- **Learning curve.** Mapping a new framework onto the seven primitives takes a day or two. Learning its failure modes takes weeks of production traces.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Raw provider API | Full visibility, no dependency churn, easy to debug | You build checkpoints, retries, approvals and tracing | Prototypes, simple loops, teams that want control |
+| LangGraph | Explicit graph, durable checkpoints, interrupts, time travel | More code; graph concepts to learn | Long-running, stateful workflows with approvals |
+| OpenAI Agents SDK / Claude Agent SDK / Google ADK | Fastest path to a working agent; tracing built in | Tied to one vendor's model and conventions | One-vendor stacks, quick production agents |
+| Microsoft Agent Framework | .NET and Python parity, Azure integration, enterprise middleware | Newest of the set; Azure-leaning defaults | .NET or Azure shops, AutoGen or Semantic Kernel migrations |
+| CrewAI | Quick role-based multi-agent prototypes | Role prompts hide control flow; multi-agent token cost | Demos and content pipelines where roles map cleanly |
+| Pydantic AI | Validated typed outputs, dependency injection, model-agnostic | Smaller ecosystem than LangGraph | Python teams that want type safety and testability |
+
+## Failure modes
+
+- **Hidden prompts.** The framework's default system prompt conflicts with yours. Symptom: odd tool choices you cannot reproduce on the raw API. Fix: log the exact request payload per model call and read it.
+- **Upgrade breakage.** A minor version renames an API or changes a default. Symptom: CI passes on the lockfile, then a fresh install breaks. Fix: pin versions, run the agent eval set before every bump.
+- **Framework-shaped design.** CrewAI makes four agents easy, so the team builds four agents for a task one agent could do. Symptom: 10x token bill, slower answers. Fix: start from the simplest pattern in [Five workflow patterns](/courses/agents-mcp/workflow-patterns).
+- **Lost state on restart.** An in-memory checkpointer or session goes to production. Symptom: users lose conversations after each deploy. Fix: a database-backed checkpointer or session store.
+- **Abandoned dependency.** The framework moves to maintenance mode, as AutoGen did. Fix: keep tools, prompts and state schemas framework-agnostic so migration is a wrapper rewrite.
+
+## Likely follow-ups
+
+**Framework or raw API for a new agent?**
+Raw API first, because it shows exactly what the model sees and the loop is under 50 lines. I move to a framework when I need something it does well: durable checkpoints, interrupts that wait days, or built-in tracing. Anthropic's "Building effective agents" gives the same advice, since frameworks can obscure prompts and responses.
+
+**How would you migrate from AutoGen to Microsoft Agent Framework?**
+Inventory the primitives in use: agents, tools, group chats, state. Map them to Agent Framework agents, tools and workflow orchestrations using Microsoft's migration guide. Then run the existing eval set on both versions and compare end-state pass rates before cutting over.
+
+**LangGraph vs OpenAI Agents SDK for a support agent with refund approvals?**
+If refunds wait hours for a human and must survive deploys, LangGraph's checkpointer plus `interrupt()` is the cleaner fit. If approvals are quick and the team is all-in on OpenAI models, the Agents SDK with guardrails and its HITL support is faster to ship. Either way the refund tool must be idempotent.
+
+**Where does DSPy fit?**
+It optimizes prompts against a metric rather than orchestrating tools. I would use it inside one step, such as a classifier or extractor with a labeled dataset, not as the agent runtime.
+
+## Common wrong answers
+
+- **"AutoGen is Microsoft's agent framework."** As of 2026 it is in maintenance mode. Microsoft Agent Framework is the successor to both AutoGen and Semantic Kernel.
+- **"LangGraph requires LangChain."** LangGraph works without LangChain. LangChain's prebuilt agent runs on top of LangGraph, not the other way round.
+- **"The framework handles reliability."** Frameworks give checkpoints and retries. Idempotent tools, step limits and evals are still your job.
+- **"I'd pick the framework with the most GitHub stars."** Pick on primitives your product needs, model lock-in, language and team skills, then prove it with an eval set.
+
+## Takeaway
+
+Every framework is the same seven primitives with different emphasis. Name the primitive your product depends on, pick the framework that makes it first-class, and keep your tools and state portable.
+
+## Further reading
+
+- [Anthropic, Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+- [Microsoft Agent Framework overview](https://learn.microsoft.com/en-us/agent-framework/overview/)
+- [OpenAI Agents SDK documentation](https://openai.github.io/openai-agents-python/)

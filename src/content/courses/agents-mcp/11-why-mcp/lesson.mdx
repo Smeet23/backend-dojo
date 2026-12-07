@@ -1,0 +1,145 @@
+import { LgMcpUpgradeSim } from "@/components/widgets/LgMcpUpgradeSim";
+
+MCP is a protocol, not a framework. It moves tool code out of every AI app and into one server per service, so N apps and M services cost N + M pieces of work instead of N × M. Everything in this lesson is as of the 2026-07-28 MCP spec, the current revision in December 2026.
+
+## Four assistants, ten services
+
+Your company runs four AI apps: a support bot, a coding assistant, a sales copilot and an internal search agent. Each one needs GitHub, Jira, Slack, the CRM and six more services. Every app team has written its own GitHub tools, with its own auth code and its own parsing of GitHub's responses. Then GitHub renames a field, and four teams each lose a day patching the same bug.
+
+## What it means
+
+The **Model Context Protocol (MCP)** is an open protocol that standardizes how an LLM application gets context and tools from outside systems. The service owner writes one **MCP server** that wraps the service. Any MCP-capable app connects to it and discovers its tools, data and prompt templates at runtime.
+
+The spec defines three roles:
+
+- **Host**: the LLM application the user works in, such as a chat app, an IDE or your agent backend. It owns the model, the user's consent and the conversation.
+- **Client**: a connector inside the host. Each client talks to exactly one server. A host with five servers runs five clients.
+- **Server**: a program that exposes capabilities (tools, resources, prompts) over MCP. It can be a local subprocess or a remote HTTP service.
+
+Messages are **JSON-RPC 2.0**. The spec says MCP takes inspiration from the **Language Server Protocol (LSP)**. LSP let one language server (say, for Rust) work in every editor that speaks LSP, instead of every editor writing its own Rust support. MCP does the same for AI apps and tools.
+
+## Example
+
+The integration count with and without a shared protocol:
+
+```text
+Without MCP: 4 apps × 10 services = 40 integrations, each coupled to an upstream API
+With MCP:    4 client implementations (one per app) + 10 servers = 14 pieces of work
+             (at runtime each app opens one client connection per server,
+              but it is the same client code, often from your framework or SDK)
+```
+
+With MCP, an app's only GitHub-specific code is connection config:
+
+```json
+{
+  "mcpServers": {
+    "github": { "url": "https://mcp.example.com/github/mcp" },
+    "notes":  { "command": "uv", "args": ["run", "notes_server.py"] }
+  }
+}
+```
+
+The `mcpServers` shape is a common host convention, not part of the spec. On connect, the client asks the server what it offers. Under the 2026-07-28 spec every request carries its protocol version and client capabilities in `_meta`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}
+```
+
+The server answers with each tool's `name`, `description` and `inputSchema`. The host passes those to the model as ordinary tool definitions. When the model picks a tool, the client sends `tools/call` and feeds the result back to the model.
+
+The widget below makes the coupling concrete. Pick how many apps and services you integrate, switch between hand-written tools and MCP servers, then simulate GitHub changing its API or adding a tool. With hand-written tools, every app patches its own copy. With MCP, the server maintainers patch once and the apps' config stays the same.
+
+<LgMcpUpgradeSim />
+
+## Interview answer
+
+"MCP is an open protocol for connecting LLM apps to tools and data. It solves the N×M integration problem: without it, every app writes its own integration for every service. With it, the service owner ships one MCP server and every MCP-capable host can use it, so the cost is N plus M. It's modeled on the Language Server Protocol. There are three roles: the host is the AI app, a client inside the host holds one connection to one server, and the server exposes tools, resources and prompts. Messages are JSON-RPC 2.0, over stdio for local servers or Streamable HTTP for remote ones. As of the 2026-07-28 spec the core is stateless: no initialize handshake and no sessions. Since December 2025 it's governed under the Linux Foundation's Agentic AI Foundation, so it's vendor-neutral."
+
+## Under the hood
+
+**Layers.** MCP has a data layer and a transport layer. The data layer is JSON-RPC methods: `tools/list`, `tools/call`, `resources/read`, `prompts/get`, `server/discover`. The transport layer carries those messages, over stdio or Streamable HTTP. The same tool works over either transport (see [transports](/courses/agents-mcp/mcp-transports-and-stateless-spec)).
+
+**JSON-RPC 2.0 in one block.** Three message kinds:
+
+```text
+Request:       {"jsonrpc":"2.0", "id": 7, "method": "tools/call", "params": {...}}
+Response:      {"jsonrpc":"2.0", "id": 7, "result": {...}}   or   "error": {"code": -32602, ...}
+Notification:  {"jsonrpc":"2.0", "method": "notifications/progress", "params": {...}}   (no id, no reply)
+```
+
+The `id` pairs a response with its request, so many requests can be in flight on one channel.
+
+**Who calls whom.** The client sends requests and the server answers. The server never sends its own requests in the 2026-07-28 spec. If it needs input from the user mid-call, it returns an `input_required` result and the client retries with the answer. That pattern replaced server-initiated requests in this revision.
+
+**Discovery and versions.** A server must implement `server/discover`, which returns the protocol versions it supports, its capabilities (for example `tools`, `resources`, `prompts`) and optional `instructions` for the model. A client may call it first, or just send requests with a version in `_meta`. A server that doesn't support that version replies with `UnsupportedProtocolVersionError`, listing the versions it does support.
+
+**Why a server boundary helps.** Tool code runs in the server's process with the server's credentials. With a remote server, the host never holds the GitHub API key, only a token for the MCP server. Upstream API changes stay inside the server, and tool lists are discovered at runtime, so a new tool appears without an app deploy.
+
+**Governance.** On December 9, 2025 the Linux Foundation announced the **Agentic AI Foundation (AAIF)**. Its founding projects were MCP (from Anthropic), goose (from Block) and AGENTS.md (from OpenAI), and those three companies were the co-founders. Google, Microsoft and AWS joined as platinum members. The MCP maintainers still decide protocol changes through Specification Enhancement Proposals (SEPs). The foundation provides neutral ownership, not technical direction.
+
+## Numbers to know
+
+- **N × M vs N + M:** 4 apps × 10 services = 40 integrations, versus 14 with MCP.
+- **Spec revisions (dated, not semver):** 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25, 2026-07-28. Five versions in under two years.
+- **Deprecation window:** at least 12 months from deprecation before a feature can be removed (feature lifecycle policy adopted in 2026-07-28).
+- **Adoption at the AAIF donation (Dec 2025):** over 97 million monthly SDK downloads and 10,000 active servers, per the MCP blog.
+- **Client-to-server ratio:** 1:1. A host using 5 servers runs 5 clients.
+- **JSON-RPC error codes you'll see:** `-32601` method not found, `-32602` invalid params (also "unknown tool" and "resource not found"), `-32603` internal error. MCP reserves `-32020` to `-32099` for its own errors.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Hand-written function tools in the app | Simplest, no extra process, full control | Copied per app, coupled to upstream APIs | One app, a few tools that only it needs |
+| Your own MCP server | One implementation for every host and agent | A process to run, version and secure | Several apps or teams need the same integration |
+| Vendor's official MCP server | Zero integration code, vendor tracks API changes | You trust third-party code and its tool descriptions | The vendor publishes and maintains one |
+| Plain REST/OpenAPI called by the agent | Reuses existing APIs | No standard discovery, schemas or consent model | Machine-to-machine calls with no LLM choosing tools |
+
+## Failure modes
+
+- **Treating MCP as a security layer.** Teams assume a server is safe because it "speaks MCP". The spec states it cannot enforce security at the protocol level. Tools are arbitrary code execution, and descriptions are untrusted input to your model. Review servers like dependencies, and see [MCP security](/courses/agents-mcp/mcp-security).
+- **Too many servers, too many tools.** Every connected server adds its tool definitions to the prompt. Symptom: worse tool selection and higher input cost. Fix: connect only the servers a task needs, and keep servers narrow.
+- **Version drift.** A 2025-era client meets a 2026-era server, or the reverse. Symptom: "unsupported protocol version" or legacy fallback errors. Fix: pin and test against a spec version, and use an SDK that serves both eras.
+- **Name collisions.** Two servers both expose `search`. Tool names are only unique within one server. Fix: prefix tool names with a server identifier in the host.
+
+## Likely follow-ups
+
+**Isn't MCP just function calling?**
+No. Function calling is how a model asks for a tool in one provider's API. MCP is how the host finds and runs that tool across a process or network boundary. The host still uses function calling to show MCP tools to the model. See [MCP vs function calling vs A2A](/courses/agents-mcp/mcp-vs-function-calling-vs-a2a).
+
+**Why JSON-RPC and not REST?**
+MCP is a small set of method calls with request IDs, notifications and streamed progress. JSON-RPC models that directly and works the same over stdio pipes and HTTP. REST's resource-and-verb model fits a subprocess poorly, and stdio has no URLs.
+
+**Who owns MCP now?**
+Anthropic created it in November 2024 and donated it to the Agentic AI Foundation under the Linux Foundation in December 2025. OpenAI and Block co-founded the foundation. The maintainers still run the spec through the SEP process.
+
+**When would you not use MCP?**
+For a single app with a few tools that nobody else needs, a local function is simpler and faster. MCP pays off when the same integration serves several hosts, or when another team owns the service.
+
+## Common wrong answers
+
+- **"MCP is Anthropic's proprietary protocol."** It is open and has been under the Linux Foundation's Agentic AI Foundation since December 2025. Major model vendors support it.
+- **"MCP replaces function calling."** The host still exposes MCP tools to the model through function calling. MCP standardizes the host-to-tool side.
+- **"The client is the AI app."** The host is the app. A client is one connector inside it, paired with one server.
+- **"MCP needs a handshake and a session first."** That was true up to the 2025-11-25 spec. As of 2026-07-28 every request is self-contained.
+
+## Takeaway
+
+MCP turns N × M bespoke integrations into N clients plus M servers, LSP-style, using JSON-RPC 2.0. Know the three roles, and say which spec version you are describing.
+
+## Further reading
+
+- [MCP specification, 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28)
+- [Linux Foundation: formation of the Agentic AI Foundation](https://linuxfoundation.org/press/linux-foundation-announces-the-formation-of-the-agentic-ai-foundation)
+- [JSON-RPC 2.0 specification](https://www.jsonrpc.org/specification)

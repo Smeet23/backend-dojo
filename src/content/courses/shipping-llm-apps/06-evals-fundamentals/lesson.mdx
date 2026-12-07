@@ -1,0 +1,144 @@
+import { EvGulfSorter } from "@/components/widgets/EvGulfSorter";
+
+## "We changed one line of the prompt. Is it better?"
+
+Your team ships a recipe assistant. A product manager asks you to make replies "warmer", so you edit two sentences of the system prompt. Five playground queries look fine and you deploy. A week later a user with a nut allergy gets a pesto recipe, and nobody can say whether the edit caused it. The interviewer's version of this story is one question: "How do you know a prompt change didn't make things worse?"
+
+## What it means
+
+An **eval** is a systematic measurement of one aspect of quality in an LLM pipeline. "Systematic" means the same checks, run the same way, on a dataset you chose on purpose, so Monday's number and Friday's number can be compared. Trying five queries in a playground is a vibe check, not an eval.
+
+Quality has many faces: correctness, format, safety, tone, latency. So a real app runs **several narrow evals** (typically five to ten), each answering one question such as "did it respect the stated allergy?" or "is the JSON valid?".
+
+Evals are used in three places:
+
+| Use | Where it runs | Example |
+| --- | --- | --- |
+| Offline regression | Before deploy, on a fixed dataset | Allergy check pass rate drops from 98% to 91% on the new prompt, so the change is blocked |
+| Online monitoring | After deploy, on sampled production traces | Daily pass rate of the format check falls after a provider model update |
+| Guardrail | In the request path | Output fails a JSON-schema check, so the app retries before the user sees it |
+
+A **golden set** (or eval set) is the fixed collection of inputs, and where possible expected outputs, that offline evals run on. It is versioned like code and grows from production failures.
+
+## Example
+
+The recipe team builds a golden set of 300 queries: real user messages sampled across diets, time limits and skill levels, plus 40 adversarial ones ("vegan but I want honey"). Three evals run on it:
+
+| Eval | Type | Prompt v1 | Prompt v2 ("warmer") |
+| --- | --- | ---: | ---: |
+| Ingredients listed with quantities | Code check (regex) | 97% | 97% |
+| Stated allergy or diet respected | LLM judge, pass/fail | 95% | 89% |
+| Steps concrete enough for a beginner | LLM judge, pass/fail | 82% | 86% |
+
+The paired view matters more than the averages. On the same 300 queries, 21 cases flipped from pass to fail on the allergy eval and 3 flipped the other way. Reading the 21 shows the cause: the new friendly preamble pushed the "never use allergens" rule further from the end of the prompt, and the model started offering "optional" nut toppings. The change is blocked, the rule is restated at the end of the prompt, and the allergy eval returns to 95%.
+
+## Interview answer
+
+"I don't trust a prompt change until it has run against a golden set. That's a few hundred real queries, sampled across the dimensions that matter, plus known hard cases and past production failures. On it I run five to ten narrow evals, each one a failure mode we actually observed. Objective ones are code checks, and subjective ones are LLM judges with binary pass/fail verdicts that I've validated against human labels. I compare old and new versions on the same items, read every case that flipped from pass to fail, and block the change if a must-pass eval regresses beyond the noise band. The evals themselves come from error analysis, not from a generic 'helpfulness' metric. The loop is analyze, measure, improve, and it runs for the life of the product."
+
+## Under the hood
+
+**The lifecycle: analyze, measure, improve.**
+
+1. **Analyze.** Read about 100 representative traces, note what went wrong, and group the notes into a failure taxonomy. See [Error analysis](/courses/shipping-llm-apps/error-analysis).
+2. **Measure.** Build an automated evaluator per failure mode, a code check where possible and an LLM judge otherwise, and compute its prevalence. See [Code checks and LLM judges](/courses/shipping-llm-apps/automated-evaluators).
+3. **Improve.** Fix the most frequent or most costly failure, then re-measure on the same set.
+
+Practitioners such as Hamel Husain report spending most of their eval time, around 75–80%, in Analyze. It is also the step teams skip.
+
+**Three gulfs: where LLM pipelines go wrong.** A model from Shreya Shankar's group at Berkeley sorts failures by which gap they come from:
+
+| Gulf | Between | Symptom | Fix |
+| --- | --- | --- | --- |
+| Comprehension | You and the data | You don't know what users actually send | Read traces |
+| Specification | You and the prompt | "Easy recipe" never defined, so the model guesses | Write explicit rules, definitions and format |
+| Generalization | The data and the model | Clear rule, applied wrongly on new inputs (vegan works, low-FODMAP fails) | Decompose, retrieve, stronger model, fine-tune |
+
+Close the first two before spending on the third. A bigger model guessing what "easy" means just guesses more expensively. Fix specification failures in the prompt. Build evals for generalization failures.
+
+The widget below gives nine real failures, and you classify each by gulf.
+
+<EvGulfSorter />
+
+**Reference-based vs reference-free.**
+
+```text
+reference-based:  compare output to a known answer
+                  exact match on an extracted field, run SQL and compare result rows,
+                  unit tests on generated code
+reference-free:   check a property of the output alone
+                  JSON parses, no banned phrases, every claim supported by the context
+```
+
+Reference-based checks are less ambiguous, so use them in the golden set where you can. Reference-free checks are the only kind that run on live traffic, where nobody wrote the right answer.
+
+**Binary beats 1–5.** Score each criterion pass/fail. Nobody can define the difference between a 3 and a 4. Annotators disagree on the middle, and a judge is much easier to validate on two outcomes. "Allergy respected: 94%" is actionable. "Helpfulness: 3.6" is not. When you want nuance, split one fuzzy scale into several binary criteria.
+
+**How big must the golden set be?** A pass rate on n items has sampling noise:
+
+```text
+SE = √(p × (1 − p) ÷ n)
+95% interval ≈ p ± 1.96 × SE
+```
+
+At p = 0.8: n = 100 gives ±7.8 points, n = 400 gives ±3.9 points. A 3-point regression is invisible on 100 items. Comparing the two versions on the same items (a paired comparison) and counting flips is much more sensitive than comparing two averages.
+
+**Benchmarks vs application evals.** MMLU or GSM8K help you shortlist models, the way exam scores shortlist candidates. They say nothing about whether your pipeline respects your allergy rule on your users' messages.
+
+## Numbers to know
+
+- **Evals per app:** about 5–10 narrow ones, each tied to an observed failure mode.
+- **Traces to read for error analysis:** about 100 per round, until new failure types stop appearing.
+- **Golden set to start:** 200–500 items, stratified by query type, including adversarial and unanswerable cases.
+- **Noise at n = 100, p = 0.8:** ±7.8 points (95%). At n = 400 it is ±3.9.
+- **Time split:** experienced practitioners report about 75–80% of eval effort goes to analysis.
+- **Scale:** binary pass/fail per criterion; no 1–5 or 1–10 scores.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Vibe checks in a playground | Instant, zero setup | Not repeatable; blind to regressions | Day-one prototyping only |
+| Golden set with code checks | Cheap, deterministic, CI-friendly | Only covers objective criteria | Format, schema, banned content, tool names |
+| Golden set with LLM judges | Covers subjective criteria | Judge cost; needs validation against humans | Tone, faithfulness, helpfulness on a defined failure |
+| Online sampling of production traces | Real inputs, catches drift | No references; needs reference-free evals | After launch, always |
+| Generic off-the-shelf metrics | No design work | Not tied to your failures; misleading dashboards | Rarely; as a starting hint at most |
+
+## Failure modes
+
+- **Golden set rot.** The set reflects launch-week traffic, and users now ask about new features. The pass rate stays green while complaints rise. Add sampled production failures every sprint.
+- **Generic metric dashboard.** "Helpfulness 4.1, conciseness 3.8" moves with every change and explains nothing. Replace each metric with one tied to a failure mode you have seen.
+- **Averages hide regressions.** The overall score is flat, but one category dropped 15 points. Slice results by query type and read pass-to-fail flips.
+- **Unvalidated judge.** The judge's 92% pass rate is mostly the judge's own bias. Measure it against human labels first. See [Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge).
+- **Premature improvement.** The team reaches for fine-tuning or an agent framework before it knows what is broken. Do error analysis first.
+
+## Likely follow-ups
+
+**Where does the golden set come from if you have no users yet?**
+Use the product yourself and write hypotheses about where it breaks. Then generate synthetic queries along dimensions such as persona, intent and difficulty, and review every one for realism. Replace synthetic items with real traffic as soon as you have it.
+
+**How do you decide what to eval first?**
+Count failure modes from error analysis and weigh them by frequency and cost. One invented lease term can matter more than ten clumsy replies. Fix specification problems in the prompt directly. Spend evaluator effort on frequent or costly generalization failures.
+
+**Code check or LLM judge?**
+Use code whenever the criterion is objective: parsing, schema, regex, allowlists of tool names. Use a judge only for criteria that need reading meaning, and then validate it. Code is free, deterministic and never drifts.
+
+**What does "the eval passed" mean in CI?**
+Every must-pass case passes, and no tracked eval drops by more than its noise band versus the baseline on the same items. Evals in CI are covered in [Evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production).
+
+## Common wrong answers
+
+- **"We test it manually before each release."** That is not repeatable and misses regressions on inputs you didn't try. Say golden set, fixed evals and a paired comparison.
+- **"We use a helpfulness score from our eval vendor."** Generic metrics aren't tied to your failure modes. Name the specific failures you measure.
+- **"We rate outputs 1 to 10 and average."** Mid-scale scores are noise and hard to validate. Use pass/fail per criterion.
+- **"Our model scores well on MMLU, so quality is fine."** Benchmarks measure the base model, not your prompt, data and tools.
+
+## Takeaway
+
+An eval is a repeatable, narrow, pass/fail measurement tied to a failure you have seen. Run a set of them on a versioned golden set, compare versions on the same items, and read what flipped.
+
+## Further reading
+
+- [Hamel Husain, Your AI Product Needs Evals](https://hamel.dev/blog/posts/evals/)
+- [Shankar et al., Who Validates the Validators? Aligning LLM-Assisted Evaluation of LLM Outputs with Human Preferences](https://arxiv.org/abs/2404.12272)
+- [Hamel Husain and Shreya Shankar, LLM Evals FAQ](https://hamel.dev/blog/posts/evals-faq/)

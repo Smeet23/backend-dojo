@@ -1,0 +1,155 @@
+import { HldConsumerGroupLab } from "@/components/widgets/HldConsumerGroupLab";
+
+Almost every design round puts a queue somewhere. The interviewer is not checking that you know the word Kafka. They want to hear which kind of broker, what ordering you get, what happens when a consumer crashes, and what you do when consumers fall behind.
+
+## The checkout that fails when email is down
+
+Your checkout calls payment, inventory and email in sequence and returns 200 when all three answer. On sale day the email provider slows to 8 seconds per call. Checkout p99 jumps past 10 seconds and orders fail, even though nothing about the orders was wrong. The interviewer asks: "How would you decouple this, and what guarantees do you lose?"
+
+## What it means
+
+A **message queue** or **event stream** sits between a producer and its consumers. The producer writes a message, the broker stores it durably, and consumers process it when they can. This buys three things:
+
+- **Temporal decoupling.** The consumer can be down; messages wait.
+- **Load levelling.** A burst lands in the broker and drains at the rate consumers sustain.
+- **Fan-out.** One `OrderPlaced` event reaches billing, shipping, email and analytics. Adding a fifth consumer does not touch the producer.
+
+There are two broker designs, and the difference explains most behaviour:
+
+- **Queue-style** (RabbitMQ, SQS): the broker hands each message to one consumer, waits for an ack, then **deletes** it. No replay.
+- **Log-style** (Kafka, Kinesis, Redpanda): messages are appended to a partitioned log and kept for a **retention** period. Consumers pull and track their own **offset**. Reading deletes nothing, so any consumer can rewind and replay.
+
+An **event** is a past-tense, immutable fact (`OrderPlaced`). A **command** (`ChargeCard`) asks one service to act and can be refused. Event-driven architecture means services announce facts and others react, instead of calling each other.
+
+For the single-service view of job queues, workers and retries, see [Task queues and background jobs](/courses/backend/task-queues).
+
+## Example
+
+Checkout commits the order and publishes one event to the `orders` topic, keyed by `order_id`:
+
+```json
+{
+  "event_id": "evt_01J9Z6K4Q",
+  "type": "OrderPlaced",
+  "order_id": "ord_123",
+  "user_id": "u_42",
+  "total": 1200,
+  "currency": "INR"
+}
+```
+
+```text
+topic: orders (12 partitions, RF 3)
+  key ord_123 → hash(key) mod 12 = P7
+
+consumer group "payments"   (6 instances, 2 partitions each)   reads every event
+consumer group "email"      (3 instances, 4 partitions each)   reads every event
+consumer group "analytics"  (2 instances, 6 partitions each)   reads every event
+```
+
+Checkout now returns after the database commit and the broker ack, in tens of milliseconds. If email is slow, only the email group's **lag** grows. Payment and inventory are unaffected. The cost: right after checkout, payment may not have run yet, so the UI says "Order received, confirming payment".
+
+<HldConsumerGroupLab />
+
+The widget has one topic with 4 partitions, a billing group whose size you set from 1 to 6 consumers, and an optional analytics group. Produce a burst with one billing consumer and lag grows. Switch to 4 and it drains. At 6, two consumers sit idle, because a partition has at most one owner per group. Messages with key A always land in P1, in order, and the analytics group reads the same messages without deleting them.
+
+## Interview answer
+
+"I'd put a broker between checkout and its side effects. Checkout writes the order and an outbox row in one transaction, a relay publishes `OrderPlaced` to Kafka keyed by order ID, and payment, email and analytics each run their own consumer group. Order is guaranteed only within a partition, so keying by order ID keeps each order's events in sequence. Delivery is at-least-once: consumers commit offsets after processing, so they must be idempotent, using the event ID as a dedup key in the same transaction as the side effect. Poison messages go to a retry topic, then a dead-letter queue with an alert. I'd alert on consumer lag and autoscale consumers on it, up to the partition count. I'd pick SQS instead if this were a simple work queue on AWS with no replay needs."
+
+## Under the hood
+
+**Partitions and keys.** A topic is split into partitions, each an ordered append-only log on one leader broker plus replicas. The producer picks the partition:
+
+```text
+partition = hash(key) mod partition_count     (same key → same partition → same order)
+no key    → spread for balance (sticky batching in modern Kafka clients)
+```
+
+Changing the partition count changes `hash(key) mod N`, so existing keys move and per-key order breaks across the change. Size partitions for peak up front.
+
+**Consumer groups.** Within a group, each partition is assigned to exactly one consumer. Different groups are independent and each sees every message. That gives work-sharing inside a group and pub/sub between groups. When a member joins, leaves or misses its poll deadline (`max.poll.interval.ms`, 5 minutes by default), the group **rebalances** and the new owner resumes from the last committed offset.
+
+**Delivery semantics come from commit order.**
+
+```text
+commit offset → process     crash in between → message skipped      = at-most-once
+process → commit offset     crash in between → message reprocessed  = at-least-once
+```
+
+**Exactly-once** is exactly-once *effect*, not delivery. A lost ack is indistinguishable from a lost message. Kafka's idempotent producer plus transactions give exactly-once for read-from-Kafka, write-to-Kafka pipelines. Once you charge a card or write to Postgres, you need at-least-once delivery plus an idempotent consumer:
+
+```sql
+BEGIN;
+INSERT INTO processed_events (event_id) VALUES ('evt_01J9Z6K4Q');  -- unique; fails on a duplicate
+INSERT INTO charges (order_id, amount) VALUES ('ord_123', 1200);
+COMMIT;
+```
+
+On the producer side, the **transactional outbox** solves the dual write: insert the event into an `outbox` table in the same transaction as the order, and let a relay or CDC publish it. Covered in depth in [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes).
+
+**Durability.** Each partition has a leader and followers. The in-sync replicas (ISR) are the followers caught up with the leader. With `acks=all`, the leader replies only when every ISR member has the write. Add `min.insync.replicas=2` with replication factor 3, so a write is rejected rather than accepted with one copy.
+
+**Ordering breaks in practice** when a consumer hands one partition's messages to a thread pool, when a failing message goes to a retry topic and later messages for the same key overtake it, or when partitions are added. Shard the worker pool by key, and if per-key order matters, pause the key, not just the message.
+
+**Backpressure.** Pull consumers (Kafka, SQS) only fetch what they can handle, so the backlog piles up in the broker, where it is cheap. Push consumers (RabbitMQ) need a **prefetch** limit, or a slow consumer is flooded. When the producer's buffer fills, `send` blocks or fails, and the API must decide: wait, shed or return 503. If the bottleneck is a downstream database or a rate-limited API, more consumers make it worse. Throttle consumers and let the queue hold the backlog.
+
+**Retries and DLQs.** Transient errors (timeouts, 503s) retry with backoff. **Poison messages** (bad payload, a bug triggered by this data) never succeed and block their partition. Retry a few times, move longer delays to retry topics (retry-1m, retry-10m), then park the message in a **dead-letter queue** with its error and attempt count. Alert on DLQ arrivals and keep a redrive procedure. SQS does this natively with `maxReceiveCount`.
+
+## Numbers to know
+
+- **Kafka default retention:** 7 days (`log.retention.hours=168`). Size-based limits and log compaction (keep the latest value per key) are alternatives.
+- **SQS retention:** 4 days by default, up to 14. Visibility timeout defaults to 30 seconds; set it above worst-case processing time.
+- **Durable Kafka config:** replication factor 3, `acks=all`, `min.insync.replicas=2`, unclean leader election off. Tolerates one broker loss with no lost acknowledged writes. Since Kafka 3.0, producers default to `acks=all` with idempotence on.
+- **Partition sizing:** partitions ≥ peak msg/s ÷ per-consumer msg/s. 60,000 msg/s at 2,500 per consumer needs at least 24 partitions; add headroom.
+- **Drain time:** backlog ÷ (consume rate − produce rate). A 3.6M backlog with consumers at 5,000/s and producers at 2,000/s drains in 3.6M ÷ 3,000 = 1,200 s, which is 20 minutes.
+- **Kafka 4.0 (2025)** removed ZooKeeper; metadata runs on KRaft, a Raft-based controller quorum.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Kafka (log) | Replay, many independent consumer groups, per-key order, very high throughput | Operationally heavy; parallelism capped by partitions; no native per-message delay | The stream is the product: events, CDC, analytics, many readers |
+| RabbitMQ (queue) | Rich routing, per-message ack, priorities | Deleted on ack, no replay; order weakens with competing consumers | Task distribution with routing rules |
+| SQS (+ SNS for fan-out) | Zero ops, scales automatically, built-in DLQ | Standard queues have no ordering and can duplicate; FIFO has lower throughput | A reliable work queue on AWS |
+| Direct sync call | Simple, immediate answer, one trace | Coupling, cascading failure, latency adds up | The caller needs the result now |
+
+## Failure modes
+
+- **Growing lag.** Consumers cannot keep up; the age of the oldest message climbs. Alert on lag and oldest-message age, scale consumers up to the partition count, or add partitions before the next peak.
+- **Rebalance storms.** One slow message exceeds the poll deadline, the consumer is kicked out, and the group rebalances in a loop. Symptom: throughput collapses and the logs show repeated rebalances. Bound per-message work, lower the batch size, or raise the poll interval.
+- **Duplicate side effects.** Customers are charged twice after a deploy or crash. Cause: at-least-once delivery with a non-idempotent consumer. Fix: dedup on event ID in the same transaction, and pass idempotency keys to external APIs.
+- **Poison message blocks a partition.** Lag grows on one partition only while the others are fine. Fix: bounded retries, then DLQ.
+- **Silent DLQ.** Messages pile up in a DLQ nobody watches, which is slower data loss. Every DLQ needs an alert, an owner and a redrive plan.
+- **Hot partition.** One key (a celebrity user, a big tenant) takes most traffic, so one consumer is pegged while the others idle. Use a better key, or salt the hot key and accept weaker ordering for it.
+
+## Likely follow-ups
+
+**How do you guarantee ordering?**
+Only per partition. Key by the entity whose events must stay ordered, usually the order or user ID. Keep one partition single-threaded per key inside the consumer. A global order means one partition and one consumer, a hard ceiling, and the business rarely needs it.
+
+**Can you get exactly-once delivery?**
+Not across a network to a consumer with side effects. Kafka transactions give exactly-once within Kafka-to-Kafka pipelines. For a database or payment API I rely on at-least-once plus an idempotent consumer, and an outbox on the producer side.
+
+**Kafka or SQS for this design?**
+Kafka if several teams consume the same stream, need replay or need per-key order at high volume. SQS if it is a work queue that one service drains, I am on AWS, and I want no operations. For fan-out on AWS, SNS publishes to one SQS queue per consumer.
+
+**What happens if consumers fall behind for an hour?**
+The backlog sits safely in the broker within retention. I autoscale consumers on lag up to the partition count. If the real bottleneck is a downstream database, I keep consumer concurrency capped and let the queue absorb it, and I check that retention outlasts the worst expected backlog.
+
+## Common wrong answers
+
+- **"Kafka guarantees order."** Only within a partition. Unkeyed messages or added partitions break per-entity order.
+- **"Just add more consumers."** Consumers beyond the partition count sit idle, and more consumers overload a shared downstream bottleneck.
+- **"We'll use exactly-once so we don't need idempotency."** Exactly-once stops at the broker's boundary. Your database and payment provider are outside it.
+- **"Fire and forget."** The producer must still wait for the broker's durable ack, and must use an outbox so the DB commit and the event cannot diverge.
+
+## Takeaway
+
+Pick log or queue by whether you need replay and many readers, key for per-entity order, assume at-least-once with idempotent consumers, and watch lag and the DLQ.
+
+## Further reading
+
+- [Apache Kafka documentation: design](https://kafka.apache.org/documentation/#design)
+- [Amazon SQS dead-letter queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html)
+- [Martin Fowler, What do you mean by "Event-Driven"?](https://martinfowler.com/articles/201701-event-driven.html)

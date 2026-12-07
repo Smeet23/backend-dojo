@@ -1,0 +1,137 @@
+import { EvPromptCacheCalculator } from "@/components/widgets/EvPromptCacheCalculator";
+
+"The LLM bill doubled this month. Cut it." Interviewers ask this because the wrong answer is to reach for a cheaper model first. The right answer starts with measurement, then applies four levers in order of risk: caching, batch, shorter outputs and smaller models.
+
+## The bill doubled and nobody knows why
+
+Your support copilot costs $18,000 a month, up from $9,000. Finance asks which feature caused it. The provider dashboard shows one number per API key, and every feature shares the same key. You can't cut what you can't attribute, so the first week goes to tagging every call.
+
+## What it means
+
+**Cutting LLM cost** means delivering the same measured quality for fewer dollars per successful task. It has two halves:
+
+1. **Attribution.** Record tokens and dollars for every call, tagged by feature, tenant, model and prompt version, so you know where the money goes.
+2. **Levers.** Apply the cheapest safe change to the biggest line item, then rerun your evals to prove quality held.
+
+Cost work starts only when quality is under control. A cheaper wrong answer is not a saving. And every lever is a pipeline change, so the eval suite from [Evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production) is what makes it safe.
+
+## Example
+
+A leasing assistant has a 3,000-token system prompt (rules, tool schemas, examples) and about 500 tokens of variable input per request. It writes 300 output tokens and serves 100,000 requests a day. Illustrative prices: $3 per million input tokens, $15 per million output, cached input at 90% off ($0.30 per million).
+
+| Per day | No caching | Static prefix cached |
+| --- | ---: | ---: |
+| Prefix: 300M tokens | $900 | $90 |
+| Variable input: 50M tokens | $150 | $150 |
+| Output: 30M tokens | $450 | $450 |
+| **Total** | **$1,500** | **$690** |
+
+Caching cuts the bill 54%. Output is now the biggest line, so the next lever is shorter answers. If the prompt put the user's message first, the prefix would never match and you would still pay $1,500.
+
+The calculator below uses the same illustrative prices. Its sliders set static prefix tokens, variable tokens, output tokens, requests per day and cache hit rate. You can pick a 50%, 75% or 90% discount and toggle between a static-first layout and a user-input-first layout. Watch the input line collapse and the output line stay put.
+
+<EvPromptCacheCalculator />
+
+## Interview answer
+
+"First I find where the money goes. I tag every LLM call with feature, tenant, model and prompt version, record input, cached and output tokens from the usage field, and multiply by a price table. Usually one or two features are most of the bill. Then I apply levers by risk. Prompt caching: put static content first so the prefix is billed at about a tenth of the input rate. Batch: move offline work like evals and backfills to the batch API at half price. Output: cap max tokens and ask for terse formats, because output costs four to five times input. Routing: send easy requests to a small model, or cascade and escalate only low-confidence ones. Every change goes through the eval suite, and I report cost per successful task, not cost per call."
+
+## Under the hood
+
+**Per-feature attribution.** Every provider returns token counts on each response. Log them with your own tags:
+
+```python
+usage = resp.usage  # provider SDK response
+event = {
+    "feature": "ticket_summary",       # set by the caller, not guessed later
+    "tenant_id": tenant_id,
+    "model": resp.model,
+    "prompt_version": "ticket_summary@14",
+    "input_tokens": usage.input_tokens,
+    "cached_input_tokens": usage.cache_read_input_tokens,  # field name varies by provider
+    "output_tokens": usage.output_tokens,
+}
+event["cost_usd"] = price(event)  # versioned price table, per model
+```
+
+In OpenTelemetry these map to GenAI span attributes such as `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`. A gateway such as LiteLLM can stamp the tags centrally (see [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks) and [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability)). Then group by feature and sort. Divide by successful tasks, not calls, because retries and failed agent loops are real spend.
+
+**Lever 1: prompt caching.** The provider keeps the KV cache of a prefix it has seen and bills a repeat at a discount. Reuse stops at the first differing token. So put system prompt, tool definitions and examples first, and retrieved documents, history and the user message last. Keep the prefix byte-identical: no timestamps or user names at the top, and deterministic tool order. On Anthropic's API (as of late 2026), cache reads cost 0.1× the base input price on most models, writes cost 1.25× for the default 5-minute lifetime, and a prompt must pass a model-specific minimum (512 to 4,096 tokens) to be cached. OpenAI caches automatically from 1,024 tokens. Discounts, lifetimes and minimums change often, so check the docs. Depth is in [Caching for LLM apps](/courses/shipping-llm-apps/caching-llm-apps).
+
+**Lever 2: batch APIs.** Upload a file of requests and get results later at about 50% off. OpenAI's Batch API has a 24-hour completion window. Anthropic's Message Batches finish most batches within an hour and expire them at 24 hours. Bedrock batch runs at 50% of on-demand, and on-demand traffic takes priority over it. Good fits: nightly LLM-judge runs, backfilling embeddings or summaries, bulk classification. Bad fit: anything a user is waiting for.
+
+**Lever 3: fewer tokens.** Input: trim retrieved chunks from 20 to the 5 that matter (a reranker helps), window or summarize chat history, and summarize a long shared document once with a cheap model. Output: set `max_tokens`, ask for a fixed short schema, and drop "explain your reasoning" where nobody reads it. Reasoning models bill hidden thinking tokens as output, so set a low reasoning effort on easy calls.
+
+**Lever 4: smaller models.** List every call in the pipeline and ask which ones need the flagship. Intent classification, extraction and query rewriting often pass evals on a small model. For mixed traffic, use a **cascade**: a cheap proxy answers first and the expensive oracle sees only low-confidence cases.
+
+```text
+cascade cost = N × proxy_cost + (1 − keep_rate) × N × oracle_cost
+
+10,000 queries, proxy $0.0002, oracle $0.01
+  oracle only              = $100
+  proxy keeps 70%          = $2 + 3,000 × $0.01 = $32
+  proxy keeps 10%          = $2 + 9,000 × $0.01 = $92   (barely a saving)
+```
+
+For classification, confidence comes from the label logprobs: exponentiate, normalize over the valid labels, take the chosen label's share. Tune the threshold on a labeled dev set: pick the lowest threshold that meets your agreement target with the oracle, per predicted class.
+
+## Numbers to know
+
+- **Output vs input price:** output usually costs about 4–5× input per token (see [Token pricing](/courses/llm-fundamentals/token-pricing)).
+- **Batch discount:** about 50% on OpenAI, Anthropic, Azure Global Batch and Bedrock batch, with up to 24 hours of latency.
+- **Cache reads:** about 0.1× the input price on current Anthropic and OpenAI models as of late 2026. Older models and other providers range from 50% to 90% off.
+- **Cache writes:** 1.25× the input price for Anthropic's 5-minute lifetime, 2× for 1 hour. A prefix used once costs more with caching than without.
+- **Caching break-even:** with 1.25× writes and 0.1× reads, a prefix pays for itself on its second use within the cache lifetime.
+- **Small vs flagship model:** often 10× or more cheaper per token. Only your evals say whether it passes.
+- **Cascade rule:** it saves money only if the proxy keeps most traffic, because escalations pay for both calls.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompt caching | Input cost down up to ~90% on the prefix, lower TTFT | Reorder the prompt; writes cost extra; cache expires in minutes | Long static prefix, steady traffic |
+| Batch API | ~50% off everything | Hours of latency, no streaming | Offline evals, backfills, bulk labeling |
+| Shorter outputs and inputs | Savings on every call | Risk of cutting context the model needed | Verbose prompts, over-retrieval, chatty answers |
+| Smaller model for a step | 10× or more cheaper for that step | Silent quality loss if not re-evaluated | Narrow steps: classify, extract, rewrite |
+| Cascade | Pays flagship price only on hard cases | Labeled dev set, threshold tuning, drift | Mixed easy and hard traffic with a confidence signal |
+| Self-hosting | Low cost per token at high utilization | GPUs, on-call, idle capacity | High steady volume (see [Managed APIs vs self-hosting](/courses/shipping-llm-apps/managed-apis-vs-self-hosting)) |
+
+## Failure modes
+
+- **Cache hit rate near zero.** Cost didn't drop after "enabling caching." Check the cached-token field in usage. The usual cause is a dynamic value at the top: a timestamp, a user name or tools serialized in random order. Move it below the static block.
+- **Paying for cache writes.** Traffic is too sparse, so entries expire before reuse and every request pays the 1.25× write. Notice it when cache-creation tokens exceed cache-read tokens. Use a longer lifetime or stop marking that prefix.
+- **Silent quality drop after routing.** Cost fell 60% and complaints rose a month later. The small model was only checked on a few demos. Run the full eval set before the switch, and keep monitoring online scores per route.
+- **Cost per call fell, cost per task rose.** A cheaper model needs more retries or agent steps. Track dollars per successful task, not per request.
+- **Retry storms.** A provider outage triggers unbounded retries and doubles a day's spend. Cap retries with a retry budget (see [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries)).
+- **Runaway tenant or agent loop.** One customer's script or a looping agent burns thousands of dollars overnight. Set per-tenant budgets and max agent steps, and alert on cost per hour by tag.
+
+## Likely follow-ups
+
+**How would you cut this bill by 5×?**
+Attribute first, then stack levers on the top line items. Caching a long prefix can halve a bill on its own, batch halves offline work, tighter outputs cut the most expensive token type, and routing moves the bulk of easy traffic to a model ten times cheaper. Each step is gated by the eval suite.
+
+**When does prompt caching not help?**
+When the prefix is short (below the provider's minimum), changes on every request, or is reused too rarely to outlive the cache lifetime. It also does nothing for output tokens. Then the bill is output-bound or variable-input-bound, and you need shorter answers or less retrieved context.
+
+**How do you know the small model is good enough?**
+Run it through the same eval set as the large one, per step, and compare pass rates on your failure taxonomy, not on a general benchmark. Ship it behind a flag to a slice of traffic and watch online metrics. If one class of input fails, route only that class to the large model.
+
+**Isn't a cascade slower?**
+Escalated requests pay two calls of latency. If the proxy keeps 80% of traffic, the median gets faster and only the tail slows. If latency matters more, use a router that picks one model up front, at the cost of no second chance.
+
+## Common wrong answers
+
+- **"Switch everything to the cheapest model."** Without per-step evals you trade cost for silent quality loss. Route per step, backed by measurements.
+- **"Turn on caching and we're done."** Caching only works on an identical prefix that is reused within the lifetime. Layout, minimum length and hit rate decide the saving.
+- **"Batch the chat endpoint."** Batch has hours of latency. It is for offline work, not users waiting for an answer.
+- **"Optimize cost per request."** Retries, extra agent steps and failed tasks hide there. The metric is cost per successful task at a fixed quality bar.
+
+## Takeaway
+
+Attribute tokens to features first, then apply caching, batch, shorter outputs and smaller models in that order. Prove each change with evals and report cost per successful task.
+
+## Further reading
+
+- [Anthropic: Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+- [OpenAI: Batch API](https://developers.openai.com/api/docs/guides/batch)
+- [Chen, Zaharia and Zou, FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance](https://arxiv.org/abs/2305.05176)

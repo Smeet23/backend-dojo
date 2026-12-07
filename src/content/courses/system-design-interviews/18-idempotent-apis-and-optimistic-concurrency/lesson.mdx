@@ -1,0 +1,180 @@
+import { HldIdempotencyKeyLab } from "@/components/widgets/HldIdempotencyKeyLab";
+
+Two bugs show up in every write API: the duplicate (a retry does the work twice) and the lost update (two writers overwrite each other). Idempotency keys fix the first. Version checks, ETags and `If-Match` fix the second.
+
+## The double charge and the vanished edit
+
+A customer taps "Pay ₹2,000". The server charges the card, but the response is lost when the phone switches networks. The app retries and the customer is charged twice. On the same day, two support agents open the same ticket, each edits a different field and saves. The second save silently erases the first agent's change.
+
+## What it means
+
+An operation is **idempotent** when doing it twice has the same effect as doing it once. GET, PUT and DELETE are idempotent by HTTP semantics. POST and PATCH are not guaranteed to be. A timeout tells the client nothing about whether the work happened, so a retry is only safe if the endpoint is idempotent.
+
+An **idempotency key** makes a POST idempotent. The client generates one unique key per logical action and sends it on every retry. The server stores the response against the key and replays it for repeats instead of doing the work again.
+
+**Optimistic concurrency** prevents lost updates without holding locks. Each resource carries a version. A writer says "apply this only if the version is still N". If someone else wrote first, the update is rejected and the writer must re-read and retry. Over HTTP the version is an **ETag**, and the condition is the `If-Match` header.
+
+## Example
+
+Creating a payment with a key:
+
+```http
+POST /v1/payments HTTP/1.1
+Idempotency-Key: 6f1c2b7e-8d4a-4e1f-9b2a-3c5d7e9f0a12
+Content-Type: application/json
+
+{"amount": 200000, "currency": "INR", "source": "card_8x2"}
+
+HTTP/1.1 201 Created
+{"id": "pay_77", "status": "succeeded"}
+```
+
+The response is lost and the client retries with the same key. The server finds the completed key and replays the stored `201` with `pay_77`. The card is charged once, and the client sees the same payment ID it would have seen the first time.
+
+Updating a ticket safely:
+
+```http
+GET /v1/tickets/88 HTTP/1.1
+
+HTTP/1.1 200 OK
+ETag: "v7"
+{"id": 88, "status": "open", "assignee": "asha"}
+
+PATCH /v1/tickets/88 HTTP/1.1
+If-Match: "v7"
+{"status": "resolved"}
+
+HTTP/1.1 412 Precondition Failed
+```
+
+The other agent saved first and moved the ticket to `"v8"`, so this write is rejected. The client re-reads, shows the merged state and lets the agent resubmit with `If-Match: "v8"`.
+
+<HldIdempotencyKeyLab />
+
+The widget is a payment server with three key-handling modes: no key, check-then-insert, and an atomic claim with a request hash and a 24-hour TTL. Try each against a lost-response retry, a double-click, a reused key with a new amount, and a retry two days later, and watch how many times the card is charged.
+
+## Interview answer
+
+"For creates I require an `Idempotency-Key` header, a UUID the client generates once per user action and reuses on every retry. The server claims the key atomically with an insert on a unique `(account_id, key)` constraint, stores a hash of the request, does the work, then saves the response in the same transaction as the business row. A repeat with a completed key gets the stored response replayed. A repeat while the first is still running gets 409. The same key with a different body gets 422. Keys live at least 24 hours, longer than any client retry window. I pass a derived key to the payment provider too, because idempotency has to hold end to end. For updates I prevent lost writes with a version column: the API returns it as an ETag, the client sends `If-Match`, and the UPDATE runs with `WHERE version = N`. Zero rows updated means someone else won, so I return 412 and the client re-reads."
+
+## Under the hood
+
+**The key table.**
+
+```sql
+CREATE TABLE idempotency_keys (
+  account_id    BIGINT NOT NULL,
+  idem_key      TEXT   NOT NULL,
+  request_hash  TEXT   NOT NULL,          -- method + path + body
+  status        TEXT   NOT NULL,          -- in_progress | completed
+  response_code INT,
+  response_body JSONB,
+  locked_until  TIMESTAMPTZ,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, idem_key)
+);
+```
+
+Scope keys per account, so one customer can never replay another's response.
+
+**The request flow.**
+
+```text
+1. INSERT (account, key, hash, 'in_progress') ON CONFLICT DO NOTHING
+2. Inserted?          → we own the key, do the work
+3. Row existed:
+     hash differs     → 422, key reused for a different request
+     completed        → replay the stored status and body
+     in_progress      → 409, retry shortly
+4. One transaction: write the payment AND mark the key completed with the response
+```
+
+The insert is the gate. "SELECT, then INSERT if missing" is a check-then-act race: two copies of a double-click both see no key and both charge the card. A unique constraint, or Redis `SET key value NX`, lets exactly one request win.
+
+**Crash in the middle.** If the owner dies after charging but before marking the key completed, the key is stuck `in_progress`. Store `locked_until` so a later retry can take over once the lock expires. The takeover is safe only because the call to the card network carried the same key, so the provider returns the original charge.
+
+**What to store for errors.** Cache success and deterministic 4xx results, such as a declined card. For a 5xx before any side effect, many designs release the key so the client can retry. Stripe's v1 API takes a stricter line: once the endpoint starts executing, it saves the first response, including 500 errors. Either way, say which policy you chose and why.
+
+**Other routes to idempotency.** A client-chosen ID turns create into `PUT /orders/{uuid}`. A unique index on `(user_id, invoice_id)` blocks a second "pay invoice". Absolute writes (`status = 'shipped'`) are idempotent where relative ones (`balance = balance + 100`) are not. A conditional update (`WHERE status = 'paid'`) can succeed only once.
+
+**Exactly-once effects.** Exactly-once delivery is impossible over an unreliable network, because the acknowledgment can be lost too. What you build is:
+
+```text
+at-least-once delivery  +  idempotent processing  =  exactly-once effect
+```
+
+Kafka's idempotent producer, queue-consumer dedupe tables and HTTP idempotency keys are all this one idea.
+
+**Optimistic concurrency in SQL.**
+
+```sql
+UPDATE tickets
+SET status = 'resolved', version = version + 1
+WHERE id = 88 AND version = 7;
+-- 1 row: success, new ETag "v8"
+-- 0 rows: someone else wrote first → 412 (HTTP) or re-read and retry (internal)
+```
+
+**ETag rules.** RFC 9110 defines `If-Match`. If the current ETag does not match, the server must not apply the change and returns `412 Precondition Failed`. `If-Match` uses strong comparison, so weak ETags (`W/"..."`) do not work for it. A server can return `428 Precondition Required` (RFC 6585) to force clients to send the header. The same pattern appears elsewhere: Kubernetes rejects stale `resourceVersion` updates with 409 Conflict, and DynamoDB uses condition expressions on a version attribute.
+
+**Optimistic vs pessimistic.** `SELECT ... FOR UPDATE` holds a row lock for the transaction. That is fine for milliseconds of server work. It is wrong for a human editing a form for two minutes, and wrong across an HTTP round trip. Under heavy contention on one row, though, optimistic writers keep losing and retrying, and a lock or a queue does better.
+
+## Numbers to know
+
+- **Key TTL:** at least 24 hours. Stripe may prune v1 keys once they are at least 24 hours old. Make the TTL longer than your clients' longest retry window.
+- **Key format:** UUID v4 (122 random bits). Stripe accepts keys up to 255 characters.
+- **Storage estimate:** 2,000 keyed writes/s × 86,400 s × about 1 KB per record ≈ 173 GB held for a 24-hour TTL.
+- **Status codes:** 409 for "same key in progress", 422 for "same key, different body", 412 when `If-Match` fails, 428 when the header is required but missing.
+- **Retry window for clients:** user-facing retries finish within seconds; mobile apps that resume next morning need keys persisted on the device.
+- **Optimistic retries:** cap at about 3 automatic retries before surfacing a conflict to the user.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Idempotency key in the same SQL DB | Key and effect commit atomically | Extra writes on the main DB | Payments, orders, anything with money |
+| Idempotency key in Redis | Fast, built-in TTL, `SET NX` | Not transactional with the DB, can lose keys on failover | Fast path or lock in front of a durable record |
+| Client-chosen resource ID (`PUT /orders/{uuid}`) | No key table at all | Client must generate IDs, PUT semantics | Simple creates |
+| Optimistic concurrency (version, ETag) | No locks held, works across HTTP | Losers must re-read and retry | Low contention, human edit cycles |
+| Pessimistic lock (`FOR UPDATE`) | No wasted retries | Blocks others, deadlock risk | Short server-side transactions on hot rows |
+| Last write wins | Simplest | Silently loses updates | Data where any recent value is fine |
+
+## Failure modes
+
+- **Double charge on double-click.** Symptom: two payments milliseconds apart with the same key. Cause: check-then-insert. Fix: claim the key with a unique constraint or `SET NX`.
+- **Every retry gets 409 forever.** Cause: the owner crashed and the key is stuck `in_progress`. Fix: `locked_until` with takeover, plus a downstream key so takeover cannot double-charge.
+- **Duplicates after a day.** Symptom: an app reopened next morning creates a second order. Cause: TTL shorter than the client's retry window. Fix: longer TTL.
+- **Wrong response replayed.** Cause: a buggy client reused a key for a different amount. Fix: store a request hash and return 422 on mismatch.
+- **Silent overwrites.** Symptom: support complains edits vanish. Cause: PATCH without a version check. Fix: ETag plus `If-Match`, and 428 if it is missing.
+- **Conflict storm.** Symptom: high 412 rate on one hot record, such as a shared counter. Fix: atomic increments in SQL, or serialize writes through a queue.
+
+## Likely follow-ups
+
+**Who generates the key, and when?**
+The client generates it once per user action, when the user taps Pay, and stores it with the pending operation. A new key per retry would make every retry look like a new payment. The server cannot generate it, because only the client knows whether a request is a retry.
+
+**Is idempotency on my API enough?**
+No. If your handler calls a payment provider without its own idempotency key, a takeover after a crash charges twice. Pass a key derived from the client's key to every downstream call that has side effects.
+
+**How do ETags differ for caching and for concurrency?**
+For caching, the client sends `If-None-Match` and gets `304 Not Modified` if nothing changed. For concurrency, it sends `If-Match` on a write and gets `412` if something changed. Same validator, opposite questions.
+
+**What if contention is high?**
+Optimistic concurrency wastes work when most writers lose. For a hot row, use an atomic SQL update (`stock = stock - 1 WHERE stock > 0`), a short pessimistic lock, or a single-writer queue per key.
+
+## Common wrong answers
+
+- **"POST is idempotent if I check whether the record exists first."** That is a race. Use an atomic claim on a unique key.
+- **"Exactly-once delivery solves duplicates."** It does not exist over a lossy network. Build at-least-once delivery plus idempotent processing.
+- **"Use the request body hash as the key."** Two genuine ₹2,000 payments have the same body. The key identifies intent and must come from the client.
+- **"Lock the row while the user edits."** Locks held across HTTP and human think time block everyone. Use a version and `If-Match`.
+
+## Takeaway
+
+Duplicates are fixed with a client-generated key, an atomic claim and a stored response, end to end. Lost updates are fixed with a version the client must echo back, and a 412 when it is stale.
+
+## Further reading
+
+- [Stripe API reference, Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [IETF draft, The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+- [RFC 9110, HTTP Semantics: conditional requests](https://www.rfc-editor.org/rfc/rfc9110.html#name-conditional-requests)

@@ -1,0 +1,200 @@
+import { LgToolLoopStepper } from "@/components/widgets/LgToolLoopStepper";
+
+## The agent that searched 40 times
+
+Your research agent works fine in demos. In production, one session costs 30x the median. The trace shows `search_docs("refund policy 2024")` called 40 times in a row, each returning `[]`. The search tool threw an exception the first time, your wrapper swallowed it, and the model kept retrying the only thing it could think of. Nothing stopped the loop except the request timeout. The interviewer's question: "Walk me through your tool-calling loop. How do you stop runaway loops and handle tool errors?"
+
+## What it means
+
+The **agent loop** is the program that turns a tool-calling model into an agent:
+
+1. Send the model the conversation, the system prompt and the tool schemas.
+2. If the response contains tool calls, run them in your code.
+3. Append the model's response and the tool results to the history.
+4. Repeat until the model answers without calling a tool, or a limit trips.
+
+The mechanics of one tool call are in the primer, [Tool calling, agents and prompt injection](/courses/llm-fundamentals/tool-calling-and-prompt-injection). This lesson is about the loop around it, which is where production agents break. A loop you would defend in an interview has four guards:
+
+- **Step limit.** A maximum number of model calls per task, plus a token or cost budget.
+- **Errors as observations.** A failing tool returns an error message to the model as a tool result. It does not crash the loop, and it is not swallowed.
+- **Loop detection.** The loop notices repeated identical calls and intervenes.
+- **A defined exit.** Every way out (done, limit, refusal, truncation) returns a clear status to the caller.
+
+## Example
+
+Here is a complete loop against one provider API, the Anthropic Messages API in Python, with no framework. The OpenAI Responses API has the same shape: `function_call` items with a `call_id` come back, and you send `function_call_output` items with the same `call_id`.
+
+```python
+import json
+from collections import Counter
+import anthropic
+from jsonschema import validate, ValidationError
+
+client = anthropic.Anthropic()
+MODEL = "claude-opus-5-5"         # any tool-capable model; check current model ids
+MAX_STEPS = 12                    # model calls per task
+MAX_INPUT_TOKENS = 200_000        # budget across the whole run
+REPEAT_LIMIT = 3                  # identical calls before we intervene
+
+def run_tool(name: str, args: dict) -> tuple[str, bool]:
+    """Returns (content, is_error). Never raises."""
+    tool = TOOLS.get(name)
+    if tool is None:
+        return f"Unknown tool '{name}'. Available: {', '.join(TOOLS)}.", True
+    try:
+        validate(args, tool.schema)
+    except ValidationError as e:
+        return f"Invalid arguments for {name}: {e.message}. Fix them and retry.", True
+    try:
+        return tool.fn(**args), False
+    except TimeoutError:
+        return f"{name} timed out after {tool.timeout_s}s. Try a narrower query.", True
+    except Exception as e:  # log the traceback; give the model a short, actionable message
+        log.exception("tool failed", extra={"tool": name})
+        return f"{name} failed: {type(e).__name__}. Do not retry the same call.", True
+
+def agent(task: str) -> dict:
+    messages = [{"role": "user", "content": task}]
+    seen = Counter()
+    used = 0
+    for step in range(MAX_STEPS):
+        resp = client.messages.create(model=MODEL, max_tokens=16000, system=SYSTEM,
+                                      tools=TOOL_SCHEMAS, messages=messages)
+        used += resp.usage.input_tokens
+        if resp.stop_reason == "end_turn":
+            return {"status": "done", "answer": text_of(resp), "steps": step + 1}
+        if resp.stop_reason in ("max_tokens", "refusal"):
+            return {"status": resp.stop_reason, "answer": text_of(resp), "steps": step + 1}
+
+        messages.append({"role": "assistant", "content": resp.content})  # full content, not just text
+        results = []
+        for call in (b for b in resp.content if b.type == "tool_use"):
+            key = (call.name, json.dumps(call.input, sort_keys=True))
+            seen[key] += 1
+            if seen[key] >= REPEAT_LIMIT:
+                content, is_error = (f"You have called {call.name} with these exact arguments "
+                                     f"{seen[key]} times. Change the arguments, use another tool, "
+                                     "or answer with what you have."), True
+            else:
+                content, is_error = run_tool(call.name, call.input)
+            results.append({"type": "tool_result", "tool_use_id": call.id,
+                            "content": content, "is_error": is_error})
+        messages.append({"role": "user", "content": results})  # all results in ONE message
+
+        if used > MAX_INPUT_TOKENS:
+            break
+    return wrap_up(messages)  # final call with tools disabled: summarize progress, status "limit"
+```
+
+`wrap_up` makes one last call with `tool_choice={"type": "none"}`, asking the model to report what it found and what is missing. The caller gets a partial answer with `status: "limit"`, not a silent timeout.
+
+Step through the same loop drawn as a graph below. Pick the two-tool question and step through with the back edge from the tools node to the model turned off, then on. Without the edge, the run ends after the first tool result and the model never sees the price. With it, the model chains a second call and writes the answer. That back edge is the `for` loop above.
+
+<LgToolLoopStepper />
+
+## Interview answer
+
+"The loop is: call the model with history and tool schemas; if it returns tool calls, validate the arguments, run them in my code and append the results; repeat until it answers in plain text. I add four guards. A step limit and a token budget, sized from traces of successful runs, and when they trip I make one last call with tools disabled so the user gets a partial answer and a status. Tool errors go back to the model as tool results flagged as errors, with a short message saying what to change, so it can recover instead of crashing or retrying blindly. Loop detection: I count identical name-and-argument pairs, and on the third repeat I return an observation telling the model to change approach, then stop if it continues. And every exit returns a status, so done, limit, refusal and truncation look different in my metrics."
+
+## Under the hood
+
+**Message protocol.** With the Messages API, a tool-calling turn ends with `stop_reason: "tool_use"`. You append the assistant's full `content` (it may hold text, thinking and several `tool_use` blocks), then one user message holding one `tool_result` per call, each matched by `tool_use_id`. Return all parallel results in a single message. Mark failures with `is_error: true` rather than dropping them, because the API expects a result for every call.
+
+**Stop reasons you must handle.**
+
+| Stop reason | Meaning | Loop action |
+| --- | --- | --- |
+| `tool_use` | Model wants tools run | Execute, append results, continue |
+| `end_turn` | Model is done | Return the answer |
+| `max_tokens` | Output cut off mid-response | Raise `max_tokens` or return truncated status; never parse a cut-off tool call |
+| `refusal` | Safety classifier declined | Return refusal status, don't retry blindly |
+
+**Cost of a run.** Every model call re-sends the whole history, so input tokens grow quadratically with steps:
+
+```text
+total input tokens ≈ n · P + s · n(n − 1) / 2
+n = model calls, P = fixed prefix (system + tool schemas), s = tokens added per step
+```
+
+A runaway loop that hits `n = 25` with `P = 4,000` and `s = 600` costs `100,000 + 180,000 = 280,000` input tokens. Prompt caching cuts the price of the prefix but not the growth. See [Prompt caching](/courses/llm-fundamentals/prompt-caching).
+
+**Errors as observations.** Three kinds of error come back to the model, each with an actionable message:
+
+- **Unknown tool or invalid arguments.** "Invalid arguments: `date` must be YYYY-MM-DD." The model fixes the call on the next step.
+- **Tool execution failure.** Timeout, 404, permission denied. Say what happened and whether retrying can help.
+- **Policy refusal.** "This tool can't refund more than $50 without approval." The model can explain this to the user.
+
+Keep the traceback in your logs, not in the context. A stack trace is noise to the model and leaks internals.
+
+Infrastructure errors from the model API itself (429, 5xx, timeouts) are different. Retry those with backoff in the client, outside the agent's reasoning, as covered in [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries).
+
+**Loop detection.** Three practical detectors, cheapest first:
+
+1. **Exact repeats.** Count `(tool name, canonical JSON args)`. Three identical calls is a strong signal.
+2. **No progress.** The last k tool results are empty or identical, or no new information has arrived in k steps.
+3. **Oscillation.** A–B–A–B patterns, such as opening and closing the same file.
+
+On detection, first inject an observation telling the model what it's doing. If it continues, stop with `status: "loop"`. Log the trace, since a loop usually means a tool or description bug, not just a bad model day.
+
+**Sizing the step limit.** Look at successful runs in your traces and set the limit comfortably above their high percentile. A limit too low cuts off legitimate long tasks. A limit too high only bounds the damage.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Runaway loop, n = 25, P = 4,000, s = 600 | 280,000 input tokens |
+| Exact-repeat threshold | intervene on the 3rd identical call |
+| Tool results per turn | one user message holding all of them |
+| Tool output cap (Claude Code default, Sep 2025) | 25,000 tokens per tool response |
+| Reliability, 95% per step over 10 steps | about 60% |
+| Step limit | sized from successful-run traces, plus a token budget |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Raw loop on the provider API | Every prompt visible, no dependency, about 60 lines | You build retries, tracing, checkpoints | First version, interviews, small agents |
+| SDK tool runner or framework loop | Less code, built-in hooks and tracing | Hidden prompts, framework churn | Team already standardised on one |
+| Hard stop at the limit | Simple, bounded cost | User gets nothing | Batch jobs where a retry is cheap |
+| Wrap-up call with tools disabled | Partial answer and a clear status | One extra call | User-facing agents |
+| Errors as observations | Model can recover itself | Bad messages cause retry loops | Always, with loop detection |
+
+## Failure modes
+
+- **Swallowed errors.** The wrapper returns `[]` or `"ok"` on exceptions. The model retries forever. Notice it via repeated identical calls in traces. Fix: return `is_error` results with a specific message.
+- **Crash on first tool error.** An uncaught exception kills a 10-step run. Fix: the tool runner never raises, it returns `(content, is_error)`.
+- **Missing tool results.** One of three parallel calls fails and you drop it. The next API call is rejected because a `tool_use` has no matching `tool_result`. Fix: always return a result per call.
+- **Tool output flooding.** A tool returns a 200 KB page and the context fills after three steps. Fix: truncate, paginate and summarise in the tool. See [Designing tools for agents](/courses/agents-mcp/tool-design).
+- **Silent limit hits.** The loop ends at the limit and returns the last text as if done. Dashboards show success. Fix: a status field and a metric per exit reason.
+- **Parsing truncated calls.** `max_tokens` cuts off a tool call and the code runs half-formed arguments. Fix: check the stop reason before executing anything.
+
+## Likely follow-ups
+
+**Why not just catch the exception and retry the tool automatically?**
+Retrying in code is right for transient failures like a 503, with a small retry budget. For wrong arguments or a missing record, retrying the same call fails again. The model needs to see the error to change its approach.
+
+**How do you choose the step limit?**
+From traces of successful runs: I take a high percentile of steps and add margin. Then I watch the share of runs hitting the limit. A rising share means a regression in tools or prompts, not a reason to raise the cap.
+
+**How would you make this loop survive a server crash mid-run?**
+Persist the message history and step counter after each step, keyed by run id, and make side-effecting tools idempotent. That is [durable execution](/courses/agents-mcp/durable-execution).
+
+**What do you log per step?**
+Model, input and output tokens, latency, stop reason, each tool name with arguments, result size, error flag and duration. That gives cost per task, loop detection and a failure funnel, covered in [Evaluating and monitoring agents](/courses/agents-mcp/evaluating-agents).
+
+## Common wrong answers
+
+- **"The model stops when it's done, so no limit is needed."** Models loop on bad tools, ambiguous tasks and injected content. Always set step and token limits.
+- **"Raise the exception so we notice."** You notice, but the run is lost. Return the error as an observation, and log and alert on it separately.
+- **"Send the full traceback to the model."** It wastes tokens and leaks internals. Send a short message saying what to change.
+- **"Loop detection means a lower step limit."** A limit bounds cost, but it doesn't detect anything. Detect repeats and no-progress steps directly.
+
+## Takeaway
+
+An agent is a `while` loop around a tool-calling model. What makes it production-grade is the guards: step and token limits, errors returned as observations, repeat detection, and an explicit status on every exit.
+
+## Further reading
+
+- [Anthropic docs, Tool use with Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)
+- [OpenAI docs, Function calling](https://developers.openai.com/api/docs/guides/function-calling)
+- [Anthropic, Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)

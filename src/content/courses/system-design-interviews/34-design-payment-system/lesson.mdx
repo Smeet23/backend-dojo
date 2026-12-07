@@ -1,0 +1,224 @@
+import { HldIdempotencyKeyLab } from "@/components/widgets/HldIdempotencyKeyLab";
+
+## The prompt
+
+"Design the payment system for a large e-commerce marketplace. Customers pay by card or UPI through external payment providers. We must never charge twice, never lose a payment, and pay sellers correctly."
+
+This problem trades the usual priorities. Correctness beats latency, and an auditable record beats raw throughput. It tests idempotency across every hop, a payment state machine driven by async provider events, a double-entry ledger, and reconciliation against the provider's records. It comes up often in Indian fintech loops, where those last two topics separate strong answers from average ones.
+
+## Requirements
+
+**Functional**
+
+- Create a payment for an order; support cards and UPI through one or more payment service providers (PSPs).
+- Handle async outcomes: card 3-D Secure or OTP, UPI approval on the customer's phone.
+- Refunds, full or partial.
+- Record every money movement in a ledger; pay sellers on a schedule.
+- Notify the order service when a payment succeeds or fails.
+
+**Non-functional**
+
+- 10M payments per day; sale days peak at 10× the average rate.
+- No double charge, no lost payment, even with retries and crashes.
+- Every balance must be explainable from immutable records.
+- 99.99% availability for payment creation; status visible within seconds of the PSP's answer.
+- Never store raw card numbers. Keep PCI DSS scope as small as possible.
+
+## Estimates
+
+```text
+Average TPS    10M / 86,400 s                ≈ 116 payments/s
+Peak (10x)                                   ≈ 1,160 payments/s
+               -> fits a sharded relational database comfortably
+
+Ledger         10M payments × 4 entries × 200 B = 8 GB/day
+               × 365                          ≈ 2.9 TB/year (kept for years)
+Webhooks       ~2–3 PSP events per payment    ≈ 25M events/day
+Reconciliation one settlement file line per payment ≈ 10M lines/day
+```
+
+Throughput is not the hard part. Every design choice here is about correctness under retries, timeouts and partial failure.
+
+## Core entities and API
+
+- **Payment**: payment_id, order_id, merchant_id, amount in minor units (paise), currency, method, status, idempotency_key, psp, psp_reference.
+- **PaymentAttempt**: attempt_id, payment_id, psp, request, response, status. One payment can have several attempts.
+- **IdempotencyRecord**: key, request_hash, status, stored response, expires_at.
+- **LedgerEntry**: journal_id, account_id, direction (debit or credit), amount, created_at. Append-only.
+- **Account**: customer clearing, merchant payable, platform fees, PSP receivable.
+- **Refund** and **Payout**, each with their own state machine.
+
+```http
+POST /v1/payments
+Idempotency-Key: 6f1c2a9e-checkout-981
+{ "order_id": "o_981", "amount": 49900, "currency": "INR", "method": "upi" }
+-> 201 Created
+{ "payment_id": "pay_77", "status": "requires_action",
+  "next_action": { "type": "upi_intent", "url": "upi://pay?..." } }
+
+GET  /v1/payments/pay_77
+-> 200 OK  { "status": "succeeded", "amount": 49900 }
+
+POST /v1/payments/pay_77/refunds
+Idempotency-Key: refund-o_981-1
+{ "amount": 10000 }
+
+POST /internal/webhooks/psp      (called by the PSP, signed)
+```
+
+Amounts are integers in the smallest unit. ₹499.00 is 49900 paise. Floats lose precision.
+
+## High-level design
+
+```text
+checkout ─► Payment API ─► Payment service ──────────► PSP adapter ─► PSP (card / UPI)
+            (idempotency)  • state machine                 ▲             │
+                           • payment + outbox in one tx    │             │ customer
+                                 │                         │             │ approves
+                                 ▼                         │             ▼
+                           Postgres (sharded)        Status poller   Webhook handler
+                                 │                   (pending ones)  (verify, dedup)
+                                 ▼                                       │
+                           Outbox relay ─► Kafka ◄─────────────────────┘
+                                             │
+                    ┌────────────────────────┼───────────────────┐
+                    ▼                        ▼                   ▼
+              Ledger service          Order service        Notifications
+              (double entry)
+                    ▲
+          Reconciliation job ◄── PSP settlement files, bank statements
+```
+
+1. Checkout calls the Payment API with an idempotency key. The card itself was entered in the PSP's hosted fields, so our servers see only a token.
+2. The payment service stores the payment as `created` and calls the PSP through an adapter, passing its own attempt ID as the PSP idempotency key.
+3. The PSP returns "requires action". The customer completes 3-D Secure or approves the UPI request on their phone.
+4. The PSP sends a signed webhook. The handler verifies the signature, dedups on the event ID and moves the payment to `succeeded` or `failed`.
+5. The state change and an outbox row commit in one transaction. A relay publishes the event to Kafka (see [sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes)).
+6. The ledger service writes balanced journal entries; the order service confirms the order.
+7. A poller queries the PSP for payments stuck in `processing`. A daily job reconciles the ledger against PSP settlement files.
+
+## Deep dives
+
+### Idempotency at every hop
+
+Duplicates can appear at three places, and each needs its own key.
+
+1. **Client to us.** A lost response makes checkout retry. The `Idempotency-Key` header is claimed atomically, stored with a hash of the request body, and its response is replayed on retry. A reused key with a different body gets an error. Stripe's API works this way; as of 2026 its v1 docs say keys may be removed once they are at least 24 hours old. Details are in [idempotent APIs](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency).
+2. **Us to the PSP.** Our call can time out after the PSP charged the card. Retry with the **same** attempt ID as the PSP's idempotency key, so the PSP returns the first result.
+3. **PSP to us.** Webhooks are delivered at least once and can arrive out of order. Dedup on the PSP event ID and apply only valid state transitions.
+
+<HldIdempotencyKeyLab />
+
+The lab shows a ₹2,000 payment under three server strategies: no key, a check-then-insert key, and an atomic claim with a body hash and a 24-hour TTL. Try the lost-response retry and the double-click. Only the atomic claim charges once in both. The 48-hour retry case shows why a TTL needs a matching client rule.
+
+**Timeouts mean "unknown", not "failed".** If the PSP call times out, mark the attempt `unknown` and query the PSP's status API. Never retry with a new key, and never tell the customer it failed until you know.
+
+### The payment state machine
+
+```text
+created ─► requires_action ─► processing ─► succeeded ─► (partially_)refunded
+                │                  │
+                └──► failed ◄──────┘          canceled (before processing)
+```
+
+Every transition is a conditional update, so a late or duplicate event cannot move a payment backwards:
+
+```text
+UPDATE payments SET status = 'succeeded', psp_reference = $ref
+WHERE payment_id = $id AND status IN ('requires_action', 'processing');
+-- 0 rows updated -> duplicate or stale event; log it and ack the webhook
+```
+
+UPI payments can stay pending for minutes. Webhooks are the fast path. The poller is the safety net, checking pending payments with backoff. A payment that is still pending after the PSP's timeout window is resolved by its status API, then by reconciliation.
+
+### The double-entry ledger
+
+Every money movement is a **journal** of entries whose debits equal its credits. Balances are never stored as editable numbers; they are sums of entries.
+
+```text
+Payment ₹500.00 captured, platform fee ₹10.00 (amounts in paise)
+
+journal j_1  debit  psp_receivable      50000
+             credit merchant_payable    49000
+             credit platform_fee_revenue 1000
+             -> debits 50000 = credits 50000
+```
+
+- Entries are **append-only**. A mistake is fixed by a reversing journal, never an UPDATE.
+- The write checks that the journal balances in the same transaction.
+- The ledger is the audit trail: any balance can be rebuilt by replaying entries.
+- Ledger writes are idempotent on (payment_id, event type), because they are driven by at-least-once events.
+
+### Reconciliation
+
+Your records, the PSP's records and the bank can disagree. A webhook was lost, a refund failed at the bank, or the PSP settled a different fee. Reconciliation finds these.
+
+1. Daily, load the PSP settlement file: every transaction it settled, with fees and the payout amount.
+2. Match each line to a ledger journal by PSP reference and amount.
+3. Classify mismatches: missing on our side, missing on theirs, or amount differs.
+4. Auto-fix known patterns, such as a payment stuck in `processing` that the PSP settled. Send the rest to a finance operations queue.
+5. Match PSP payouts against bank statement credits to close the loop.
+
+Reconciliation is how you prove "no lost payment". Every other mechanism lowers the error rate; this one catches what remains.
+
+## Interview answer
+
+"Correctness drives this design. The API requires an idempotency key, claimed atomically with a request hash, so client retries replay the first response. Each PSP call carries our attempt ID as the PSP's idempotency key, and a timeout marks the attempt unknown and triggers a status query, never a blind retry. Payments follow a state machine with conditional updates. Signed, deduplicated webhooks drive it, with a poller for stuck UPI payments. State changes and outbox events commit together, and a double-entry, append-only ledger records every movement in paise. A daily reconciliation against PSP settlement files catches anything the pipeline missed. Card data stays in PSP hosted fields, which keeps us out of most PCI scope."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Synchronous PSP call in checkout | Simple flow | Holds threads while the customer approves; fragile on timeouts | Never for UPI or 3-D Secure |
+| Async state machine with webhooks | Handles slow, multi-step auth | More states and events to reason about | Real payment flows |
+| Webhooks only | Fast, cheap | Lost webhooks strand payments | Never alone |
+| Webhooks plus status poller | No stuck payments | Extra PSP API calls | Default |
+| Mutable balance column | Easy reads | No audit trail; races corrupt it | Never for money |
+| Double-entry append-only ledger | Auditable, rebuildable | More rows; derived balances need caching | Any system holding funds |
+| Single PSP | Simpler integration | Outage stops all payments | Early stage |
+| Multiple PSPs with routing | Uptime, better success rates | Reconciliation per PSP | High volume |
+
+## Failure modes
+
+- **Double charge on retry.** Symptom: customers see two debits. Cause: a retry with a fresh PSP key after a timeout. Fix: reuse the attempt ID and query status first.
+- **Payments stuck in processing.** Symptom: orders unconfirmed although customers were debited. Cause: a lost webhook. Fix: the status poller plus reconciliation auto-fix.
+- **State moves backwards.** Symptom: a succeeded payment shows failed. Cause: an out-of-order webhook overwrote it. Fix: conditional transitions only.
+- **Ledger out of balance.** Symptom: the trial balance does not sum to zero. Cause: a partial write or manual edit. Fix: balanced-journal checks inside the transaction and no UPDATE rights on entries.
+- **PSP outage.** Symptom: success rate drops for one provider. Fix: a circuit breaker and routing to a second PSP for new payments (see [resilience](/courses/system-design-interviews/resilience-retries-breakers-bulkheads)).
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+At about 12k payments per second at peak, shard payments and the ledger by merchant or payment ID. Ledger balance reads come from cached per-account snapshots plus recent entries. PSP rate limits become the constraint, so you route across several PSPs.
+
+**How do you handle refunds?**
+A refund is its own entity with an idempotency key and state machine. Its succeeded event writes a reversing journal. You check that total refunds never exceed the captured amount, using a conditional update on the payment.
+
+**How do you stay out of PCI scope?**
+Card details go from the browser straight into PSP-hosted fields or a redirect, and we store only a token. In India, RBI rules since October 2022 also bar merchants from storing card numbers and require network tokens for saved cards.
+
+**What if Kafka is down when a payment succeeds?**
+The state change and the outbox row commit together in Postgres. The relay publishes once Kafka recovers, so no event is lost and no dual write is needed.
+
+## What changes by level
+
+- **Mid-level:** an idempotency key on the API, a payments table, and webhook handling.
+- **Senior:** idempotency on every hop, timeouts treated as unknown, conditional state transitions, outbox, and a double-entry ledger.
+- **Staff:** reconciliation and finance operations, multi-PSP routing, payouts and regulatory scope (PCI, RBI tokenization).
+
+## Common wrong answers
+
+- "Wrap the PSP call and the database write in a distributed transaction." The PSP is not a participant in your transaction. Correct: a state machine, idempotent calls and reconciliation.
+- "On timeout, retry the charge." That is how double charges happen. Correct: same idempotency key, and query status first.
+- "Store the balance and update it." It loses the audit trail and races. Correct: an append-only double-entry ledger.
+- "Use floats for amounts." Rounding errors accumulate. Correct: integers in minor units plus a currency code.
+
+## Takeaway
+
+A payment system is a correctness system: idempotency on every hop, a state machine that only moves forward, a ledger that always balances, and reconciliation that proves nothing was lost.
+
+## Further reading
+
+- [Stripe: Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency)
+- [Stripe API: Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [Stripe: Receive events in your webhook endpoint](https://docs.stripe.com/webhooks)

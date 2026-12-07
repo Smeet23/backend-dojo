@@ -1,0 +1,141 @@
+Startup AI engineer loops often include a take-home: build a small RAG service, then defend it live. The code gets you to the defense. The decision log and your eval numbers win it.
+
+## The brief
+
+Treat this as a real take-home with a 6–8 hour budget:
+
+> "Our support team has about 300 help-center articles in Markdown. Build a service that answers customer questions from those articles, with citations. It must run with `docker compose up`. Include a way to show us how good the answers are. Send a repo with a README and a short write-up of your decisions. We'll spend 45 minutes on a call walking through it."
+
+What it tests: whether you can ship a working backend, whether you measure instead of eyeballing, and whether you can explain trade-offs under pushback. A polished UI scores nothing. A recall number and a clear "I chose X over Y because Z" score a lot.
+
+Later, the DevOps course deploys this exact service to AWS in [Project: deploy the RAG service](/courses/devops-cloud/project-deploy-the-rag-service), so keep it twelve-factor: config from environment, stateless app, logs to stdout.
+
+## Requirements
+
+Functional:
+
+- `POST /documents` ingests a Markdown file: parse, chunk, embed, store. Re-ingesting the same file must not create duplicates.
+- `POST /query` takes `{"question": "..."}` and returns an answer plus citations (document id, chunk id, title). If retrieval finds nothing relevant, it says so instead of guessing.
+- `GET /healthz` checks the database connection.
+
+Non-functional:
+
+- p95 latency under about 3 seconds for `/query` on a laptop, excluding cold start.
+- One command to run: `docker compose up` starts Postgres with pgvector and the API.
+- An eval set of 30–50 questions with expected source chunks, and a script that prints retrieval and answer metrics.
+- Secrets from environment variables only. No keys in the repo.
+- Tests for chunking, the ingest idempotency and the query endpoint with the LLM mocked.
+
+Stack: Python 3.12, FastAPI, Uvicorn, Postgres 17 with pgvector (`pgvector/pgvector:pg17` image), psycopg 3 with `psycopg_pool`, the `pgvector` Python package, pydantic-settings, the official SDK of your model provider for embeddings and generation, pytest, and uv for dependency management.
+
+## Suggested architecture
+
+```text
+                    ┌───────────── FastAPI (uvicorn) ─────────────┐
+POST /documents ──▶ │ parse → chunk → embed (batched) → upsert    │──▶ Postgres + pgvector
+POST /query     ──▶ │ embed question → top-k search → prompt →    │      documents, chunks
+                    │ LLM → validate citations → response         │      (HNSW index)
+                    └─────────────────────────────────────────────┘
+eval/run_eval.py ──▶ calls /query for each eval question, prints recall@5, MRR, groundedness
+```
+
+Schema:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE documents (
+  id           bigserial PRIMARY KEY,
+  source_path  text UNIQUE NOT NULL,
+  content_hash text NOT NULL,          -- skip re-embedding unchanged files
+  title        text NOT NULL
+);
+
+CREATE TABLE chunks (
+  id          bigserial PRIMARY KEY,
+  document_id bigint REFERENCES documents(id) ON DELETE CASCADE,
+  ordinal     int NOT NULL,
+  content     text NOT NULL,
+  embedding   vector(1536) NOT NULL,   -- match your embedding model's dimension
+  UNIQUE (document_id, ordinal)
+);
+
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
+```
+
+Retrieval query, where `<=>` is pgvector's cosine distance operator:
+
+```sql
+SELECT c.id, c.content, d.title, c.embedding <=> %(q)s AS distance
+FROM chunks c JOIN documents d ON d.id = c.document_id
+ORDER BY c.embedding <=> %(q)s
+LIMIT 5;
+```
+
+## Build steps
+
+Each step ends with something you can check.
+
+1. **Skeleton.** Create the project with uv, add FastAPI and pydantic-settings, and write `GET /healthz`. Check: `uvicorn app.main:app` returns 200.
+2. **Database.** Write `docker-compose.yml` with the `pgvector/pgvector:pg17` image and a SQL migration that creates the schema above. Register the vector type with `pgvector.psycopg.register_vector` on each pooled connection. Check: `\d chunks` in psql shows the HNSW index.
+3. **Chunking.** Split Markdown by headings, then pack paragraphs into chunks of about 300–500 tokens with a small overlap. Keep the heading path in each chunk's text. Check: unit tests for a long section, a tiny section and a code block that must not be split mid-fence.
+4. **Ingest.** Hash the file. If the hash matches the stored one, return early. Otherwise delete old chunks, embed new ones in batches, and insert, all in one transaction. Check: ingesting the same file twice leaves the chunk count unchanged.
+5. **Retrieval.** Embed the question and run the top-k query. Check: for five hand-written questions, the expected chunk appears in the top 5.
+6. **Generation.** Build the prompt with the static instructions first and the numbered chunks after them, so the prefix can be cached. Ask for JSON with `answer` and `cited_chunk_ids`. Validate with Pydantic and drop any cited id that was not in the retrieved set. If the best distance is above a threshold you tuned, return "not found in the help center". Check: an off-topic question gets the refusal.
+7. **Eval set.** Write 30–50 questions: most answerable from one chunk, some needing two, and about five unanswerable. Label the expected chunk ids. Check: the file loads and every labeled chunk id exists.
+8. **Eval script.** Report recall@5 and MRR for retrieval, the abstain rate on unanswerable questions, and a groundedness score from an LLM judge that checks each claim against the cited chunks. Check: it prints one table and exits non-zero below your thresholds, so it can gate CI later.
+9. **Tests and README.** pytest with the LLM and embedding calls mocked. In the README: how to run, the eval results table, known limits and the decision log. Check: a fresh clone runs with `cp .env.example .env && docker compose up`.
+
+Stop here and send it. Everything else is a stretch goal.
+
+## Decision log to write
+
+Write one short entry per decision: context, options, choice, why, and what would change your mind. These are the entries reviewers look for:
+
+- **Vector store.** pgvector over a dedicated vector DB: one database for documents, chunks and metadata, transactional ingest, and 300 articles is tiny. Revisit at tens of millions of vectors or very high QPS (see [pgvector](/courses/rag-fundamentals/pgvector)).
+- **Chunking.** Heading-aware chunks of about 400 tokens, because help articles are structured by heading. Show the recall numbers you got for at least two sizes (see [Chunking strategies](/courses/rag-fundamentals/chunking-strategies)).
+- **Index.** HNSW with default parameters, because the corpus fits in memory and you get recall with no training step. Report recall against an exact scan.
+- **Top-k and threshold.** Why k = 5, and how you picked the "not found" distance threshold from the eval set.
+- **Model choice.** Which embedding and generation models, why, and cost per query estimated from token counts.
+- **What you did not build.** Hybrid search, reranking, auth, async ingestion. Say why each was cut and what signal would make you add it.
+
+## How to defend it
+
+The call follows a pattern: a demo, a walkthrough, then pushback. Prepare a 2-minute opening: the problem, the architecture in one breath, your eval numbers and the single biggest weakness. Then expect these:
+
+- **"Your recall@5 is 0.82. What are the misses?"** Have the failing questions categorized: wrong chunk boundary, vocabulary mismatch, multi-hop. Name the fix for the biggest bucket. Exact product codes or error codes usually point to [hybrid search](/courses/rag-fundamentals/hybrid-search).
+- **"How do you know the answers are right, not just the retrieval?"** Groundedness judge plus a sample you labeled by hand, with the agreement rate between them (see [Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge)).
+- **"What happens with 10 million documents?"** Async ingestion through a queue and workers, batched embedding, HNSW memory sizing or partitioning, metadata filters and tenant isolation (see [RAG system design](/courses/rag-fundamentals/rag-system-design)).
+- **"An article is updated. What happens?"** The hash changes, so old chunks are replaced in one transaction. No stale chunks, no partial state.
+- **"How would you deploy it?"** Container on a managed runtime, managed Postgres with pgvector, secrets from a secrets manager, the eval script as a CI gate.
+- **"What would you do with one more day?"** Pick the one change your eval data supports, not a wish list.
+
+Practice the defense out loud with a friend playing the interviewer, timed to 45 minutes.
+
+## Rubric
+
+| Criterion | Weak | Strong |
+| --- | --- | --- |
+| Runs | Manual setup steps, missing env vars | `docker compose up` on a fresh clone, `.env.example` provided |
+| Ingest | Duplicates on re-ingest, no transaction | Hash-based idempotency, chunks replaced atomically |
+| Retrieval | Fixed chunk size picked by feel | Heading-aware chunks, k and threshold chosen from eval data |
+| Answers | Free text, citations not checked | Structured output, citations validated against retrieved ids, abstains when unsupported |
+| Evals | "I tried a few questions" | Labeled set with unanswerables, recall@5, MRR, groundedness, abstain rate in the README |
+| Code quality | One file, no tests | Clear modules, typed settings, tests with mocked model calls |
+| Decision log | Missing or lists tools only | Options, choice, reason and "what would change my mind" per decision |
+| Defense | Defends every choice as perfect | Names weaknesses first, answers scale questions with concrete next steps |
+
+## Stretch goals
+
+- Hybrid search: a Postgres `tsvector` column with a GIN index, fused with vector results by reciprocal rank fusion. Report the recall change.
+- A reranker on the top 20 before taking 5, with the latency cost measured.
+- Streaming answers over SSE (see [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses)).
+- Async ingestion: `202 Accepted` plus a job resource, with a worker (see [Long-running LLM jobs](/courses/shipping-llm-apps/long-running-llm-jobs)).
+- Tracing with OpenTelemetry spans for retrieval and generation, logging tokens, latency and prompt version.
+- A GitHub Actions workflow that runs tests and the eval script on every pull request.
+
+## Further reading
+
+- [pgvector README](https://github.com/pgvector/pgvector)
+- [FastAPI documentation](https://fastapi.tiangolo.com/)
+- [Anthropic: Introducing Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval)

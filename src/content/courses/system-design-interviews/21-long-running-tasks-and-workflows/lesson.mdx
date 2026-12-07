@@ -1,0 +1,171 @@
+Hello Interview names two patterns for work that does not fit in one request. **Managing long-running tasks** covers a queue and worker pool behind a job ID. **Multi-step processes** covers workflows that span services, wait on timers or humans, and must survive crashes. This lesson covers both, and how they carry over to agent runs.
+
+## The report that never finished
+
+Your analytics product lets users export a year of data as a PDF. The endpoint runs the queries and renders the file inside the request, which takes 3 to 8 minutes. The load balancer cuts idle connections at 60 seconds, users click again, and three copies render at once. A deploy kills them all halfway, and nobody can tell users whether their report exists.
+
+## What it means
+
+A **long-running task** is work that takes longer than a request should: seconds to hours. The pattern splits **accepting** the work from **doing** it. The API validates the request, writes a job record, enqueues a message and returns `202 Accepted` with a job ID in milliseconds. A **worker pool** pulls jobs from the queue and updates the job's status. The client learns the result by polling a status endpoint, receiving a webhook, or watching a progress stream.
+
+A **workflow** is a multi-step process: call service A, wait for B, sleep a day, wait for a human, then compensate if C fails. A **workflow engine** such as Temporal or AWS Step Functions runs it with **durable execution**. The engine persists every step's result, so after a crash the workflow resumes where it stopped instead of starting over. Timers, retries and waits can last days without holding a thread.
+
+## Example
+
+The export, done asynchronously:
+
+```http
+POST /v1/exports HTTP/1.1
+Idempotency-Key: 0c3e7a52-1f7b-4c9e-8d0a-5b2f1e6c9a44
+Content-Type: application/json
+
+{"range": "2026-01-01/2026-12-31", "format": "pdf"}
+
+HTTP/1.1 202 Accepted
+Location: /v1/exports/exp_91
+Retry-After: 10
+
+{"id": "exp_91", "status": "QUEUED"}
+```
+
+```http
+GET /v1/exports/exp_91 HTTP/1.1
+
+HTTP/1.1 200 OK
+{"id": "exp_91", "status": "RUNNING", "progress": {"stage": "rendering", "pct": 60}}
+```
+
+When the job finishes, the status becomes `SUCCEEDED` with a short-lived presigned download URL. A failure becomes `FAILED` with an error object. The architecture:
+
+```text
+client ──POST──▶ API ──(job row + outbox, one txn)──▶ Postgres
+                                   relay ──▶ queue (SQS / Kafka / Redis)
+                                               │
+                         worker pool ◀─────────┘  claim, heartbeat, checkpoint
+                              │
+                              ├──▶ object storage (PDF)
+                              └──▶ job row: RUNNING → SUCCEEDED / FAILED
+client ──GET /exports/{id}──▶ API ──▶ job row        (or webhook / SSE)
+```
+
+Now a workflow: a merchant onboarding flow runs a KYC check, waits up to 3 days for a human reviewer, creates a payout account and sends a welcome email. In Temporal it is ordinary code:
+
+```python
+@workflow.defn
+class Onboarding:
+    def __init__(self) -> None:
+        self.decision: str | None = None
+
+    @workflow.signal
+    def review(self, decision: str) -> None:
+        self.decision = decision
+
+    @workflow.run
+    async def run(self, merchant_id: str) -> str:
+        await workflow.execute_activity(run_kyc, merchant_id,
+                                        start_to_close_timeout=timedelta(minutes=5))
+        try:
+            await workflow.wait_condition(lambda: self.decision is not None,
+                                          timeout=timedelta(days=3))
+        except asyncio.TimeoutError:
+            return "expired"
+        if self.decision != "approve":
+            return "rejected"
+        await workflow.execute_activity(create_payout_account, merchant_id,
+                                        start_to_close_timeout=timedelta(minutes=2))
+        await workflow.execute_activity(send_welcome_email, merchant_id,
+                                        start_to_close_timeout=timedelta(minutes=1))
+        return "active"
+```
+
+If the worker dies on day 2, another worker replays the history and the workflow is still waiting for the signal. No thread was held for those 2 days.
+
+## Interview answer
+
+"Anything over a few seconds goes async. The API writes a job row and enqueues it in the same transaction through an outbox, then returns 202 with a job ID and a status URL. A worker pool pulls from the queue, at-least-once, so workers are idempotent and checkpoint progress. A lease or visibility timeout plus heartbeats recovers jobs from crashed workers, attempts are capped, and poison jobs go to a dead-letter queue. Clients poll with Retry-After, or get a webhook or SSE progress. I scale workers on queue depth and age, not CPU. When the work is a multi-step process with waits, timers, human approval or compensations, I move it to a workflow engine like Temporal or Step Functions. Durable execution records each step's result, so a crash resumes from the last completed step, and a 3-day wait costs nothing. Agent runs fit the same shape: a run is a job, and each tool call is a durable, idempotent step."
+
+## Under the hood
+
+**Why not a long request.** Proxies cut idle connections, deploys kill in-flight work, client retries duplicate it, and a server holding a request open for minutes cannot serve others. The API-side contract (AIP-151 operations, poll vs webhook vs SSE) is covered in [Long-running LLM jobs](/courses/shipping-llm-apps/long-running-llm-jobs).
+
+**Getting the job onto the queue.** Inserting the job row and then publishing to a broker is a dual write. Use an outbox, or use Postgres itself as the queue with `FOR UPDATE SKIP LOCKED` (see [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes)).
+
+**Leases and visibility timeouts.** A queue hides a claimed message for a visibility timeout or lease. If the worker does not delete or extend it in time, the message reappears for another worker. Too short, and a healthy job runs twice. Too long, and a crashed worker's job waits hours. The fix is a moderate lease plus heartbeats that extend it while work continues.
+
+**Idempotent, checkpointed workers.** Delivery is at-least-once, so every step must be safe to repeat: upsert outputs by a natural key, record per-step checkpoints, and pass idempotency keys to side effects such as emails and payments.
+
+**Sizing the pool.** Little's Law: concurrent jobs = arrival rate × job duration.
+
+```text
+600 exports/min = 10/s, each takes 120 s → 1,200 jobs in flight
+each worker runs 8 jobs concurrently      → 150 workers at steady state
+```
+
+Autoscale on queue depth and the age of the oldest message. CPU misleads when workers mostly wait on I/O or LLM calls. Separate queues by priority or tenant, so one customer's 10,000-file batch does not starve everyone else.
+
+**Durable execution, mechanically.** Temporal records an event history per workflow execution. Workflow code must be **deterministic**: no direct clock reads, random numbers, network or LLM calls. Those run as **activities**, whose results are recorded. On recovery, a worker replays the workflow code against the history, and completed activities return their recorded results instead of running again. Activities themselves are at-least-once, so they still need idempotency. Activities retry by default (1 s initial interval, ×2 backoff, 100 s max interval, unlimited attempts); workflows do not. Long-lived loops use Continue-As-New to start a fresh history.
+
+**Step Functions.** Workflows are JSON state machines (Amazon States Language). **Standard** workflows run up to one year with exactly-once workflow execution and are billed per state transition. **Express** workflows run up to five minutes, at-least-once when asynchronous, and are billed by executions and duration (as of 2026, check the AWS docs).
+
+**Queue vs workflow engine.** A job queue fits one unit of work: render, transcode, embed a document. A workflow engine fits orchestration: many steps across services, waits, timers, human signals, compensations. A saga's orchestrator is exactly this. Agent runs sit in between. A short tool loop fits a job with a checkpointer (see [Durable execution and checkpoints](/courses/agents-mcp/durable-execution)). An agent inside a multi-day business process fits a workflow engine.
+
+## Numbers to know
+
+- **Go async above a few seconds.** Return the job ID in milliseconds.
+- **SQS visibility timeout:** default 30 seconds, maximum 12 hours. Message retention: default 4 days, maximum 14.
+- **AWS Lambda:** 30-minute maximum per on-demand invocation since November 2026 (15 minutes before that), so longer jobs need containers, chunking or Step Functions.
+- **Step Functions:** Standard up to 1 year; Express up to 5 minutes. Standard execution history kept 90 days.
+- **Temporal history limits:** 51,200 events or 50 MB per execution, with warnings at 10,240 events or 10 MB.
+- **Worker sizing:** jobs in flight = rate × duration. 10 jobs/s × 120 s = 1,200; at 8 per worker, 150 workers.
+- **Max attempts before DLQ:** commonly 3 to 5 for job queues, with exponential backoff between them.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Synchronous request | Simplest, immediate answer | Timeouts, lost work on deploy | Work under a few seconds |
+| Postgres as the queue (`SKIP LOCKED`) | Job and enqueue in one transaction, no new infra | Polling load, limited throughput | Moderate volume, already on Postgres |
+| Broker + worker pool (SQS, RabbitMQ, Kafka) | Scales, decoupled, DLQs | Outbox needed, at-least-once | High volume, single-step jobs |
+| Temporal | Workflows as code, durable timers, signals, replay | Platform to run, determinism rules | Multi-step, multi-day processes |
+| Step Functions | Managed, visual, deep AWS integrations | JSON state language, AWS lock-in, per-transition cost | AWS-native orchestration |
+| Hand-rolled state machine | Full control, no new dependency | You build retries, timers and visibility | Few simple workflows |
+
+## Failure modes
+
+- **Jobs run twice.** Symptom: duplicate emails or files; logs show two workers on one job ID. Cause: the visibility timeout is shorter than the job. Fix: heartbeat to extend the lease, and make steps idempotent.
+- **Poison message loop.** Symptom: one job crashes workers forever and blocks a partition. Fix: cap attempts, then dead-letter with the error, and alert on DLQ depth.
+- **Orphan jobs.** Symptom: job rows stuck in QUEUED with no message. Cause: insert-then-publish dual write. Fix: outbox, or Postgres as the queue.
+- **Queue backlog grows while CPU is low.** Cause: autoscaling on CPU for I/O-bound workers. Fix: scale on queue depth and oldest-message age.
+- **Non-determinism error on replay.** Cause: workflow code read the clock or called an API directly, or a deploy changed step order for running workflows. Fix: move side effects into activities; use workflow versioning or patching.
+- **Noisy tenant.** Symptom: small customers wait hours behind one bulk import. Fix: per-tenant queues or fair scheduling with concurrency caps.
+
+## Likely follow-ups
+
+**Poll, webhook or SSE?**
+Polling always works and is the fallback, with Retry-After as a hint. Webhooks suit server-to-server integrations, signed and retried with idempotent receivers. SSE suits your own UI showing live progress. Most systems offer polling plus one push channel.
+
+**How do you cancel a running job?**
+A cancel endpoint sets `cancel_requested` on the job. Workers check it at each checkpoint and stop cleanly, running compensations if needed. In Temporal, cancellation is a first-class request the workflow can handle.
+
+**When is a queue not enough?**
+When the process has several dependent steps across services, waits on timers or people, or needs compensation. Then you are hand-building a workflow engine out of status columns and cron jobs, and Temporal or Step Functions is cheaper.
+
+**How does this apply to agents?**
+An agent run is a long-running job with many nondeterministic steps. Run it on a worker, record each LLM and tool call's result so a crash resumes instead of re-running, make tools idempotent, and stream progress to the UI.
+
+## Common wrong answers
+
+- **"Raise the load balancer timeout to 10 minutes."** Deploys, retries and disconnects still lose or duplicate the work. Go async.
+- **"The queue guarantees each job runs once."** Most queues are at-least-once. Make workers idempotent.
+- **"Set the visibility timeout to 12 hours to be safe."** Then a crashed job is invisible for 12 hours. Use a shorter lease with heartbeats.
+- **"Durable execution means activities never run twice."** Completed activities are not re-run on replay, but an activity can be retried after a crash mid-execution. It still needs idempotency.
+
+## Takeaway
+
+Accept fast, process in workers, and report through a job resource. When the work becomes a multi-step process with waits and compensations, hand it to a durable workflow engine instead of rebuilding one.
+
+## Further reading
+
+- [Temporal docs, Workflow Execution limits](https://docs.temporal.io/workflow-execution/limits)
+- [AWS Step Functions, Choosing workflow type](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html)
+- [Hello Interview, Managing long-running tasks](https://www.hellointerview.com/learn/system-design/patterns/long-running-tasks)

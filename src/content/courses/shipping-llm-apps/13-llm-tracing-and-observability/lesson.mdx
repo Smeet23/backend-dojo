@@ -1,0 +1,165 @@
+import { LgTraceDiagnosis } from "@/components/widgets/LgTraceDiagnosis";
+
+## Some reports cost four times more, and nothing errors
+
+Your research agent normally costs about ₹0.50 per report. This week the bill is up, and a few reports cost ₹2. Every request returns 200, the logs show "report generated", and the error rate is zero. The interviewer asks: "What would you instrument so you can find the cause in five minutes, and what would you put on the dashboard?"
+
+## What it means
+
+**LLM tracing** records each request as a tree of timed **spans**. The root span is the request or agent run. Its children are every model call, tool call and retrieval, each with its inputs, outputs, tokens, latency and status. A **trace** is one request. A **session** or **thread** groups the traces of one conversation.
+
+**Observability** is the ability to answer new questions from that data without shipping new code. Tracing gives you one request in depth ("why did this request go wrong?"). **Monitoring** aggregates many traces into metrics ("is anything drifting?"). You need both.
+
+**OpenTelemetry (OTel)** is the vendor-neutral standard for traces, metrics and logs. Its **GenAI semantic conventions** define standard span names and attributes for LLM calls, agents and tools. If you instrument with them, any compatible backend can read the data: Langfuse, LangSmith, Braintrust, Arize Phoenix, Datadog or Honeycomb.
+
+## Example
+
+One agent run, as span names and key attributes, following the GenAI conventions:
+
+```text
+invoke_agent research_agent        96.0 s   conversation.id=c_19
+├─ execute_tool search_papers       4.0 s
+├─ chat gpt-5-mini                 20.0 s   in=15,200  out=1,900  finish=stop
+├─ chat gpt-5-mini                  4.0 s   in=2,100   out=60     "not excellent yet"
+├─ execute_tool search_papers       4.0 s
+├─ chat gpt-5-mini                 22.0 s   in=17,800  out=2,100
+├─ chat gpt-5-mini                  4.0 s   in=2,400   out=60     "not excellent yet"
+└─ ...                                       (3 loops instead of 1)
+```
+
+A single model-call span carries attributes like these:
+
+```json
+{
+  "name": "chat gpt-5-mini",
+  "kind": "CLIENT",
+  "attributes": {
+    "gen_ai.operation.name": "chat",
+    "gen_ai.provider.name": "openai",
+    "gen_ai.request.model": "gpt-5-mini",
+    "gen_ai.usage.input_tokens": 17800,
+    "gen_ai.usage.cache_read.input_tokens": 12000,
+    "gen_ai.usage.output_tokens": 2100,
+    "gen_ai.response.finish_reasons": ["stop"],
+    "gen_ai.conversation.id": "c_19",
+    "app.feature": "research_report",
+    "app.prompt_version": "critique-v7"
+  }
+}
+```
+
+The trace answers the question at once. The critique step keeps returning "not excellent yet", so the loop runs three times. Its input shows a new prompt line: "keep improving until it is excellent". The `app.prompt_version` attribute ties the change to last week's release.
+
+## Interview answer
+
+"I trace every request as a span tree: an `invoke_agent` root, then a child span per model call, tool call and retrieval. I use OpenTelemetry's GenAI conventions so the data isn't tied to one vendor. Each model span records provider, model, input, cached and output tokens, latency, time to first token and finish reason. I compute cost from tokens and a versioned price table. I add our own attributes too: tenant, feature, prompt version and conversation ID. Prompt and response text is opt-in, redacted and sampled, because it holds PII. On top of the traces I chart p50 and p95 latency, TTFT, tokens and cost per request and per successful task, error and guardrail rates, cache hit rate, and online eval scores, all sliced by feature and prompt version. LangSmith, Langfuse and Braintrust are interchangeable backends for this. The instrumentation is what matters."
+
+## Under the hood
+
+**Span types (GenAI conventions).** The operation name sets the span name:
+
+| Operation | Span name pattern | Kind | Typical content |
+| --- | --- | --- | --- |
+| `chat`, `generate_content`, `text_completion` | `{operation} {model}`, e.g. `chat gpt-5-mini` | CLIENT | One logical model call, including the client's own retries |
+| `invoke_agent` | `invoke_agent {agent name}` | CLIENT (remote agent) or INTERNAL (in-process) | One agent run; parent of its model and tool spans |
+| `execute_tool` | `execute_tool {tool name}` | INTERNAL | Tool name, call ID, arguments and result (opt-in) |
+| `retrieval` | `retrieval` | INTERNAL | One retrieval pipeline run returning documents |
+| `embeddings` | `embeddings {model}` | CLIENT | One embedding call |
+
+Nesting is what makes multi-agent systems debuggable. A sub-agent's `invoke_agent` span is a child of the caller's span. Context crosses service boundaries through W3C `traceparent` headers. The MCP 2026-07-28 spec carries the same trace context in a request's `_meta` field, so a tool call into an MCP server can join the agent's trace.
+
+**Token and latency attributes.** `gen_ai.usage.input_tokens` (including cached tokens), `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.output_tokens` and `gen_ai.response.time_to_first_chunk` for streams. There is **no standard cost attribute**. Cost is derived:
+
+```text
+cost = (input − cached) × p_in + cached × p_cached + output × p_out
+cost per successful task = Σ cost over all traces / number of tasks that succeeded
+```
+
+Keep the price table versioned. Prices change, and old traces must keep the cost they had at the time.
+
+**Metrics.** The conventions also define histograms and counters you can alert on, such as `gen_ai.client.inference.duration`, `gen_ai.client.inference.time_to_first_chunk` and token-usage counters. Servers like vLLM add server-side metrics such as time to first token and time per output token.
+
+**Content capture is opt-in.** Prompts and responses (`gen_ai.input.messages`, `gen_ai.output.messages`) are not recorded by default. The conventions describe an `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` setting whose default is `NO_CONTENT`. Teams that need content usually redact PII before export, or store content in their own bucket and put only a reference on the span.
+
+**Status as of December 2026.** The GenAI conventions moved to their own repository (`semantic-conventions-genai`) and published v0.1.0 in November 2026. Every GenAI attribute is still marked **Development**, and names have changed between releases. For example, `gen_ai.system` became `gen_ai.provider.name`. Pin an instrumentation version and check the spec before you build dashboards on attribute names.
+
+**Instrumentation in practice.**
+
+- **Auto-instrumentation** patches the provider SDK or framework, so model calls become spans with no code change. OpenLLMetry and OpenInference are common open-source instrumentors.
+- **Manual spans** wrap your own steps: retrieval, SQL, routing, guardrails. That is where most bugs live, and no SDK patch sees them.
+- **Batch exporters** send spans in the background. In serverless functions, flush before the function returns or traces are lost.
+
+**Platforms are interchangeable.** They share one data model under different names:
+
+| Concept | LangSmith | Langfuse | Braintrust |
+| --- | --- | --- | --- |
+| One request | Trace (run tree) | Trace | Trace |
+| One step | Run | Observation (span, generation) | Span |
+| A conversation | Thread | Session | (metadata) |
+| Scores on a trace | Feedback | Scores | Scores |
+
+Pick on hosting and data residency first. Langfuse and Phoenix are open source and self-hostable. LangSmith and Braintrust are hosted, with self-hosting on enterprise plans. Features come second.
+
+The widget gives you four user complaints: slow cover letters, expensive reports, and two wrong HR answers. Open each trace, click the runs to see their inputs, outputs, tokens and time, and name the step at fault. It shows how a trace separates a retriever error from a generator error.
+
+<LgTraceDiagnosis />
+
+## Numbers to know
+
+- **What to trace:** every model call, tool call and retrieval. Not every helper function.
+- **Trace sampling:** keep 100% of errors and flagged traces. Sample the rest at high volume, often 10% or less, and keep the same decision for the whole trace.
+- **Dashboards:** p50/p95/p99 latency, TTFT, tokens in and out, cost per request and per successful task, error rate, guardrail trigger rate, cache hit rate, eval scores.
+- **Worked cost:** 6,000 input tokens (4,000 cached), 500 output tokens, at $3/M input, $0.30/M cached and $15/M output: $0.006 + $0.0012 + $0.0075 = $0.0147 per request, or $14.70 per 1,000.
+- **Cardinality:** model and feature are fine as metric labels. User ID and conversation ID belong on spans, not metric labels.
+- **Spec status:** GenAI semantic conventions v0.1.0, all Development, as of December 2026.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| OTel GenAI conventions + any backend | Vendor-neutral, joins backend traces | Spec still changing, more setup | Default for production systems |
+| Vendor SDK (e.g. `@traceable`, Langfuse decorators) | Fastest start, rich UI | Lock-in unless isolated in one module | Prototypes, small teams |
+| Self-hosted (Langfuse, Phoenix) | Data stays in your network | You run storage and upgrades | PII, data residency rules |
+| Hosted SaaS | No ops, fast features | Data leaves your network, per-trace pricing | No residency constraints |
+| Gateway logs only | Free with a gateway | Stop at the request boundary; no tool or retrieval steps | Cost tracking, not debugging |
+| Full content capture | Complete debugging | PII risk, storage cost | Redacted, sampled, with short retention |
+
+## Failure modes
+
+- **Broken trees.** Setup code and the query land in two separate traces, or async tasks lose the parent context. Fix: wrap the whole request in one root span and propagate context into workers and queues.
+- **Lost spans in serverless.** The function returns before the batch exporter flushes, so traces are missing at random. Fix: flush on shutdown.
+- **PII in traces.** Raw prompts with names and account numbers sit in a third-party tool. Fix: keep content capture off by default, redact before export, and set retention.
+- **Cost drift you can't attribute.** The bill rises, but spans have no feature or tenant attributes. Fix: tag every root span with tenant, feature and prompt version.
+- **Averages hide the tail.** Mean latency looks fine while p99 TTFT doubles for long contexts. Use histograms and percentiles.
+- **High-cardinality metrics.** User IDs as metric labels blow up the metrics backend. Keep them on spans.
+
+## Likely follow-ups
+
+**How do you tell a retriever error from a generator error?**
+I open the retrieval span and read the chunks. If the answer is not in them, it is a retrieval problem: k, chunking or embeddings. If the right chunk is there and the answer still ignores it, the prompt or model is at fault. Without the span you only see a wrong answer.
+
+**What do you log for an agent so you can debug loops?**
+Each step as its own span under the agent span: model call, tool name and arguments, and the result. I also record a step counter and the stop reason. Then a dashboard of steps and tool calls per run shows a loop as a long tail, before the bill does.
+
+**How do you handle PII in traces?**
+Content capture is off by default, and I turn it on only for sampled traffic. I redact before export, store content in our own bucket with a reference on the span, and set short retention. Metadata like tokens and latency is always safe to keep.
+
+**LangSmith or Langfuse?**
+They do the same job: traces, sessions, scores, datasets and prompt versions. I choose on data residency and hosting, then on cost. With OTel instrumentation, switching is mostly an exporter change.
+
+## Common wrong answers
+
+- **"We log the prompt and response, so we have observability."** Flat logs lose the step structure, timing and parent-child links. You need spans per step with tokens and latency.
+- **"Tracing tools are evaluation tools, so we're covered on quality."** Traces show what happened. Evals score whether it was good. You need both.
+- **"The trace has a cost attribute from the provider."** Providers report tokens. You compute cost from tokens and a price table, including cached-token discounts.
+- **"Record every prompt in full forever."** That creates a PII store and a storage bill. Capture content opt-in, redacted, sampled and time-limited.
+
+## Takeaway
+
+Trace each request as a tree of spans for the agent, model calls, tools and retrieval, with tokens, latency and your own tenant, feature and prompt-version attributes. Use OTel's GenAI conventions so the backend is swappable. Then build latency, cost-per-task and quality dashboards on top of those spans.
+
+## Further reading
+
+- [OpenTelemetry GenAI semantic conventions (repository)](https://github.com/open-telemetry/semantic-conventions-genai)
+- [Langfuse, Observability overview](https://langfuse.com/docs/observability/overview)
+- [Anthropic, How we built our multi-agent research system](https://www.anthropic.com/research/multi-agent-research-system)

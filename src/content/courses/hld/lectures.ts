@@ -2,7 +2,9 @@ import type { Course, Lecture } from "@/lib/types";
 
 export const course: Course = {
   id: "hld",
-  title: "High Level Design",
+  track: "system-design",
+  archived: true,
+  title: "High Level Design (video course)",
   summary: "From CAP and scaling to microservices, distributed transactions and fault tolerance, plus classic designs like TinyURL and WhatsApp.",
   author: "Concept && Coding",
   playlistUrl: "https://www.youtube.com/playlist?list=PL6W8uoQQ2c63W58rpNFDwdrBnq5G3EfT7",

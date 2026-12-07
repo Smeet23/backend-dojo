@@ -1,0 +1,145 @@
+## The intern asked about salary bands
+
+An internal assistant indexes the whole company drive. An intern asks, "What's the salary band for staff engineers?" The answer quotes the HR compensation sheet, which only HR can open. The system prompt said "only use documents the user is allowed to see". Retrieval searched everything, and the model can't check permissions.
+
+## What it means
+
+**Permission-aware retrieval** returns only chunks that the requesting user is allowed to read. The retrieval layer enforces it, in code, before anything reaches the model. It works at two levels:
+
+- **Tenant isolation:** customer A's data never appears for customer B. This is a hard boundary in a multi-tenant SaaS.
+- **Document ACLs:** inside one tenant, each document has an access list of users and groups, copied from the source system (Drive, SharePoint, Confluence, a database).
+
+The rule interviewers want to hear: **the LLM is never the access-control layer.** Anything in the prompt can end up in the answer.
+
+## Example
+
+Each chunk carries its tenant and the principals allowed to read it.
+
+```json
+{
+  "chunk_id": "drive:comp-2026:4",
+  "tenant_id": "acme",
+  "acl_principals": ["group:hr", "user:priya"],
+  "acl_version": 17,
+  "text": "Staff engineer band: …"
+}
+```
+
+At query time the server resolves the user from the session token, never from the request body or the prompt. It expands the user's groups, including nested ones, and filters inside the search:
+
+```sql
+-- principals = ['user:arjun', 'group:eng', 'group:all-staff']
+SELECT chunk_id, text
+FROM chunks
+WHERE tenant_id = $1
+  AND acl_principals && $2          -- array overlap: any shared principal
+ORDER BY embedding <=> $3
+LIMIT 10;
+```
+
+The intern's principals don't overlap `group:hr`, so the compensation chunk is never a candidate. With Postgres row-level security, the tenant condition is enforced by the database even if a developer forgets it:
+
+```sql
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON chunks
+  USING (tenant_id = current_setting('app.tenant_id'));
+```
+
+## Interview answer
+
+"Permissions are enforced in retrieval, never by the LLM. Every chunk carries its tenant ID and the ACL principals copied from the source. At query time I resolve the user's principals server-side, including nested groups, and filter inside the vector search, not after it. Post-filtering top-k can return almost nothing, or force huge over-fetching. For tenants I pick a shared index with a mandatory tenant filter, enforced by RLS, for many small tenants, and an index or database per tenant for large or regulated ones. ACLs drift, so permission changes flow as their own fast events, and for sensitive sources I re-check the final top-k against the source system. Then I close the other leak paths: caches keyed by tenant and ACL scope, logs, eval sets, and what we send to the model provider."
+
+## Under the hood
+
+**Who is asking.** Resolve the principal from the authenticated session. Expand groups through the identity provider, including nested groups, and cache the expansion with a short TTL. That TTL is part of your revocation lag. Never accept a user or tenant ID that the client or the LLM supplies.
+
+**Where ACLs are checked.**
+
+- **Early binding.** Copy ACLs into chunk metadata at ingestion and filter in the index. It is fast and works at any scale, but it is only as fresh as the last ACL sync.
+- **Late binding.** After retrieval, ask the source system whether the user can read each result. It is always current, but it adds a network call per result and can empty the result list.
+- **Hybrid.** Filter with indexed ACLs, then re-check the final 5–10 against the source for high-risk content. This is the usual production answer.
+
+**Filter before vs after ANN.** Post-filtering takes the top k from the whole index and then drops what the user can't see. If the user can read a fraction s of the chunks, you keep about k × s results, so to end with k results you must fetch about k / s. The pgvector README gives a concrete case: with HNSW and the default `hnsw.ef_search` of 40, a filter matching 10% of rows leaves about 4 rows on average. Better options:
+
+- **Filtered ANN.** The engine applies the filter during graph traversal (Qdrant with payload indexes, many managed vector DBs).
+- **pgvector iterative index scans** (0.8.0 and later): `SET hnsw.iterative_scan = relaxed_order;` keeps scanning until enough rows pass, up to `hnsw.max_scan_tuples` (20,000 by default).
+- **Partitioning.** A partition, namespace or index per tenant makes the most selective filter free. See [metadata filtering](/courses/rag-fundamentals/metadata-filtering) for the general mechanics.
+
+**Tenant isolation tiers.**
+
+```text
+Shared index + tenant_id filter (RLS)    cheapest, one index; isolation is a WHERE clause
+Partition / namespace per tenant         filter is structural; moderate overhead
+Index or database per tenant             strongest isolation and per-tenant keys; most to operate
+```
+
+**ACL sync lag.** Content changes and permission changes are different streams. A revoked user should lose access in minutes, so permission changes need their own events and a tighter SLO than content. Store an `acl_version` per document, update metadata without re-embedding, and alert on lag. Source connectors must crawl with credentials that can read the ACLs, and must keep them. A connector that indexes as a super-user and drops ACLs makes every document public.
+
+**Leak paths beyond retrieval.** "Can private data leave the tenant?" covers more than the search query:
+
+- **Caches.** A semantic or answer cache keyed only on the normalized question serves user A's answer to user B. Key it by tenant and an ACL-scope fingerprint, or cache only retrieval over public content.
+- **Model provider.** Prompts contain tenant data. Check the provider's retention, training use and region terms, and use zero-retention options where the contract requires them.
+- **Logs, traces and eval sets.** Prompts and retrieved text end up in observability tools and golden sets. Redact, restrict access and set retention.
+- **Shared fine-tunes.** Training one model on several tenants' data can leak one tenant's facts to another.
+- **Embeddings are not anonymous.** Morris et al. (2023) recovered 92% of 32-token inputs exactly from their embeddings. Protect vectors like the text they came from.
+- **Side channels.** Titles in citations, snippet previews or "3 results hidden" counts reveal that restricted documents exist.
+- **Fallbacks.** A web-search fallback sends the private question outside the company.
+
+OWASP's 2025 Top 10 for LLM applications lists these risks as LLM08, Vector and Embedding Weaknesses, and recommends permission-aware vector stores.
+
+## Numbers to know
+
+- **Post-filter math:** results kept ≈ k × s. Candidates needed ≈ k / s. At s = 0.5% and k = 10, that is 2,000 candidates.
+- **pgvector:** `hnsw.ef_search` defaults to 40, so a 10%-selective post-filter leaves about 4 rows. Iterative scans (0.8.0+) cap at `hnsw.max_scan_tuples` = 20,000 by default.
+- **Revocation lag budget:** group-expansion cache TTL + ACL sync interval + index update time. A 5-minute TTL alone means up to 5 minutes of stale access.
+- **Final re-check:** late-binding checks on 5–10 results per query, not on 100 candidates.
+- **Embedding inversion:** 92% of 32-token inputs recovered exactly (Morris et al., 2023).
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Early binding (ACLs in metadata) | Fast; filters inside ANN; scales | Stale until the next ACL sync | Default for most documents |
+| Late binding (check source per result) | Always current | Latency and source API load; results can vanish | Small result sets, highly sensitive data |
+| Hybrid (filter, then re-check top-k) | Fast and current where it matters | Two mechanisms to keep consistent | Enterprise search over HR, legal, finance |
+| Shared index + tenant filter (RLS) | One index; cheapest at many tenants | Isolation depends on one predicate; noisy neighbors | Thousands of small tenants |
+| Index or database per tenant | Strong isolation; per-tenant keys and deletion | Many indexes to build, monitor and upgrade | Few large or regulated tenants |
+
+## Failure modes
+
+- **Post-filter starvation.** ANN returns 50, the ACL filter keeps 1, and the answer comes from one weak chunk. Symptom: low-privilege users get worse answers and many "I don't know" replies. Fix: filtered ANN, iterative scans or partitions.
+- **Revoked access still works.** A user removed from a project yesterday still gets its documents. Cause: ACL sync lag or a stale group cache. Fix: permission-change events with their own SLO, shorter TTLs, late-binding re-checks for sensitive sources.
+- **Cache leak.** User B receives an answer built from documents only user A can read. Cause: the cache key ignores tenant and ACL scope. Fix: scope cache keys, and test with two users of different rights.
+- **ACLs lost at ingestion.** The connector crawled as an admin and stored no ACLs, so everything is visible to everyone. Fix: fail ingestion for documents with missing ACLs, and treat "no ACL" as deny.
+- **Prompt-only enforcement.** The system relies on "don't reveal confidential documents" in the prompt. A rephrased question or an injected document gets around it. Fix: filter before the model sees anything.
+
+## Likely follow-ups
+
+**"Can private data leave the tenant?"**
+Not through retrieval, because every query is filtered by tenant in the data layer and RLS backs it up. I'd then walk the other exits: tenant-scoped cache keys, provider retention and training terms, redacted logs and traces, no cross-tenant fine-tuning, and no web fallback for private questions. I'd prove it with a cross-tenant test suite in CI.
+
+**RAG over 10M documents with ACLs: how do you keep latency down?**
+Early-bound ACL principals in chunk metadata with a payload index, filtering inside the ANN search, and partitions by tenant. Group expansion is cached for a few minutes. Only the final handful of results gets a late-binding check, in parallel, for sensitive sources.
+
+**Why not let the LLM decide what the user may see?**
+The model sees everything in its context and can be talked into revealing it, by the user or by injected text. Access control has to be deterministic and auditable, so it lives in the retrieval layer.
+
+**How fast must revocation propagate?**
+Faster than content updates, usually minutes. Budget it as group-cache TTL plus sync interval plus index update time, and monitor it. For high-risk data, late binding makes it effectively immediate.
+
+## Common wrong answers
+
+- **"Add 'only use documents the user can access' to the system prompt."** The model can't verify access and can leak anything it sees.
+- **"Retrieve top 10, then filter by ACL."** Post-filtering starves restricted users. Filter inside the search or over-fetch by k / s.
+- **"One index per user."** It explodes index count and duplicates shared documents. Use principals and groups.
+- **"Embeddings are safe to share because they're just numbers."** Inversion attacks recover much of the text.
+
+## Takeaway
+
+Enforce permissions in retrieval, with tenant isolation as a hard boundary and document ACLs filtered inside the ANN search. Treat ACL lag, caches, logs and the model provider as leak paths too, and test with users of different rights.
+
+## Further reading
+
+- [OWASP Top 10 for LLM Applications 2025: LLM08 Vector and Embedding Weaknesses](https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/)
+- [pgvector README: filtering and iterative index scans](https://github.com/pgvector/pgvector)
+- [Morris et al., 2023: Text Embeddings Reveal (Almost) As Much As Text](https://arxiv.org/abs/2310.06816)

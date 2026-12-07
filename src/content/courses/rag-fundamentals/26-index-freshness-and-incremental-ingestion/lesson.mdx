@@ -1,0 +1,143 @@
+## The policy changed on Monday, the bot still quoted it on Wednesday
+
+HR updated the leave policy on Monday and deleted the old travel policy. On Wednesday the assistant still quoted 18 leave days instead of 24, and cited the deleted travel policy. Nightly re-indexing had failed silently for two days, and it never handled deletes anyway. The interviewer asks: "How do you keep the index fresh?"
+
+## What it means
+
+**Index freshness** is the lag between a change in the source system and the moment retrieval reflects it. It covers four kinds of change: new documents, edited documents, deleted documents and permission changes.
+
+**Incremental ingestion** processes only what changed, instead of rebuilding the whole index. It has three parts:
+
+1. **Change detection:** know which documents were created, updated or deleted.
+2. **Idempotent writes:** upsert chunks by a stable ID and delete the chunks that no longer exist.
+3. **Verification:** measure lag against a target, the **freshness SLO**, and reconcile what the events missed.
+
+A **re-embedding migration** is the big version of the same problem: every vector must change because the embedding model changed.
+
+## Example
+
+An edit event arrives for the leave policy.
+
+```json
+{ "op": "u", "doc_id": "hr-leave", "version": 42, "updated_at": "2026-12-07T09:14:03Z" }
+```
+
+The worker handles it in order:
+
+1. Skip the event if the index already holds version 42 or newer. Events can arrive out of order.
+2. Fetch the document, parse it and chunk it. The new version yields 12 chunks.
+3. Hash each chunk's text. 10 hashes match chunks already in the index, so only 2 chunks are embedded.
+4. Upsert all 12 with deterministic IDs and the new version.
+5. Delete chunks of `hr-leave` whose version is below 42. The old version had 13 chunks, so one orphan goes.
+6. Record version 42 and the commit time. Lag = commit time − `updated_at`.
+
+```sql
+INSERT INTO chunks (id, doc_id, version, content_hash, embedding, text)
+VALUES ('hr-leave:3', 'hr-leave', 42, 'a91f…', $1, $2)
+ON CONFLICT (id) DO UPDATE
+  SET version = EXCLUDED.version, content_hash = EXCLUDED.content_hash,
+      embedding = EXCLUDED.embedding, text = EXCLUDED.text;
+
+DELETE FROM chunks WHERE doc_id = 'hr-leave' AND version < 42;
+```
+
+Run both statements in one transaction, so a query never sees a mix of versions. A delete event runs only the `DELETE`, for every version.
+
+## Interview answer
+
+"I set a freshness SLO first, for example 95% of changes searchable within 15 minutes, with revocations and deletes faster. For change detection I prefer CDC from the source database or webhooks. Polling on `updated_at` is fine as a start, but it misses hard deletes. Every write is an idempotent upsert keyed by a deterministic chunk ID, with a version check so stale events can't overwrite newer ones. I hash chunks to skip re-embedding unchanged text, and I delete orphaned chunks in the same transaction. A nightly reconcile diffs source IDs against index IDs to catch missed events. To change embedding models, I build a second index, dual-write, evaluate recall, then switch an alias atomically and keep the old index for rollback. I monitor lag, not just job success."
+
+## Under the hood
+
+**Change detection options.**
+
+- **Polling with a watermark.** `SELECT … WHERE updated_at > last_seen`. Simple. It misses hard deletes, and clock skew or same-timestamp writes can skip rows, so overlap the window and dedupe.
+- **Webhooks or events.** Sources such as Google Drive, Confluence or a CMS push change notifications. They are fast but can be dropped, so pair them with reconciliation.
+- **Change data capture (CDC).** A tool such as Debezium reads the database's write-ahead log (Postgres WAL, MySQL binlog) and emits create, update and delete events in commit order. Deletes are captured. With Kafka, Debezium follows a delete event with a **tombstone**: a message with the same key and a null value, so log compaction can drop that key.
+- **Full rebuild.** Re-index everything on a schedule. Correct by construction, but slow and expensive. Keep it as a disaster-recovery path.
+
+**Reconciliation.** Events get lost. A periodic job compares the set of `(doc_id, version)` in the source with the index and repairs both directions: missing docs are queued, and ghost docs are deleted. This is what catches the "deleted travel policy" case.
+
+**Deletes inside a vector index.** Removing a vector from an ANN graph is not free:
+
+- HNSW libraries usually **mark** a node deleted and skip it at query time. The node stays in the graph until a rebuild or compaction.
+- In pgvector, `DELETE` leaves dead tuples until `VACUUM` cleans the table and its index.
+- Heavy churn degrades graph quality and recall, so schedule compaction or rebuilds and watch recall on a golden set.
+
+For deletes that must take effect at once (legal takedowns, revoked access), also set a `deleted` flag or a blocklist that every query filters on. The physical removal can follow.
+
+**Re-embedding migration.** Vectors from two embedding models live in different spaces, even at the same dimension. You can't mix them in one index or query one with the other. The safe path is blue-green:
+
+```text
+1. Create index v2 with the new model's dimension and metric.
+2. Dual-write: every new change goes to v1 and v2.
+3. Backfill v2 from the source, throttled to embedding API rate limits.
+4. Evaluate v2: recall@k and answer quality on the golden set.
+5. Switch the alias "docs" from v1 to v2 in one atomic call,
+   and switch the query embedder to the new model at the same time.
+6. Keep v1 for rollback for a few days, then stop dual-writing and drop it.
+```
+
+Qdrant collection aliases, and Elasticsearch and OpenSearch index aliases, switch atomically, so no request sees a half-switched state. Store the embedding model name with the index, and have the query path read it, so the query embedder can't drift from the index.
+
+**Downstream caches.** A semantic or answer cache can serve the old answer after the index is fresh. Tag cache entries with the source document IDs or index version, and invalidate on change (see [caching LLM apps](/courses/shipping-llm-apps/caching-llm-apps)).
+
+## Numbers to know
+
+- **Freshness SLO example:** p95 change-to-searchable under 15 minutes for content, faster for deletes and permission revocations.
+- **Lag metric:** index commit time − source `updated_at`, tracked as p50 and p95. A canary document edited every few minutes gives an end-to-end probe.
+- **Hash-skip savings:** a small edit usually changes one or two chunks. Re-embedding only those cuts cost by roughly the share of unchanged chunks.
+- **Re-embedding cost:** chunks × tokens per chunk × price. 50M chunks × 400 tokens = 20B tokens. At $0.02 per million tokens (OpenAI's list price for text-embedding-3-small as of 2026; check current pricing), that is $400.
+- **Dual index:** a blue-green migration needs about 2× vector storage until v1 is dropped.
+- **pgvector:** deleted rows stay as dead tuples until `VACUUM`.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Polling on `updated_at` | Simplest; works on any table with timestamps | Misses hard deletes; lag equals the poll interval | Early stage, soft deletes in the source |
+| Webhooks | Low lag; no source DB access needed | Dropped events; needs reconcile; per-source integration | SaaS sources like Drive or Confluence |
+| CDC (Debezium) | Ordered creates, updates and deletes; low lag | Kafka or a log pipeline to run; schema changes to handle | You own the source database |
+| Nightly full rebuild | Simple and always consistent | Up to a day of lag; full embedding cost | Small corpora, or as a recovery path |
+| In-place re-embed | One index; no alias machinery | Mixed spaces mid-migration; no clean rollback | Never for a live system |
+| Blue-green with alias switch | Zero downtime; eval before switch; rollback | 2× storage; dual-write logic | Any embedding model or index config change |
+
+## Failure modes
+
+- **Ghost documents.** Deleted sources keep appearing in answers. Cause: polling can't see hard deletes. Fix: CDC or tombstone events, plus a reconcile job, plus a query-time delete filter.
+- **Half-updated documents.** New chunks are written before old ones are deleted, so a query sees both versions. Symptom: answers mix old and new numbers. Fix: version chunks and swap in one transaction, or filter on the document's active version.
+- **Out-of-order events.** A retry of version 41 lands after version 42 and overwrites it. Fix: compare versions or log sequence numbers before writing.
+- **Mixed embedding spaces.** Someone deploys a new embedder for ingestion only. Symptom: new documents are never retrieved while old ones work. Fix: blue-green migration, and pin the query embedder to the index's model.
+- **Duplicate chunks.** Random UUIDs per run make every upsert an insert. Symptom: the index grows on every run, and top-k fills with copies. Fix: deterministic IDs such as `doc_id:chunk_no`.
+- **Silent pipeline failure.** Jobs "succeed" but process nothing. Fix: alert on lag and on the canary document, not on job exit codes.
+
+## Likely follow-ups
+
+**How do you handle a GDPR or legal delete request?**
+Delete by `doc_id` from the vector index, the text store, caches and any derived summaries, then verify by searching for the document. Add the ID to a query-time blocklist until compaction runs. Keep a record that the deletion happened, without the content.
+
+**How do you switch embedding models without downtime?**
+Build a second index with the new model, dual-write new changes, backfill, and evaluate recall on the golden set. Then switch the alias and the query embedder together. Keep the old index for rollback until the new one has run cleanly for a few days.
+
+**How do you know the index is fresh?**
+Measure lag per change as commit time minus source timestamp, and alert on p95 against the SLO. Add a canary document that is edited on a schedule and searched for. Run a reconcile job that reports drift counts.
+
+**What if a document changes every few seconds?**
+Debounce: coalesce events per `doc_id` over a short window and index the latest version only. Hash-skip unchanged chunks so frequent small edits stay cheap.
+
+## Common wrong answers
+
+- **"Re-index everything nightly."** It gives up to a day of lag and full embedding cost, and it still needs a plan for deletes between runs.
+- **"Just upsert the new vectors."** Without deterministic IDs and orphan deletes, old chunks stay searchable.
+- **"Swap the embedding model and re-embed in place."** Mid-migration the index mixes two vector spaces, and recall collapses for one half.
+- **"Deleting the row removes it from search immediately."** ANN indexes often mark deletes and clean up later. Filter deleted IDs at query time when it matters.
+
+## Takeaway
+
+Freshness is a measured SLO, not a cron job. Detect changes including deletes, write idempotently by stable chunk ID and version, reconcile what events miss, and change embedding models only by blue-green with an atomic alias switch.
+
+## Further reading
+
+- [Debezium documentation: PostgreSQL connector and delete events](https://debezium.io/documentation/reference/stable/connectors/postgresql.html)
+- [Qdrant documentation: collection aliases](https://qdrant.tech/documentation/concepts/collections/)
+- [pgvector README](https://github.com/pgvector/pgvector)

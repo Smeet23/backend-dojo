@@ -38,9 +38,11 @@ function scoreTone(score: number) {
 function LessonLink({ courseId, slug, lectures }: { courseId: string; slug: string; lectures: LectureOption[] }) {
   const lecture = lectures.find((l) => l.slug === slug);
   if (!lecture) return null;
+  // Round scorecards point at lessons in several courses, as "course/slug" references.
+  const crossCourse = slug.includes("/");
   return (
-    <Link href={`/courses/${courseId}/${slug}`} className="font-medium text-accent">
-      → Lecture {lecture.id}: {lecture.title}
+    <Link href={crossCourse ? `/courses/${slug}` : `/courses/${courseId}/${slug}`} className="font-medium text-accent">
+      → {crossCourse ? lecture.title : `Lecture ${lecture.id}: ${lecture.title}`}
     </Link>
   );
 }

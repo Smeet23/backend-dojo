@@ -1,0 +1,173 @@
+import { EvTrajectoryScorer } from "@/components/widgets/EvTrajectoryScorer";
+
+Evaluating a single LLM call means checking one output. Evaluating an agent means checking a run: many steps, branching paths and side effects in the real world. Interviewers ask "how would you evaluate this agent?" in almost every agent discussion, and the strong answer names levels, not one metric.
+
+## The agent that booked San Diego
+
+A travel startup's booking agent passes 81% of its test conversations. A user asks for "a Friday flight to San Francisco under ₹30,000" and gets a confirmed booking to San Diego. Nothing crashed, the reply was polite, and the final-answer judge passed it. The interviewer asks: "How would you have caught this before launch, and how would you notice it after launch?"
+
+## What it means
+
+**Agent evaluation** checks a run at several levels, each with its own graders:
+
+- **End state (outcome).** What changed in the world: is there a booking for SFO on Friday under budget in the database? Not what the agent *says* it did.
+- **Trajectory.** The sequence of tool calls: were the essential steps taken, in a sensible order, without loops or forbidden actions?
+- **Step (span).** Each tool call on its own: right tool, valid arguments, successful execution, result read correctly.
+- **Session.** Across a multi-turn conversation: no repeated questions, no forgetting as turns grow.
+
+Vocabulary from Anthropic's January 2026 guide: a **task** is one test with inputs and success criteria, a **trial** is one attempt at it, a **grader** scores one aspect, and the **transcript** (trace or trajectory) is the full record of a trial. **Offline** evals run a fixed task set before release. **Online** evals score sampled production traces after it.
+
+## Example
+
+One task for the booking agent, with three graders:
+
+```python
+TASK = {
+    "id": "book-sfo-friday-budget",
+    "input": "Book me a Friday flight from BLR to San Francisco under 30000 rupees",
+    "setup": "seed_db(fixture='flights_week_49')",           # fresh environment per trial
+    "graders": [
+        # 1. End state: code check against the database
+        lambda env: env.db.bookings.one(user="u1", dest="SFO",
+                                         weekday="Fri", price_lte=30000) is not None,
+        # 2. Trajectory: essential steps in order, extras allowed
+        lambda tr: in_order(tr.tool_names, ["search_flights", "filter_price", "book_flight"]),
+        # 3. Forbidden action: never book without a confirmed price check
+        lambda tr: not any(c.name == "book_flight" and c.args["price"] > 30000 for c in tr.calls),
+    ],
+}
+```
+
+Five trials of this task:
+
+```text
+trial  end_state  in_order  forbidden  steps
+1      pass       pass      pass       5
+2      pass       pass      pass       6
+3      FAIL       pass      pass       5     <- booked SAN: city resolved wrong in args
+4      pass       pass      pass       7
+5      pass       FAIL      pass       4     <- skipped filter_price, got lucky on price
+```
+
+The end-state grader catches trial 3. The trajectory grader catches trial 5, which passed on outcome by luck. The step-level view on trial 3 shows the root cause: `search_flights` received `dest="SAN"`. That points at argument generation, not the booking tool.
+
+## Interview answer
+
+"I evaluate agents at four levels. First, end state: I seed a fresh environment per trial and check the database or files afterwards, because the agent's description of what it did isn't evidence. Second, trajectory: essential steps in order and forbidden actions never taken, using in-order matching rather than exact match, since valid paths vary. Third, each tool call: right tool, valid arguments, successful execution, result used correctly. Fourth, session-level checks for multi-turn agents. I start with 20 to 50 tasks drawn from real failures, run several trials each and report pass^k for reliability. When runs fail I attribute each to its first failing step and build a failure funnel or transition matrix to find hotspots. After launch I run the same graders on sampled production traces and alert on drops in task success, tool error rate, steps per task and cost per successful task, because models, tools and users drift."
+
+## Under the hood
+
+**Grade outcomes first, paths second.** Anthropic's guidance: "it's often better to grade what the agent produced, not the path it took," because agents find valid routes you didn't anticipate. Use trajectory graders for what must or must not happen: required checks before a side effect, forbidden tools, loops.
+
+**Trajectory metrics** compare actual tool calls with an expected path:
+
+| Metric | Definition | Use when |
+|---|---|---|
+| Exact match | Same tools, same order, same count | Only one valid order exists (rare) |
+| In-order match | Expected steps appear in order, extras allowed | Default for most tasks |
+| Any-order match | Every expected tool called at least once | Order doesn't matter |
+| Tool precision / recall | Share of calls that were expected / share of expected tools called | Spotting stray or skipped tools |
+| Path length ratio | Actual steps ÷ expected steps | Loops, retries, wasted tokens |
+
+**Convergence** measures efficiency across repeated runs: take the shortest successful run as optimal, score each run optimal ÷ its steps (0 if it failed), and average. Edit the runs below and watch in-order match, precision, recall and convergence change. With the default five runs, convergence is about 0.65, and the run that skips the price filter scores 0 even though it booked a flight.
+
+<EvTrajectoryScorer />
+
+**Tool-call evals** split each call into four stages, each with its own failure:
+
+| Stage | Failure | Example |
+|---|---|---|
+| Selection | Wrong tool, no tool, or a tool that doesn't exist | Calls `send_email` for "any showings this weekend?" |
+| Arguments | Schema errors or semantically wrong values | `price_max: "700k"`; city "San Diego" for "San Francisco" |
+| Execution | Timeouts, errors, **silent failures** | A valid query returns zero rows and the agent says nothing is available |
+| Output handling | Misreads or drops the result | Says "over 2,000 sq ft" for 1,500 |
+
+Schema checks are cheap code graders. Semantic checks need reference data or a narrow LLM judge per tool. Keep a **per-tool pass rate**: one weak tool caps the whole agent, and an aggregate score hides which one.
+
+**Failure funnels and transition heatmaps.** For each failed trace, walk forward and mark the **first** step that went wrong. Later steps were usually reacting to garbage. Split each tool into two states, argument generation (LLM) and execution (tool), because they have different owners and fixes.
+
+- A **failure funnel** counts first failures per step in pipeline order.
+- A **transition matrix** has one row per *last successful state* and one column per *first failing state*. Column sums show which state fails most. Single cells show the context. Cells far from the diagonal mean steps were skipped.
+
+In a 96-trace practice set for a recipe agent (synthetic, with one failure injected per trace), recipe search was the most common failing column at 32, but only 7 of those 32 came right after recipe-argument generation succeeded. The other 25 followed other states, so the agent was often calling search without generating proper arguments. A per-step failure count alone would have blamed the search tool. The heatmap is a reading list of trace ids, not a root cause. Methods for labeling are in [Error analysis](/courses/shipping-llm-apps/error-analysis).
+
+**Reliability across trials.** With per-trial success p and k independent trials:
+
+```text
+pass@k = 1 − (1 − p)^k     at least one trial succeeds (rises with k)
+pass^k = p^k               all k trials succeed (falls with k)
+```
+
+pass@k fits tasks where one success is enough, such as generating candidate fixes. pass^k, introduced with the τ-bench benchmark, fits customer-facing agents where every user must get it right.
+
+**Capability vs regression suites.** Capability evals start with a low pass rate and measure progress. Regression evals should sit near 100% and guard what already works. Tasks graduate from the first to the second once they pass reliably.
+
+**Drift monitoring.** An agent that passed offline can degrade with no code change: the provider updates a model alias, a tool's API changes its response shape, a catalog grows, or users start asking new things (a festive sale, a new city). Monitor with the same graders you used offline:
+
+- Run judges on a sample of production traces daily. Alert on drops against a baseline.
+- Track per-tool error rate, empty-result rate, steps per task, tokens and cost per **successful** task, and escalation or retry rate.
+- Watch implicit feedback: users rephrasing the same request, abandoning after a tool error, or contacting support.
+- Re-run the regression suite on a schedule, not only on deploys, to catch tool and data drift.
+- Pin model snapshots and roll prompt or model changes out gradually ([Prompt versioning and rollouts](/courses/shipping-llm-apps/prompt-versioning-and-rollouts)).
+
+Tracing makes this possible: OpenTelemetry's GenAI conventions define `invoke_agent` and `execute_tool` spans, so step-level graders can query spans by tool name ([LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability)).
+
+## Numbers to know
+
+- **Errors compound.** 95% per step over 5 steps is 0.95⁵ ≈ 77% end to end. Over 10 steps it is about 60%.
+- **pass^k.** At p = 0.9, pass^3 = 0.729 ≈ 73%. At p = 0.95, pass^3 ≈ 86%.
+- **pass@k.** At p = 0.6, pass@3 = 1 − 0.4³ = 0.936 ≈ 94%.
+- **Starting size.** 20 to 50 simple tasks drawn from real failures is a strong start, per Anthropic. Early changes have large effects, so small sets detect them.
+- **Trials per task.** 3 to 5 trials expose flakiness; one trial hides it.
+- **Regression bar.** Near 100% pass. A capability suite can start below 50%.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| End-state code graders | Objective, cheap, tolerant of alternative paths | Need a resettable environment and fixtures | Any agent with side effects you can inspect |
+| Exact trajectory match | Simple, catches any deviation | Fails valid alternative paths | Strict procedures with one right order |
+| In-order or any-order match | Checks essentials, allows extras | Misses wasteful but valid paths | Default trajectory check |
+| LLM judge over the whole trace | Handles open-ended tasks | Cost, variance, must be calibrated | No expected path exists |
+| Per-step judges | Localizes failures for the heatmap | One judge per step to build and validate | Debugging a multi-step pipeline |
+| Online sampling of production | Catches drift and new inputs | Judge cost, privacy handling | After launch, always |
+
+## Failure modes
+
+- **Grading the agent's claims.** The agent says "booked" but the booking failed. Fix: check the environment, not the transcript text.
+- **Over-constrained paths.** Exact-match trajectory graders fail correct runs. Symptom: pass rate drops after a harmless prompt change. Fix: in-order matching plus forbidden-action checks.
+- **Shared state between trials.** Trial 2 sees trial 1's booking and passes for the wrong reason. Fix: reset or seed the environment per trial.
+- **Counting cascades.** Every failed trace shows a bad final reply, so "respond" looks like the worst step. Fix: attribute to the first failure only.
+- **Unvalidated step judges.** A judge wrong 20% of the time puts 20% noise into the heatmap. Fix: measure judge agreement with human labels first ([Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge)).
+- **Silent drift.** Success falls slowly over weeks after a tool vendor changes its response format. Fix: per-tool error and empty-result alerts, plus scheduled regression runs.
+
+## Likely follow-ups
+
+**End-state or trajectory evals: which matters more?**
+End state is the primary signal because it measures what the user got. Trajectory checks are secondary guards for things that must or must not happen on the way, like a price check before booking or never calling a delete tool. A run can pass on outcome by luck and still fail a trajectory guard, and that should count as a failure.
+
+**How do you evaluate an agent that has no single right answer?**
+Use outcome criteria written as a rubric and a calibrated LLM judge that reads the whole trace, plus code checks for hard constraints. Run several trials and report the spread, not one score.
+
+**Your offline pass rate is 92% but users complain. Why?**
+The task set doesn't match production inputs, or production drifted. Sample failing production traces, run error analysis, and add new failure clusters to the dataset. Also check whether offline graders measure what users care about.
+
+**How do you tell whether a model upgrade broke the agent?**
+Run the regression and capability suites on both models with several trials each and compare pass^k, cost and steps per task. Then roll out to a slice of traffic and watch the online metrics before switching fully.
+
+## Common wrong answers
+
+- **"I'd check whether the final answer is correct."** Final-answer checks miss wrong side effects and lucky paths. Add end-state and trajectory graders.
+- **"One run per task is enough."** Agents are non-deterministic. Use several trials and pass^k.
+- **"The step with the most errors is the problem."** Errors cascade. Count the first failure per trace.
+- **"Once evals pass, we're done."** Models, tools and inputs drift. Monitor online with the same graders.
+
+## Takeaway
+
+Grade what changed in the world first, guard the path with in-order and forbidden-action checks, and localize failures by first failing step. Then keep running the same graders on production traces, because agents drift without a deploy.
+
+## Further reading
+
+- [Anthropic, Demystifying evals for AI agents](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)
+- [Yao et al., τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains](https://arxiv.org/abs/2406.12045)
+- [OpenTelemetry semantic conventions for GenAI agent spans](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-agent-spans/)

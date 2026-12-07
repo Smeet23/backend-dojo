@@ -1,0 +1,151 @@
+import { HldSagaRunner } from "@/components/widgets/HldSagaRunner";
+
+Once data lives in more than one service, you lose the single database transaction. This lesson covers the two answers interviewers expect: the transactional outbox for "save and publish", and the saga for business flows that span services.
+
+## The order with no shipment
+
+Your order service saves an order in Postgres and then publishes `OrderPlaced` to Kafka. Most days it works. After a busy deploy, support finds 37 orders that were paid for but never reserved stock or sent an email. No errors were logged. The pods were killed between the database commit and the Kafka send.
+
+## What it means
+
+A **dual write** is code that changes two separate systems (a database and a broker, cache, search index or third-party API) to record one fact, with no transaction spanning both. Any crash or timeout between the two writes leaves them disagreeing.
+
+The **transactional outbox** fixes it by making only one write authoritative. The service inserts the event into an `outbox` table in the same local transaction as the business change. A separate relay publishes outbox rows to the broker afterwards. **Change data capture (CDC)** is a relay that reads the database's own log (Postgres WAL, MySQL binlog) instead of polling.
+
+A **saga** handles a business transaction that spans services. It is a sequence of local transactions, one per service, each committed on its own. If a later step fails, the saga runs **compensating transactions** that undo the earlier steps' business effect. An **orchestrated** saga has one coordinator that sends commands and tracks state. A **choreographed** saga has no coordinator: each service reacts to the previous service's event.
+
+## Example
+
+A customer orders two mugs. The steps are ordered by how hard they are to undo:
+
+| # | Service | Local transaction | Compensation | Kind |
+|---|---|---|---|---|
+| 1 | Order | Create order 42 as PENDING | Mark it REJECTED | Compensatable |
+| 2 | Inventory | Reserve 2 × MUG-01 | Release the reservation | Compensatable |
+| 3 | Payment | Authorize ₹999 (a hold, no money moves) | Void the hold | Compensatable |
+| 4 | Shipping | Book a courier pickup | Cancel the pickup | Compensatable |
+| 5 | Payment | Capture the held amount | none | Pivot |
+| 6 | Order | Mark order APPROVED | none | Retryable |
+| 7 | Notification | Send confirmation email | none | Retryable |
+
+If no courier serves the pincode at step 4, the orchestrator runs the compensations in reverse: void the hold, release the stock, reject the order. Because step 3 was an authorization rather than a charge, the undo is a cheap void, not a refund that takes days and shows on the statement.
+
+Every step writes its own event through an outbox:
+
+```sql
+BEGIN;
+INSERT INTO reservations (saga_id, sku, qty, status) VALUES ('order-42', 'MUG-01', 2, 'HELD');
+INSERT INTO outbox (id, aggregate_id, event_type, payload)
+VALUES (gen_random_uuid(), 'order-42', 'StockReserved', '{"sku":"MUG-01","qty":2}');
+COMMIT;
+```
+
+<HldSagaRunner />
+
+The widget runs this order saga. Pick orchestration or choreography and a failure point (out of stock, card declined, no courier), then step through to see which local commits happen and which compensations run. The duplicate options show what a redelivered payment message does with and without dedupe.
+
+## Interview answer
+
+"Writing to the database and then publishing to Kafka is a dual write: a crash between them loses the event, and reversing the order publishes events for rows that never committed. I use a transactional outbox. The event goes into an outbox table in the same transaction as the business row, and a relay publishes it, either a poller using `FOR UPDATE SKIP LOCKED` or Debezium tailing the WAL. That is at-least-once, so consumers dedupe by event ID in the same transaction as their side effect. For a flow across services, like checkout, I use a saga: local commits per service, with compensations on failure. I order the steps as compensatable first, then one pivot, then retryable steps, and use holds like card authorization before the pivot. For money flows with many steps I orchestrate with a workflow engine such as Temporal, so there is one place that knows where order 42 is. I add a PENDING status as a semantic lock, because sagas give no isolation."
+
+## Under the hood
+
+**Why the naive fixes fail.** Publishing first lets consumers act on an order whose insert later fails. Calling `kafka.send` inside the database transaction does not help either: the broker is not part of that transaction, so the send can succeed and the commit fail. It also holds row locks across a network call. Two-phase commit (XA) is rarely an option, because Kafka, Redis, Elasticsearch and SaaS APIs do not take part in it.
+
+**The outbox relay.**
+
+```sql
+SELECT id, aggregate_id, event_type, payload
+FROM outbox
+WHERE published_at IS NULL
+ORDER BY created_at
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
+-- publish each row, wait for the broker ack, then:
+UPDATE outbox SET published_at = now() WHERE id = ANY($1);
+```
+
+A crash after publishing but before marking the row republishes it. The outbox therefore gives **at-least-once** delivery, never exactly-once. Use the aggregate ID as the Kafka message key, so all events for one order land in one partition and stay ordered.
+
+**CDC.** Debezium runs as a Kafka Connect source connector. On Postgres it creates a logical replication slot and decodes the WAL with `pgoutput`. It sees only committed transactions, so it cannot publish a rolled-back change. Its outbox event router turns each outbox insert into a domain event on a topic chosen from the row. Pointing CDC straight at business tables needs no code change, but it makes your internal schema a public contract.
+
+**Idempotent consumers.** Commit the dedupe record and the effect together:
+
+```sql
+BEGIN;
+INSERT INTO processed_events (event_id) VALUES ('e-7f3a') ON CONFLICT DO NOTHING;
+-- 0 rows inserted means a duplicate: roll back and ack
+UPDATE stock SET reserved = reserved + 2 WHERE sku = 'MUG-01';
+COMMIT;
+```
+
+Recording the ID in Redis and the effect in Postgres would be another dual write.
+
+**Saga shape.** Compensatable steps go first, with the most likely failures earliest. The **pivot** is the go/no-go step; after it, the saga must finish. Retryable steps after the pivot must be idempotent and have no business reason to fail. A saga shaped this way never needs to undo something irreversible.
+
+**Orchestrator state.** The orchestrator is a persistent state machine: a `sagas` row with `state` (RUNNING, COMPENSATING, COMPLETED, ABORTED, STUCK), `current_step` and a version column. It advances the row and writes the next command to its outbox in one transaction. On restart it resumes every RUNNING or COMPENSATING saga and resends the last command, which is safe because commands carry the saga ID as an idempotency key. Temporal, AWS Step Functions and Camunda give you this, plus timers, retries and a history view.
+
+**Failure handling.** A business failure (card declined) means compensate. A technical failure (timeout, 503) means the step may have happened, so retry the same idempotent command first. Compensate only after retries or a deadline run out. If a compensation can arrive before the action it undoes, it leaves a **tombstone** ("saga 42 cancelled") so the late action is refused.
+
+**Missing isolation.** Each step commits and is visible, so other requests can read half-done state. Countermeasures: a **semantic lock** (PENDING status that other operations respect), commutative updates (`reserved = reserved + 2`), and rereading a version before writing.
+
+## Numbers to know
+
+- **Outbox delivery:** at-least-once. Polling every 100 ms to 1 s adds that much latency; CDC is usually sub-second.
+- **Relay batch:** 100 to 1,000 rows per poll with `SKIP LOCKED` lets several relays run without double-claiming.
+- **WAL retention:** a Postgres replication slot keeps WAL until the consumer confirms it. At 5 MB/s of WAL, a CDC connector down for 6 hours pins about 108 GB. Cap it with `max_slot_wal_keep_size` and alert on slot lag.
+- **Saga sweet spot for choreography:** about 2 to 4 linear steps. Beyond that, or with timers and branches, orchestrate.
+- **Card authorization holds** expire on their own after several days. That is a safety net, not a plan.
+- **Step Functions Standard** workflows run up to one year with exactly-once workflow execution (as of 2026, check the AWS docs).
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Naive dual write | Simple, lowest latency | Silent loss or phantom events | Never for business events |
+| Outbox + polling relay | Atomic with the DB write, no new infra | Poll latency, table cleanup | Default starting point |
+| Outbox + CDC (Debezium) | Sub-second, clean domain events | Kafka Connect, replication slots to run | High volume or many services |
+| CDC on business tables | Zero app changes | Schema becomes a contract, low-level events | Feeding search, cache or warehouse |
+| Orchestrated saga | One place shows the flow, natural timeouts | Extra service, risk of a god orchestrator | Money, many steps, branches, SLAs |
+| Choreographed saga | No coordinator, loose coupling | Flow is invisible, hidden cycles | Short linear flows across teams |
+| 2PC / XA | True atomic commit | Blocking locks, poor support | Inside one database that offers it |
+
+## Failure modes
+
+- **Lost events after deploys.** Symptom: rows with no downstream effect, found weeks later by a reconciliation query. Cause: a dual write. Fix: outbox, plus a nightly job comparing source rows to consumer state.
+- **Duplicate side effects.** Symptom: double stock reservations or two emails after a relay or consumer restart. Fix: dedupe by event ID in the same transaction as the effect.
+- **Disk fills on the primary.** Symptom: WAL directory grows while Debezium is down. Fix: alert on slot lag, set a maximum retained WAL size, drop abandoned slots.
+- **Stuck sagas.** Symptom: orders sitting in PENDING with a card hold. Cause: a compensation that fails permanently, such as a void after the hold expired. Fix: a STUCK state, an alert, and an operations queue with a named owner.
+- **Compensating a step that succeeded.** Symptom: stock released but courier booked. Cause: compensating on timeout without retrying. Fix: retry first; use tombstones so compensation and action commute.
+- **Out-of-order events.** Symptom: an older price overwrites a newer one. Fix: key by aggregate ID and apply only events with a higher version.
+
+## Likely follow-ups
+
+**Why not just use two-phase commit?**
+Brokers, caches and most SaaS APIs cannot take part in XA. 2PC also blocks: if the coordinator dies after prepare, participants hold locks until it returns. A saga trades isolation for availability, which suits flows that last seconds to days.
+
+**How does the consumer get exactly-once?**
+It doesn't get exactly-once delivery. It gets at-least-once delivery plus idempotent processing, which gives an exactly-once effect. The dedupe row and the side effect commit in one transaction, and calls to external APIs carry a key derived from the event ID.
+
+**Orchestration or choreography for checkout?**
+Orchestration. Checkout has money, five or more steps, timeouts and support asking "where is order 42?". I keep choreography for side effects outside the transaction, such as analytics and search indexing, which subscribe to the orchestrator's events.
+
+**What does a user see while the saga runs?**
+The order shows as PENDING, the API returns 202 or a "processing" state, and other operations on that order check the status before acting. That PENDING status is the semantic lock that stands in for isolation.
+
+## Common wrong answers
+
+- **"Wrap the publish in the database transaction."** The broker is outside the transaction. Use an outbox.
+- **"The outbox gives exactly-once."** It gives at-least-once. Consumers must dedupe.
+- **"A compensation is a rollback."** A rollback erases an unseen change. A compensation is a new, visible business action, and it must be idempotent and retryable.
+- **"Compensate as soon as a step times out."** The step may have succeeded. Retry the idempotent command first.
+
+## Takeaway
+
+Make one write authoritative and derive the rest from it with an outbox or CDC, then make every consumer idempotent. Across services, use a saga with holds before a single pivot, and plan for the isolation it lacks.
+
+## Further reading
+
+- [Chris Richardson, Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
+- [Debezium, Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html)
+- [Garcia-Molina and Salem, Sagas (1987)](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf)

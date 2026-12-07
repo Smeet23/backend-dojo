@@ -1,0 +1,153 @@
+import { CircuitBreakerLab } from "@/components/widgets/CircuitBreakerLab";
+
+## Six teams, three providers, one outage
+
+Six product teams in your company call LLMs directly. Each has its own API keys in its own `.env`, its own retry code and its own provider. One afternoon your main provider's region returns 503s for 40 minutes. Two teams go down, one falls back by hand, and finance cannot say which team spent ₹9 lakh last month. The interviewer asks: "What would you put between the apps and the providers?"
+
+## What it means
+
+An **LLM gateway** is a proxy between your applications and model providers. Apps call one endpoint, usually OpenAI-compatible, with a model name. The gateway:
+
+- **Translates** the request to each provider's API (OpenAI, Anthropic, Gemini, Bedrock, Azure OpenAI, a self-hosted vLLM).
+- **Routes** it: load-balances across keys and regions, and picks a model by cost, latency or difficulty.
+- **Falls back** to another deployment, region or provider when a call fails.
+- **Enforces policy**: per-team keys, rate limits, budgets, guardrails and logging.
+- **Holds the real provider keys**, so apps only get revocable gateway keys.
+
+Examples: LiteLLM (open source), Portkey, OpenRouter, Cloudflare AI Gateway, Kong AI Gateway and Vercel AI Gateway. A gateway controls traffic. Tracing explains behaviour. You need both (see [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability)).
+
+## Example
+
+A LiteLLM-style config for a support assistant. The app asks for `support-default` and never sees a provider key.
+
+```yaml
+model_list:
+  - model_name: support-default            # primary: Azure OpenAI, India region
+    litellm_params: { model: azure/gpt-5-mini, api_base: os.environ/AZURE_IN_BASE, rpm: 600 }
+  - model_name: support-default            # same group: second region, load-balanced
+    litellm_params: { model: azure/gpt-5-mini, api_base: os.environ/AZURE_SEA_BASE, rpm: 600 }
+  - model_name: support-fallback           # different provider
+    litellm_params: { model: anthropic/claude-sonnet-4-5 }
+  - model_name: support-long-context
+    litellm_params: { model: gemini/gemini-2.5-pro }
+
+router_settings:
+  routing_strategy: simple-shuffle         # weighted by rpm across deployments in a group
+  num_retries: 2
+  allowed_fails: 3
+  cooldown_time: 30                        # seconds a failing deployment is skipped
+  fallbacks: [{ support-default: [support-fallback] }]
+  context_window_fallbacks: [{ support-default: [support-long-context] }]
+```
+
+During the outage, the India deployment fails three times and goes into cooldown. Traffic shifts to the second region. If both fail, requests go to the other provider. Calls whose prompt exceeds the context window go to the long-context model.
+
+## Interview answer
+
+"I'd put an LLM gateway in front of every provider. Apps call one OpenAI-compatible endpoint with a logical model name, and the gateway maps it to deployments. It load-balances across keys and regions within a group. It retries transient errors like 429 and 5xx with backoff, honouring Retry-After. Failing deployments go into cooldown, which is a circuit breaker. After that it falls back to another region, then to another provider whose prompts I've already evaluated. Context-length errors go to a long-context model, and bad requests are never retried. For cost, I route easy requests to a small model with a classifier or a cascade. Teams get virtual keys with TPM limits and monthly budgets, and real provider keys live only in the gateway's secret store. Every call is logged with team, model, tokens and cost. The costs are an extra hop of a few milliseconds and one more critical service, so I run it stateless, replicated, and close to the apps."
+
+## Under the hood
+
+**Request path through a gateway:**
+
+```text
+app ──► auth (virtual key → team, limits, allowed models)
+    ──► budget + rate-limit check (TPM/RPM per key, team, tenant)
+    ──► input guardrails, cache lookup
+    ──► router: pick deployment in group (weights, least-busy, latency, cost)
+    ──► call provider ──► on error: classify
+            429 / 5xx / timeout → retry with backoff → cooldown deployment → next deployment → fallback group
+            context too long   → context-window fallback
+            400 / auth / policy → return error, no retry
+    ──► output guardrails, log tokens + cost + latency ──► app
+```
+
+**Error classes decide the action.** Retrying a 400 just repeats the failure. Retrying an `insufficient_quota` 429 wastes time, because only a billing change fixes it (see [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries)). Turn off SDK retries in the app when the gateway retries. Otherwise 3 app retries × 3 gateway retries become 9 or more attempts against a provider that is already overloaded.
+
+**Cooldown is a circuit breaker.** LiteLLM's router, for example, has a 5-second default cooldown. Without `allowed_fails`, it cools a deployment down immediately on a 429. It also cools down when more than half of a deployment's calls fail within the current minute. The widget shows the same state machine on a payment provider: take the dependency down, send requests until the breaker opens and fails fast, then wait for the half-open trial call. A gateway runs one breaker per deployment.
+
+<CircuitBreakerLab />
+
+**Fallback availability.** If failures are independent:
+
+```text
+A_combined = 1 − (1 − A_primary) × (1 − A_fallback)
+99.5% primary, 99% fallback → 1 − 0.005 × 0.01 = 99.995%
+```
+
+Failures are not always independent. Two regions of one provider share deploys, auth and quota, so fall back across providers for real diversity.
+
+**A fallback must be evaluated.** A different model behaves differently: tool-call formats, refusals, JSON quirks, tone. Run the golden set against every fallback model and keep a fallback-specific prompt if needed. A fallback that returns wrong answers is worse than a clean error.
+
+**Streaming.** A gateway can only fall back before the first token reaches the client. After that, a mid-stream failure has to surface as an error or a client retry. Set a **TTFT timeout**, so a hung call fails over while there is still time to switch.
+
+**Routing by difficulty.** Most traffic is easy, so send it to a cheap model.
+
+- **Classifier router:** a small model predicts whether the cheap model will be good enough. RouteLLM (Ong et al., 2024) trained routers on preference data and reported cost reductions of over 2× in some cases without losing response quality.
+- **Cascade:** try the cheap model, score the answer (a verifier, logprobs, schema check), and escalate if it fails. FrugalGPT (Chen et al., 2023) reported up to 98% cost reduction while matching GPT-4's performance on its benchmarks. Cascades add latency on escalated requests.
+- **Rules:** route by feature, tenant tier or prompt length. This is simple and auditable, and it is often enough.
+
+**Budgets and keys.** Virtual keys map to a team or tenant, allowed models, TPM and RPM limits and a monthly budget. A soft limit alerts. A hard limit blocks or downgrades to a cheaper model. Real provider keys live in a secret manager, readable only by the gateway, and are rotated without touching apps. Per-key spend is the basis for cost attribution in [Cutting LLM cost](/courses/shipping-llm-apps/cutting-llm-cost).
+
+**Data residency constrains fallback.** If Indian customer data must stay in an Indian region, a fallback to a US region or another provider breaks the rule. Encode residency as a routing constraint per tenant, not as a default. For a full design round on this, see [Design an LLM gateway with batching](/courses/system-design-interviews/design-llm-gateway-and-batching).
+
+## Numbers to know
+
+- **Gateway overhead:** a network hop plus policy checks, small next to model latency of hundreds of milliseconds to seconds. Measure it in your own setup.
+- **Fallback math:** 99.5% and 99% independent gives 99.995%. That is about 2 minutes of combined downtime in a 30-day month, versus about 3.6 hours on the primary alone.
+- **Routing savings:** with 70% of traffic sent to a model at $0.0008 per request instead of $0.01, blended cost = 0.3 × 0.01 + 0.7 × 0.0008 = $0.00356, which is 64% less.
+- **Retry budget:** about 2–3 attempts per call in total, across all layers, with exponential backoff and jitter.
+- **LiteLLM defaults (check the docs):** `simple-shuffle` routing, 5-second cooldown.
+- **Research claims:** RouteLLM over 2× cost reduction in some cases. FrugalGPT up to 98% on its benchmarks.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Direct SDK calls | Fewest moving parts, lowest latency | Keys scattered, no central fallback or spend view | One app, one provider, one team |
+| Self-hosted gateway (LiteLLM, Kong) | Data stays in your network, full control | You run, scale and patch it | Residency rules, many teams |
+| Managed gateway (Portkey, Cloudflare, OpenRouter) | No ops, many providers fast | Another vendor sees traffic, extra dependency | Startups, no residency constraint |
+| Same-provider region fallback | Same behaviour, no re-eval | Correlated failures | First line of defense |
+| Cross-provider fallback | Real diversity | Different behaviour, needs eval and prompts | Availability targets above one provider's SLA |
+| Classifier routing | Large savings, one call per request | Router training and drift | High volume, mixed difficulty |
+| Cascade | Simple to start, quality-checked | Extra latency and cost on escalations | Offline or latency-tolerant work |
+
+## Failure modes
+
+- **Retry storm.** SDK, app and gateway all retry, so a provider brown-out becomes 9× load. Symptom: 429s rise after the incident starts. Fix: retry in one layer only, with a total budget.
+- **Silent quality drop on fallback.** Uptime looks perfect, but on fallback days the JSON parse failure rate and thumbs-down rise. Fix: evaluate fallbacks, and tag every response with the model that served it.
+- **Fallback breaks prompt caching.** The fallback provider has a cold cache, so cost and TTFT jump during failover. Plan capacity and budget for it.
+- **Budget blocks production.** A hard monthly cap trips on the 25th and the feature goes down. Fix: soft alerts at 80%, downgrade before blocking, and separate production and experiment keys.
+- **Gateway as a single point of failure.** Fix: stateless replicas behind a load balancer, rate-limit state in Redis, and health checks.
+- **Router drift.** After a model upgrade, the classifier still sends hard questions to the small model. Fix: re-evaluate the router on the golden set whenever either model changes.
+
+## Likely follow-ups
+
+**Where do you enforce per-tenant token limits?**
+In the gateway, before the provider call, with a token bucket per tenant in Redis. Estimated input tokens are charged up front and corrected with the actual usage afterwards. That protects shared provider quota from one noisy tenant.
+
+**How would you choose between routing and a cascade?**
+For latency-sensitive chat I use a classifier router, because every request makes one call. For batch or offline work I use a cascade, since an extra call on escalated items is acceptable and the verifier gives a quality check. Both get evaluated on the golden set by difficulty slice.
+
+**What happens if the provider fails halfway through a streamed answer?**
+The gateway can't switch silently, because the user already has partial text. I end the stream with an error event and let the client retry. A resumable stream id helps here. TTFT timeouts catch most hangs before the first token, while failover is still invisible.
+
+**Doesn't the gateway add latency?**
+It adds one hop and some checks, which is small next to generation time. I deploy it in the same region as the apps and keep policy checks in memory or Redis. It also cuts latency, through caching and routing to faster models.
+
+## Common wrong answers
+
+- **"Fall back on every error."** 400s, auth errors and content-policy refusals will fail the same way elsewhere, or should not be bypassed. Classify errors first.
+- **"Fallback to another model is free reliability."** It changes behaviour. Without evals on the fallback, you trade a visible outage for silent wrong answers.
+- **"Two regions of the same provider are independent."** They share deploys, auth and quota. Cross-provider fallback gives real independence.
+- **"Keep the provider keys in each service so the gateway isn't a bottleneck."** That loses rotation, attribution and budgets. Apps get revocable virtual keys, and only the gateway holds the provider keys.
+
+## Takeaway
+
+A gateway gives every app one API. Behind it go keys, budgets, routing and a fallback chain: retry transient errors, cool down failing deployments, fail over across regions and providers, and send easy traffic to cheap models. Every fallback and router decision must pass the same evals as the primary.
+
+## Further reading
+
+- [Langfuse, LLM gateways explained](https://langfuse.com/resources/engineering/llm-gateway)
+- [LiteLLM, Router: load balancing and fallbacks](https://docs.litellm.ai/docs/routing)
+- [Ong et al., RouteLLM: Learning to Route LLMs with Preference Data](https://arxiv.org/abs/2406.18665)

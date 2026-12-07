@@ -1,0 +1,133 @@
+import { LgTrimVsSummary } from "@/components/widgets/LgTrimVsSummary";
+
+## The agent that got worse the longer it worked
+
+Your code-migration agent does well on small repos. On a large one it runs for 60 tool calls and starts repeating searches it already ran. It forgets the constraint the user gave in the first message, and finally the API rejects a request for exceeding the context window. Nothing in the prompt changed. What changed is everything else the loop piled into the context.
+
+## What it means
+
+**Context engineering** is deciding which tokens the model sees on every call. Anthropic defines it as "the set of strategies for curating and maintaining the optimal set of tokens (information) during LLM inference". Prompt engineering is one part of it. The rest is the system prompt, tool definitions, retrieved data, message history, tool results and memory, all competing for the same window.
+
+Two ideas drive the whole topic:
+
+- **Context rot.** As the context grows, the model's ability to recall and use what is in it goes down. This shows up across all models, some degrade more gently than others.
+- **Attention budget.** Treat context as a finite budget. Every token you add spends some of the model's attention, so the goal is the smallest set of high-signal tokens that gets the job done.
+
+A bigger context window does not remove either problem. It only moves the hard failure (a rejected request) further away while quality decays well before it.
+
+## Example
+
+A coding agent fixing a failing test. Here is what its context holds at call 30 under two designs.
+
+```text
+Naive loop (everything stays)                 Engineered loop
+-------------------------------------------   -------------------------------------------
+system prompt + 25 tool schemas   9,000 tok   system prompt + 8 tool schemas   3,500 tok
+full contents of 14 files read   70,000 tok   file paths + 2 open files        6,000 tok
+29 raw tool results (logs, grep) 48,000 tok   last 5 tool results, older ones
+                                                cleared to "[result cleared]"   7,000 tok
+                                              NOTES.md (plan, decisions, todo)    800 tok
+                                              sub-agent summary of test suite   1,500 tok
+-------------------------------------------   -------------------------------------------
+total                           127,000 tok   total                            18,800 tok
+```
+
+The engineered loop has less text and more useful signal. It keeps references (paths) instead of contents, clears stale tool output, writes its plan to a file it can reread, and lets a sub-agent read the 40 test files and return a summary.
+
+## Interview answer
+
+"Context engineering is managing everything that enters the window on each step: system prompt, tools, history, tool results, retrieved data. It matters because of context rot: recall drops as context grows, so tokens are an attention budget, not free space. I use four techniques. Just-in-time retrieval: keep identifiers like file paths or query handles and load content only when needed. Compaction: near the limit, summarize history into decisions, open bugs and next steps, and clear old tool results, which is the safest first move. Structured notes: the agent writes progress to a file outside the window and rereads it. Sub-agents: give a focused subtask a clean window and take back a 1,000 to 2,000 token summary. I also keep the tool set small and the system prompt at the right altitude."
+
+## Under the hood
+
+**Why it rots.** In a transformer every token attends to every other token, so n tokens create n² pairwise relationships. Models also see far fewer very long sequences in training. The result is a gradient, not a cliff: accuracy on details buried in a long context falls before the hard limit. See [Context windows](/courses/llm-fundamentals/context-windows) and [Positional encodings and long context](/courses/llm-fundamentals/positional-encodings-and-long-context).
+
+**Why it gets expensive.** The agent loop resends the whole context on every call. If S is the fixed prefix (system prompt plus tools) and each step adds T tokens of tool output, call i sends S + T × (i − 1). Over N calls:
+
+```text
+total input tokens = N × S + T × N × (N − 1) / 2
+```
+
+The second term is quadratic. With S = 5,000, T = 3,000 and N = 40, the run processes 200,000 + 3,000 × 780 = 2,540,000 input tokens. [Prompt caching](/courses/llm-fundamentals/prompt-caching) discounts the stable prefix, but only if you never edit the earlier part of the context.
+
+**The techniques, in the order you reach for them:**
+
+1. **System prompt at the right altitude.** Between brittle if-else rules and vague guidance. Start minimal, add instructions only for observed failures. Use sections (background, instructions, tool guidance, output format).
+2. **Minimal tool set.** Distinct, token-efficient tools with little overlap. If a human cannot say which tool fits, the model cannot either. See [Designing tools for agents](/courses/agents-mcp/tool-design).
+3. **Just-in-time retrieval.** Keep lightweight identifiers (paths, URLs, stored queries) and load data at runtime with tools. Claude Code uses `glob` and `grep` to find files and `head`/`tail` to inspect large outputs without loading them. A hybrid is common: a small instruction file (CLAUDE.md, AGENTS.md) goes in up front, everything else is fetched. The cost is latency: exploring at runtime is slower than precomputed retrieval.
+4. **Compaction.** Near the limit, summarize the conversation and start a fresh window with the summary. Claude Code keeps architectural decisions, unresolved bugs and implementation details, drops redundant tool output, and continues with the summary plus the five most recently accessed files. The lightest form is **tool-result clearing**: replace old tool outputs with a stub, because the model rarely needs a raw grep result from 30 steps ago.
+5. **Structured note-taking.** The agent writes a to-do list or `NOTES.md` outside the window and rereads it after a reset. In Anthropic's Pokémon example the agent kept accurate tallies across more than a thousand game steps, such as training progress toward a level goal, by reloading its own notes.
+6. **Sub-agent isolation.** A sub-agent gets a clean window for one task. It may burn tens of thousands of tokens exploring and returns a condensed result, often 1,000 to 2,000 tokens. The lead agent's context stays clean. See [Multi-agent patterns](/courses/agents-mcp/multi-agent-patterns).
+
+```python
+def clear_old_tool_results(messages, keep_last=5):
+    tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    for i in tool_idx[:-keep_last]:
+        messages[i]["content"] = "[tool result cleared; rerun the tool if needed]"
+    return messages
+```
+
+Keep the tool-call message and its result paired. Most chat APIs reject a history with an orphaned tool result.
+
+<LgTrimVsSummary />
+
+The widget replays one conversation two ways. Trimming keeps only the most recent messages, so early facts like a name or a deadline vanish. A rolling summary keeps them in compressed form. Compaction is the summary approach, applied to a whole agent trajectory.
+
+## Numbers to know
+
+- **Sub-agent return size:** often 1,000 to 2,000 tokens, from tens of thousands spent exploring (Anthropic).
+- **Compaction trigger:** a common rule is to compact at 70 to 80% of the window, leaving room for the summary call and the reply. This is a rule of thumb, not a standard.
+- **Loop cost:** total input ≈ N × S + T × N(N − 1)/2. Doubling the step count roughly quadruples the history term.
+- **Deferred tool loading:** tool-search style loading of schemas is cited at about 85% fewer tool-definition tokens in tool-heavy setups (DataCamp, 2026).
+- **Instruction files:** keep them short. They are paid for on every call of every session.
+- **Recall:** expect degradation well before the advertised window. Test on your own task with needle-style probes at the depths you use.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Load everything up front | Fast, simple, no extra tool calls | Context rot, high cost per call | Small, static context (a short doc, a few files) |
+| Just-in-time retrieval | Small context, always-fresh data | More tool calls and latency, agent can explore badly | Large or changing corpora, codebases |
+| Tool-result clearing | Cheap, safe, no LLM call | Agent may re-run a tool it needs again | Tool-heavy loops with bulky outputs |
+| LLM compaction | Keeps the gist of long work | Extra call, lossy, can drop a subtle detail | Long sessions that approach the limit |
+| Notes file | Survives resets and compaction | Agent must be prompted to keep it current | Multi-hour tasks with milestones |
+| Sub-agent | Clean context, parallel work | More total tokens, summary loses detail | Broad exploration with a short answer |
+
+## Failure modes
+
+- **Lost early constraint.** The agent ignores a rule from the first user message after many steps. Cause: trimming or compaction dropped it, or it is buried mid-context. Fix: pin constraints in the system prompt or notes file, and test compaction prompts on traces.
+- **Compaction amnesia.** After compaction the agent redoes finished work. The summary omitted what was done. Fix: summarize into fixed fields (goal, decisions, done, open issues, next step) and eval the compactor.
+- **Cache hit rate collapses.** Cost jumps after you add clearing. Editing early messages invalidates the cached prefix. Fix: clear in batches at compaction points, not on every step.
+- **Tool bloat.** The agent picks the wrong tool among 60 similar ones. Fix: cut overlap, namespace tools, load schemas on demand.
+- **Repeated searches.** The agent loops on the same queries. It cannot see that it already ran them, because results were cleared without a stub. Fix: leave a one-line stub with the query and a short outcome.
+
+## Likely follow-ups
+
+**Context is filling up on a long task. What do you do, in order?**
+First clear old tool results, since that is lossless for most tasks and needs no LLM call. Then compact the history into a structured summary and keep the latest few files or results. If the task keeps growing, move exploration into sub-agents and make the agent keep a notes file it rereads.
+
+**Why not just use a model with a 1M-token window?**
+Context rot still applies, so quality on buried details drops long before the limit. Cost and latency grow with every resent token, and the loop makes that quadratic in steps. Large windows help, but they do not replace curation.
+
+**How is context engineering different from RAG?**
+RAG is one input source: retrieve chunks and put them in the prompt. Context engineering covers the whole window over a multi-step run, including tools, history, notes and what to drop. Agentic just-in-time retrieval is RAG driven by the agent itself. See [Agentic RAG](/courses/rag-fundamentals/agentic-rag).
+
+**How do you know your compaction is good?**
+Replay real long traces through it and check that the agent finishes the same tasks after compaction as without it. Track redo rate (steps that repeat earlier work) and constraint violations after the compaction point.
+
+## Common wrong answers
+
+- **"Bigger windows solved this."** Recall degrades with length, and cost scales with every resent token. Curate anyway.
+- **"Just trim to the last N messages."** Trimming silently drops early facts. Use summaries, notes and pinned constraints for what must survive.
+- **"Give the agent every tool it might need."** Overlapping tools cost tokens on every call and confuse selection. Start minimal.
+- **"Sub-agents save tokens."** They usually spend more tokens in total. What they save is the lead agent's context.
+
+## Takeaway
+
+Context is an attention budget that decays as it fills. Load just in time, clear and compact what is stale, write notes outside the window, and isolate broad exploration in sub-agents.
+
+## Further reading
+
+- [Anthropic, Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)
+- [Anthropic, How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)
+- [Chroma, Context rot: how increasing input tokens impacts LLM performance](https://www.trychroma.com/research/context-rot)

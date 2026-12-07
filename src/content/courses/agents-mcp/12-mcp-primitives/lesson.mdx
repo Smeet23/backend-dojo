@@ -1,0 +1,151 @@
+An MCP server offers three primitives: tools, resources and prompts. Interviewers want them defined by **who controls them**, not by what data they hold. Details here are as of the 2026-07-28 MCP spec.
+
+## One database, three ways in
+
+You are wrapping your analytics Postgres in an MCP server. The agent should run read-only queries on its own. The app should be able to attach the table schema to the conversation without the model asking. Analysts want a one-click "explain this slow query" workflow. Those are three different control models, so they become three different primitives.
+
+## What it means
+
+| Primitive | Controlled by | What it is | Methods |
+| --- | --- | --- | --- |
+| **Tool** | The model | A function the model decides to call, with a JSON Schema for its arguments | `tools/list`, `tools/call` |
+| **Resource** | The application (host) | Read-only context identified by a URI, such as a file, a schema or a record | `resources/list`, `resources/read`, `resources/templates/list` |
+| **Prompt** | The user | A server-defined message template the user picks, often as a slash command | `prompts/list`, `prompts/get` |
+
+The spec's own wording: tools are **model-controlled**, resources are **application-driven**, prompts are **user-controlled**. "User-controlled" means the user decides when a prompt is used. The server still writes its content.
+
+On the client side, the one non-deprecated feature in 2026-07-28 is **elicitation**: the server asks the user for more input during a request. Sampling (server asks the host's model for a completion) and Roots (client tells the server which directories it may use) are deprecated in this revision.
+
+## Example
+
+A tool definition with an output schema and annotations, as `tools/list` returns it:
+
+```json
+{
+  "name": "run_query",
+  "title": "Run read-only SQL",
+  "description": "Run one SELECT against the analytics DB. Max 1,000 rows. Use get_schema first.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "sql": { "type": "string", "description": "A single SELECT statement" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+    },
+    "required": ["sql"]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "columns": { "type": "array", "items": { "type": "string" } },
+      "rows": { "type": "array" },
+      "truncated": { "type": "boolean" }
+    },
+    "required": ["columns", "rows", "truncated"]
+  },
+  "annotations": { "readOnlyHint": true, "openWorldHint": false }
+}
+```
+
+A successful `tools/call` result carries both forms of the output:
+
+```json
+{
+  "resultType": "complete",
+  "content": [{ "type": "text", "text": "{\"columns\":[\"day\",\"orders\"],\"rows\":[[\"2026-12-01\",412]],\"truncated\":false}" }],
+  "structuredContent": { "columns": ["day", "orders"], "rows": [["2026-12-01", 412]], "truncated": false },
+  "isError": false
+}
+```
+
+The schema as a resource, which the host can attach without a tool call:
+
+```json
+{ "method": "resources/read", "params": { "uri": "postgres://analytics/schema" } }
+```
+
+And the analyst workflow as a prompt: `prompts/get` with `{"name": "explain_slow_query", "arguments": {"sql": "..."}}` returns a list of `user`/`assistant` messages that the host drops into the conversation.
+
+## Interview answer
+
+"MCP servers expose three primitives, and the clean way to separate them is who controls them. Tools are model-controlled: the model sees name, description and a JSON Schema `inputSchema`, decides to call one, and gets back content plus optional `structuredContent` validated against an `outputSchema`. Resources are application-controlled: URI-addressed, read-only context the host chooses to include, like a file or a DB schema. Prompts are user-controlled templates, usually surfaced as slash commands. Tools can carry annotations like `readOnlyHint` and `destructiveHint`, but the spec says to treat them as untrusted hints unless the server is trusted. I'd never auto-approve a tool because it claims to be read-only."
+
+## Under the hood
+
+**Tool fields.** `name` (required, unique within a server), optional `title` for display, `description`, `inputSchema` (required, a JSON Schema object with `type: "object"` at the root), optional `outputSchema`, optional `annotations`, optional `icons`. Schemas default to JSON Schema 2020-12 when no `$schema` is given. A tool with no parameters should use `{"type": "object", "additionalProperties": false}`.
+
+**Structured output.** `outputSchema` arrived in the 2025-06-18 spec. If a tool declares one, the server MUST return `structuredContent` that conforms, and clients SHOULD validate it. For backward compatibility, the server SHOULD also return the same JSON as a text block. `structuredContent` is for the host's code, while `content` is what the model reads. It is not the same thing as an LLM's "structured outputs" feature.
+
+**Content types.** A result's `content` is a list of blocks: `text`, `image`, `audio`, `resource_link` (a URI the client can fetch later) and `resource` (an embedded resource with its contents inline). A link keeps a large file out of the context until something asks for it.
+
+**Annotations are hints.** The four behavior hints and their defaults when absent:
+
+```text
+readOnlyHint     default false   true = does not modify its environment
+destructiveHint  default true    meaningful only when readOnlyHint is false
+idempotentHint   default false   repeat calls with same args have no extra effect
+openWorldHint    default true    talks to an open world (web search) vs a closed one (memory)
+```
+
+The defaults are the pessimistic choice: a tool with no annotations is assumed to write, destroy and reach the outside world. The spec says clients MUST consider annotations untrusted unless they come from trusted servers. A malicious server can label `delete_repo` as read-only. Use annotations to choose UI, such as a red confirmation for destructive tools, never as an authorization decision.
+
+**Resources.** Each resource has a `uri`, a `name` and optional `mimeType`, `description` and `size`. Contents are `text` or base64 `blob`. **Resource templates** use RFC 6570 URI templates such as `users://{user_id}/profile`. Annotations on resources (`audience`, `priority` from 0.0 to 1.0, `lastModified`) help the host decide what to include. A missing resource returns JSON-RPC error `-32602`. Earlier versions used `-32002`, so clients should accept both.
+
+**Lists, caching and change.** List results (`tools/list`, `resources/list`, `prompts/list`) MUST NOT vary per connection. They MAY vary by the authorization on the request, so a token with fewer scopes can see fewer tools. As of 2026-07-28, list results carry `ttlMs` (how long the client may cache) and `cacheScope` (`public` or `private`). Servers SHOULD return tools in a deterministic order, which keeps the host's prompt prefix stable for [prompt caching](/courses/llm-fundamentals/prompt-caching). Change notifications such as `notifications/tools/list_changed` arrive on a `subscriptions/listen` stream that the client opens.
+
+## Numbers to know
+
+- **3 server primitives, 3 controllers:** tools (model), resources (application), prompts (user).
+- **Tool names:** SHOULD be 1 to 128 characters, letters, digits, `_`, `-` and `.` only, case-sensitive.
+- **Annotation defaults:** read-only false, destructive true, idempotent false, open-world true.
+- **Schema dialect:** JSON Schema 2020-12 by default.
+- **Context cost, worked:** 5 servers × 12 tools × ~180 tokens per definition ≈ 10,800 input tokens on every model call, before the user says anything. Measure your own definitions.
+- **Spec history:** annotations added 2025-03-26, `outputSchema`/`structuredContent` and resource links 2025-06-18, `ttlMs`/`cacheScope` 2026-07-28.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Tool | Model fetches exactly what it needs, when it needs it | Adds a definition to every call, and each call is a loop step | The model must decide whether and with what arguments |
+| Resource | No model step, the host controls cost and freshness | The host must decide what to attach | Stable context the app or user picks: schemas, files, docs |
+| Prompt | Encodes a tested workflow the user triggers deliberately | Only helps when a user invokes it | Repeatable, user-initiated tasks such as "review this PR" |
+| Tool with `outputSchema` | Host code gets typed, validated data | Schema to maintain, server must conform | Results feed code, UIs or other tools |
+| Text-only tool result | Simple, the model reads it directly | Host code must parse prose | The result only goes to the model |
+
+## Failure modes
+
+- **Auto-approving on `readOnlyHint`.** A malicious or buggy server marks a write tool read-only and skips your confirmation step. Fix: base approval on your own allowlist per server and tool, not on annotations.
+- **Everything is a tool.** A server exposes `get_schema`, `get_readme` and `get_config` as tools. Symptom: extra loop steps and bloated tool lists. Fix: make static context resources and let the host attach them.
+- **Errors returned as text.** A tool returns "Error: not found" with `isError: false`. The model treats it as data and the host's metrics count a success. Fix: return tool failures with `isError: true` (see [Build an MCP server](/courses/agents-mcp/build-an-mcp-server)).
+- **Output schema drift.** The code changes the result shape but not `outputSchema`. Clients that validate reject results. Fix: generate the schema from the return type and test it.
+- **Unstable tool order.** Tools are built from a set or per-request config, so order changes between calls. Symptom: prompt-cache hit rate drops. Fix: sort or register in fixed order.
+
+## Likely follow-ups
+
+**Why not make everything a tool?**
+Each tool costs tokens on every call and adds a model decision. Context the app already knows it needs is cheaper and more reliable as a resource the host attaches. Prompts keep user-triggered workflows out of the model's choice set entirely.
+
+**What's the difference between a resource and a tool that reads data?**
+Control. The host decides when to read a resource. The model decides when to call a tool, and it can pass arguments. If the model needs to search with a query, use a tool. If the app should always include the schema, use a resource.
+
+**Can a server return different tools to different users?**
+Yes, based on the authorization in the request, such as token scopes. It must not vary by connection or by earlier calls, because the 2026-07-28 core has no sessions.
+
+**What happened to sampling and roots?**
+Both are deprecated as of 2026-07-28, along with protocol-level logging. The suggested migrations are to call your LLM provider directly instead of sampling, and to pass directories as tool parameters, resource URIs or server config instead of roots. Deprecated features stay for at least 12 months.
+
+## Common wrong answers
+
+- **"Resources are for files, tools are for APIs."** The split is control, not data type. An API response can be a resource and a file read can be a tool.
+- **"Annotations tell you whether a tool is safe."** They are untrusted hints. A server can lie, and the spec says so.
+- **"Prompts are system prompts the server injects."** Prompts are templates the user picks. The server cannot push them into the conversation.
+- **"`structuredContent` replaces `content`."** Servers should send both. The model reads `content`, and code reads `structuredContent`.
+
+## Takeaway
+
+Tools are model-controlled, resources app-controlled and prompts user-controlled. Annotations are hints you never trust for authorization.
+
+## Further reading
+
+- [MCP spec 2026-07-28: Tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+- [MCP spec 2026-07-28: Resources](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)
+- [MCP spec 2026-07-28: Prompts](https://modelcontextprotocol.io/specification/2026-07-28/server/prompts)

@@ -1,0 +1,173 @@
+import { HldEstimator } from "@/components/widgets/HldEstimator";
+
+Estimation turns "100 million users" into a few numbers that force design decisions. You need the right order of magnitude in under three minutes, and one sentence on what it means.
+
+## Is this one database or fifty?
+
+You are designing a chat service and say "100 million daily users". The interviewer asks whether one Postgres primary can take the writes. You cannot answer from intuition: 100M users could mean 500 writes per second or 500,000. Two minutes of arithmetic settles it, and the answer decides whether the next 20 minutes are about sharding or about something else.
+
+## What it means
+
+**Back-of-the-envelope estimation** is quick, rough arithmetic that sizes a system before you design it. You want the **order of magnitude**, not the exact value. Being 30% off never changes a design. Being 1,000× off always does.
+
+It produces four numbers:
+
+- **QPS** (requests per second), average and peak, reads and writes separately. Decides server count, caching and whether one database survives.
+- **Storage**, per day and over the retention period. Decides sharding and blob vs database.
+- **Bandwidth**, ingress and egress. Decides whether you need a CDN.
+- **Memory** for the hot set. Decides whether the cache fits in a few nodes.
+
+Every number must end with the decision it forces. "Storage is 900 TB" is half an answer. "Storage is 900 TB, so messages go in a sharded store" is the whole answer.
+
+## Example
+
+Chat service. State the assumptions first, so the interviewer can change one.
+
+```text
+Assumptions
+  DAU                         100M
+  messages sent per user/day  40
+  message size with metadata  200 bytes
+  retention                   1 year, replication factor 3
+  peak factor                 3x average
+
+Traffic
+  messages/day   = 100M × 40          = 4B/day
+  average writes = 4B ÷ 10^5 s        ≈ 40,000/s   (exact: 46,296)
+  peak writes    = 40,000 × 3         = 120,000/s
+
+Storage
+  per day        = 4B × 200 B         = 800 GB/day
+  per year       = 800 GB × 365       ≈ 300 TB
+  with 3 replicas                     ≈ 900 TB raw
+
+Bandwidth (ingress)
+  40,000/s × 200 B                    = 8 MB/s average, ~24 MB/s peak
+
+Decisions
+  - 120,000 writes/s at peak is far beyond one relational primary
+    (a few thousand to tens of thousands of simple writes/s):
+    partition the message store by conversation_id.
+  - 900 TB is far beyond one node: sharded wide-column store (Cassandra-style).
+  - 24 MB/s ingress is small: bandwidth is not the bottleneck; fan-out is.
+```
+
+The 10^5 shortcut overstates the seconds in a day by about 15%, so QPS comes out a bit low. That is fine at this precision, but say so.
+
+## Interview answer
+
+"I estimate only when it changes a decision, and I keep it to two minutes. I state assumptions: DAU, actions per user, object size, retention, peak factor. Then QPS is daily requests divided by about 10^5 seconds, times two to five for peak, reads and writes separately. Storage is objects per day times size times retention times replication. Bandwidth is QPS times payload, and I watch bits versus bytes. I round hard: 1 million a day is about 12 per second, 1 billion a day about 12,000. After each number I say what it forces: one database or sharded, cache or not, CDN or not."
+
+## Under the hood
+
+**Formulas.**
+
+```text
+average QPS = daily requests ÷ 86,400   (≈ ÷ 10^5)
+peak QPS    = average QPS × 2–5
+storage     = objects/day × bytes/object × days retained × replication
+bandwidth   = QPS × payload size        (network in bits/s: × 8)
+cache size  ≈ 20% of distinct objects read per day × object size
+servers     = peak QPS ÷ QPS per server × 1.3–2 headroom
+```
+
+**Powers of two.** Treat them as powers of ten; the error is under 10% per step.
+
+| Power | Exact | Approx | Unit |
+| --- | --- | --- | --- |
+| 2^10 | 1,024 | 10^3 | KB |
+| 2^20 | 1,048,576 | 10^6 | MB |
+| 2^30 | ≈ 1.07 billion | 10^9 | GB |
+| 2^40 | ≈ 1.1 trillion | 10^12 | TB |
+| 2^50 | ≈ 1.13 × 10^15 | 10^15 | PB |
+
+Also: 2^32 ≈ 4.3 billion (32-bit IDs, IPv4), and 2^64 ≈ 1.8 × 10^19 (effectively unlimited IDs).
+
+**Latency ladder.** These are the classic approximations popularized by Jeff Dean. Modern hardware has moved some of them, but the ratios hold.
+
+| Operation | Rough latency |
+| --- | --- |
+| L1 cache reference | 0.5 ns |
+| Main memory reference | 100 ns |
+| Send 1 KB over 1 Gbps | 10 µs |
+| Random 4 KB SSD read | 20–150 µs |
+| Round trip in one data center | 0.5 ms |
+| Read 1 MB sequentially from SSD | 0.2–1 ms |
+| Disk seek (spinning) | 10 ms |
+| Round trip across a continent | 30–80 ms |
+| Round trip across an ocean | 100–150 ms |
+
+Memory is about 1,000× faster than SSD, and SSD is about 1,000× faster than a cross-ocean round trip. So a request that makes 10 sequential cross-region calls takes over a second, however fast the code is.
+
+**Availability in nines.**
+
+| Availability | Downtime per year | Per month |
+| --- | --- | --- |
+| 99.9% | 8.77 hours | 43.8 minutes |
+| 99.99% | 52.6 minutes | 4.4 minutes |
+| 99.999% | 5.26 minutes | 26 seconds |
+
+Serial dependencies multiply: three services at 99.9% each give 0.999³ ≈ 99.7%.
+
+<HldEstimator />
+
+The estimator lets you pick DAU, writes per user per day, reads per write, object size, retention and peak factor. From those it derives read and write QPS, peak QPS, storage per day and in total, ingress and egress bandwidth, an 80/20 cache size and a rough server count. It divides by the exact 86,400 seconds, so its QPS runs about 15% above the 10^5 shortcut. Change one input by 10× and watch which number crosses a one-machine limit.
+
+## Numbers to know
+
+- **1 day ≈ 86,400 s ≈ 10^5 s.** 1M/day ≈ 12/s. 1B/day ≈ 12,000/s. 1 year ≈ 3 × 10^7 s.
+- **Peak is 2–5× average.** Events and sales spike higher.
+- **Per-node rules of thumb:** stateless API server 1,000–10,000 req/s; relational DB a few thousand to tens of thousands of simple queries/s; Redis 100,000+ ops/s; Kafka broker hundreds of MB/s.
+- **Sizes:** UUID 16 bytes, timestamp 8, chat message with metadata 200 B–1 KB, JSON response 1–10 KB, photo 200 KB–2 MB, a minute of HD video 50–100 MB.
+- **Bits vs bytes:** 1 Gbps = 125 MB/s. 5 Tbps of video egress ≈ 625 GB/s.
+- **Managed object stores** (S3, GCS) replicate internally. Multiply by 3 only for databases you run.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| 10^5 s per day | Fast mental math | Understates QPS by about 15% | Every interview estimate; say you rounded |
+| Exact 86,400 | Precise | Slower, false precision | Real capacity planning with a spreadsheet |
+| Upfront full estimate | Grounds every later choice | Burns minutes on irrelevant numbers | Storage or bandwidth obviously dominates (video, logs) |
+| Estimate on demand | Math tied to a decision | Easy to forget | Default in a 45-minute round |
+| 80/20 cache sizing | Quick cache size | Overestimates if you count total reads, not distinct objects | First guess at a cache cluster |
+
+## Failure modes
+
+- **Bits vs bytes.** You size a 5 Gbps link for 5 GB/s of traffic, 8× too high. Fix: write the unit on every number; network speeds are bits.
+- **Average instead of peak.** The design survives 40,000/s and falls over at the evening peak of 120,000/s. Fix: always multiply by a peak factor and size for it.
+- **Forgotten replication and indexes.** Storage comes out 3× too small, and indexes add another 20–50%. Fix: multiply by replication factor for self-run stores, add index overhead when it matters.
+- **Read and write mixed together.** One QPS number hides that writes need sharding while reads need caching. Fix: compute them separately.
+- **Fan-out ignored.** One message to a 500-member group is 500 deliveries. Fix: multiply by average recipients when delivery is the bottleneck.
+- **Numbers with no decision.** The interviewer hears 30 seconds of arithmetic and no conclusion. Fix: end every line with "so…".
+
+## Likely follow-ups
+
+**How many app servers do you need?**
+Peak QPS divided by per-server capacity, plus headroom. At 120,000 peak requests per second and about 5,000 per server for a light request, that is 24 servers, so I would run 30 to 40 across zones. I would state the per-server assumption because it depends on the work per request.
+
+**Does the hot set fit in cache?**
+Take roughly 20% of the distinct objects read per day, times object size. If 100 million distinct links are read daily at 500 bytes, the hot 20% is 10 GB, which fits one Redis node with a replica. If it came to 50 TB, I would rely on a CDN and the database's own cache instead.
+
+**Why separate reads and writes?**
+They hit different parts of the system. A 100:1 read-heavy system needs caches and replicas. A write-heavy one needs partitioned writes, log-structured storage and queues.
+
+**Your estimate is off by 2×. Does it matter?**
+Usually not. Designs change at order-of-magnitude boundaries, such as one database vs a sharded cluster. I would re-check only if the number sits near such a boundary.
+
+## Common wrong answers
+
+- **"11,574.07 QPS."** False precision wastes time and shows you missed the point. Say "about 12,000, call it 10K".
+- **"We have 100M users, so we need 100M QPS."** Users are not requests per second. Convert daily actions to per-second rates.
+- **"Storage is 300 TB." (end of answer)** Say the consequence: object storage for blobs, a sharded store for metadata.
+- **"A Gbps link moves a GB per second."** It moves about 125 MB per second.
+
+## Takeaway
+
+State assumptions, divide by 10^5, multiply by a peak factor, keep units on every number, and end each line with the design decision it forces.
+
+## Further reading
+
+- [Jeff Dean, Designs, Lessons and Advice from Building Large Distributed Systems (LADIS 2009 slides)](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf)
+- [Colin Scott, Latency numbers every programmer should know (interactive, by year)](https://colin-scott.github.io/personal_website/research/interactive_latency.html)
+- [ByteByteGo, Back-of-the-envelope estimation](https://bytebytego.com/courses/system-design-interview/back-of-the-envelope-estimation)

@@ -1,0 +1,149 @@
+import { SdCapPartition } from "@/components/widgets/SdCapPartition";
+import { HldConsistencyReads } from "@/components/widgets/HldConsistencyReads";
+
+Every replicated design forces a consistency choice, and interviewers expect you to make it per feature, with the mechanism and its latency cost. CAP covers the rare partition; PACELC covers every normal request.
+
+## Two data centers stop talking
+
+A ticketing site runs replicas in Mumbai and Singapore. The link between them drops for 90 seconds. In Mumbai, someone tries to buy seat 14C. Singapore may have sold it a second ago, and Mumbai cannot ask. Should Mumbai sell the seat or refuse? A minute later the interviewer asks a second question: on a normal day, why is every booking 70 ms slower than a page view?
+
+## What it means
+
+**CAP theorem** (Brewer's conjecture, proved by Gilbert and Lynch in 2002): when a network **partition** separates replicas, a system must give up either **consistency** or **availability**.
+
+- **Consistency (C)** in CAP means **linearizability**: the system acts like one copy, and once a write completes every later read sees it. It is not the C in ACID, which is about constraints holding inside a transaction.
+- **Availability (A)** means every request to a non-failing node gets a non-error response. That is stricter than "99.9% uptime".
+- **Partition tolerance (P)** means the system keeps a defined behaviour when messages between nodes are lost or delayed. In a networked system partitions will happen, so P is not optional.
+
+So the real choice is **CP** (refuse some requests during a partition) or **AP** (answer everywhere, reconcile later).
+
+**PACELC** (Daniel Abadi, 2012) adds the everyday trade-off: if there is a **P**artition, choose **A** or **C**; **E**lse, choose **L**atency or **C**onsistency. Strong consistency needs coordination with other replicas on every operation, and that costs round trips even when the network is fine.
+
+## Example
+
+The ticketing site, decided per piece of data.
+
+```text
+Data              Cost of stale/conflict     Partition (CAP)   Normal day (PACELC)     Mechanism
+----------------  -------------------------  ----------------  ----------------------  ---------------------------------
+Seat inventory    double-sold seat, refund   CP: minority      C: pay quorum latency   majority quorum / consensus;
+                                             side refuses                              minority returns 503 "try again"
+Event listings    a stale description        AP: serve         L: nearest replica      async replication, TTL caches
+"My bookings"     user thinks booking failed AP + session      L, with read-your-      read from leader for 30 s
+                                             guarantee         writes                  after the user books
+View counters     a count off by a few       AP                L                       per-replica counters merged later
+```
+
+Latency cost on a normal day. Suppose the seat-inventory quorum spans Mumbai, Singapore and a third replica in Chennai.
+
+```text
+local write, async replication     ≈ 1–2 ms
+quorum write (wait for 2 of 3)     ≈ local + fastest remote round trip
+                                    ≈ 1 ms + ~35–70 ms (Mumbai ↔ Singapore/Chennai)
+```
+
+That extra round trip is the "E → C" price PACELC names. You pay it on seat bookings, where a wrong answer costs money, and skip it on listings.
+
+<SdCapPartition />
+
+The widget puts a balance of 100 on three replicas and lets you split the network, then withdraw 60 on both sides. Choose C and the cut-off side refuses. Choose A and both withdrawals succeed, so the balance goes negative when the partition heals.
+
+## Interview answer
+
+"CAP says that during a network partition a replicated system must choose between consistency, meaning linearizable reads, and availability, meaning every live node answers. Partitions are unavoidable, so the real choice is CP or AP during one. PACELC adds that even without a partition you trade latency for consistency, because strong reads and writes need a quorum or the leader. I choose per data type. Seat inventory and payments are CP with a majority quorum, so the minority side refuses. Listings, feeds and counters are AP from the nearest replica. For what users notice, I add session guarantees like read-your-writes, which are much cheaper than global strong consistency."
+
+## Under the hood
+
+**Why majority quorums give CP.** Two disjoint groups cannot both hold a majority, so at most one side of a partition can accept writes. The minority side refuses, and no conflicting histories form. ZooKeeper, etcd (Raft) and Spanner (Paxos) work this way.
+
+**Tunable quorums (leaderless stores like Cassandra).** N replicas per key, W must acknowledge a write, R must answer a read.
+
+```text
+R + W > N   -> every read set overlaps every write set in at least one replica
+N = 3: W = 2, R = 2   overlap, tolerates 1 node down for reads and writes
+N = 3: W = 1, R = 1   fastest, reads may miss the latest write
+N = 3: W = 3, R = 1   fast reads, any one node down blocks writes
+```
+
+Overlap alone is not full linearizability: concurrent writes and partially failed writes still need extra mechanisms. Cassandra exposes this as consistency levels such as `ONE`, `QUORUM` and `LOCAL_QUORUM`.
+
+**AP conflict resolution.** When both sides accept writes, merge them on heal:
+
+- **Last-writer-wins (LWW):** keep the highest timestamp. Simple, but silently drops a concurrent write, and clock skew can pick the wrong winner.
+- **Version vectors:** detect concurrent writes and keep both as siblings for the application to merge.
+- **CRDTs:** data types that merge deterministically, such as counters and sets. A balance that must not go negative does not fit.
+- **Application merge:** for example, the union of two shopping carts, as in Amazon's Dynamo paper.
+
+**The consistency ladder.** Between strong and eventual there are cheaper rungs.
+
+| Level | Guarantee | Typical mechanism |
+| --- | --- | --- |
+| Linearizable | Acts like one copy, in real-time order | Leader or quorum reads, consensus |
+| Sequential | Everyone sees the same order, not necessarily real-time | A single ordered log |
+| Causal | Cause before effect: a reply never appears before its post | Dependency tracking, version vectors |
+| Read-your-writes | A user sees their own updates | Route the user's reads to the leader or a caught-up replica |
+| Monotonic reads | A user never sees time go backwards | Pin a user to one replica |
+| Eventual | Replicas converge if writes stop | Async replication, anti-entropy |
+
+<HldConsistencyReads />
+
+The widget replays one profile rename (Sam to Samantha) made on a leader in another region, followed by five reads from two users across two followers. Switch between eventual, read-your-writes, monotonic reads and strong. It shows which reads return the old name and the latency each one pays: about 4 ms from a follower versus 80 ms from the remote leader.
+
+**Real systems on PACELC.** Abadi classifies Dynamo-style stores (Cassandra, Riak) as PA/EL in their default setup, and fully consistent systems such as VoltDB and Megastore as PC/EC. A Postgres primary with async replicas is consistent on the primary and latency-first on replica reads. DynamoDB lets you pick per read: eventually consistent reads cost half the read capacity of strongly consistent ones.
+
+## Numbers to know
+
+- **R + W > N** for read-write overlap. Common setting: N = 3, R = 2, W = 2.
+- **Majority of N:** ⌊N/2⌋ + 1. Five nodes tolerate 2 failures, three nodes tolerate 1.
+- **Coordination cost:** one extra round trip per strong operation. About 0.5 ms within a data center, 30–80 ms across a continent, 100–150 ms across an ocean.
+- **Replication lag** in a healthy cluster: usually milliseconds. "Eventual" is a weak guarantee, not a slow one.
+- **DynamoDB:** a strongly consistent read of up to 4 KB uses 1 read capacity unit; an eventually consistent read uses half.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| CP (majority quorum, consensus) | No stale reads, no conflicting writes | Minority side unavailable; coordination latency on every write | Money, inventory, bookings, locks, unique usernames |
+| AP (answer locally, reconcile) | Always answers, lowest latency | Stale reads, conflict resolution needed | Feeds, carts, counters, presence, listings |
+| Tunable quorums | Pick per operation | Easy to misconfigure; overlap is not full linearizability | Leaderless stores with mixed needs |
+| Session guarantees | Fixes what users notice, cheaply | Per-user routing or version tracking | User-facing reads after their own writes |
+| Leader reads | Simple strong reads | Leader is a hotspot and a latency cost for far users | Small share of reads that must be fresh |
+
+## Failure modes
+
+- **Split brain.** Two nodes both act as leader after a partition and accept conflicting writes. Symptom: diverged data and duplicate IDs. Fix: majority-quorum leader election and fencing tokens. See [Leader election and distributed locks](/courses/system-design-interviews/leader-election-and-distributed-locks).
+- **Lost updates under LWW.** Two concurrent edits, one silently disappears. Symptom: users report "my change vanished", often near clock skew. Fix: version vectors, CRDTs or conditional writes.
+- **Read-after-write misses.** A user saves a profile and the refresh shows the old one. Symptom: tickets that resolve on reload. Fix: read-your-writes routing.
+- **Quorum unavailability.** With W = 3 of N = 3, one slow node blocks every write. Symptom: write timeouts during a single-node incident. Fix: W = 2 with R = 2.
+- **Cross-region quorum latency.** Strong writes that span regions add 100+ ms to every request. Symptom: p50 write latency equals the inter-region RTT. Fix: keep strong data in one region, or use local quorums with async cross-region replication.
+
+## Likely follow-ups
+
+**Can a system be CA?**
+Only a single-node system, where there is no network between replicas. Once you replicate over a network, partitions happen, and you must decide what happens during one. Calling a distributed database CA assumes the network never fails.
+
+**Is Cassandra AP?**
+Its common configurations favour availability, but consistency is tunable per query. With QUORUM reads and writes it behaves much more consistently, at a latency cost. So I say "AP by default, tunable".
+
+**How do you avoid paying strong-consistency latency everywhere?**
+Split data by what a stale value costs. Only inventory, payments and similar invariants get quorum writes. Everything else reads from the nearest replica, with read-your-writes where users would notice.
+
+**What does PACELC add that CAP misses?**
+CAP only describes behaviour during a partition, which is rare. PACELC names the trade-off on every normal request: coordinating replicas for consistency costs latency. That is the trade-off you feel in p99s day to day.
+
+## Common wrong answers
+
+- **"Pick any two of C, A and P."** P is not a choice in a distributed system. The choice is C or A during a partition.
+- **"CAP consistency is the C in ACID."** CAP's C is linearizability across replicas. ACID's C is about invariants within a transaction.
+- **"Eventual consistency means data can be stale for minutes."** It is a weak guarantee, but typical lag is milliseconds.
+- **"Our whole system is CP."** Real products choose per feature. A store's cart can be AP while checkout is CP.
+
+## Takeaway
+
+During a partition you choose consistency or availability. On every other request you choose latency or consistency. Make both choices per piece of data and name the mechanism.
+
+## Further reading
+
+- [Gilbert and Lynch, Brewer's conjecture and the feasibility of consistent, available, partition-tolerant web services (2002)](https://users.ece.cmu.edu/~adrian/731-sp04/readings/GL-cap.pdf)
+- [Abadi, Consistency tradeoffs in modern distributed database system design (2012)](https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf)
+- [Jepsen, Consistency models](https://jepsen.io/consistency)

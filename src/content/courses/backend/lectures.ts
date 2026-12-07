@@ -2,6 +2,7 @@ import type { Course, Lecture } from "@/lib/types";
 
 export const course: Course = {
   id: "backend",
+  track: "backend",
   title: "Backend from first principles",
   summary: "HTTP, routing, auth, databases, caching, queues, security, scaling and shipping: the building blocks of every backend.",
   author: "Sriniously",

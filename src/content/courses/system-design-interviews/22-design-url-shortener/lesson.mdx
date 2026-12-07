@@ -1,0 +1,207 @@
+import { HldBase62Lab } from "@/components/widgets/HldBase62Lab";
+
+## The prompt
+
+"Design a URL shortener like Bitly. Users paste a long URL and get a short one. Anyone who opens the short link lands on the original page."
+
+It is the canonical warm-up, and DesignGurus lists it as a beginner (L3–L4) question asked at Google, Amazon and Meta. The product is one table and two endpoints, so the grade comes from three things: how you generate **unique, short, unguessable codes** across many servers, how you serve a **read-heavy redirect path** at low latency, and whether you know what a 301 versus a 302 costs you. Use the [delivery framework](/courses/system-design-interviews/delivery-framework) and spend most of the deep-dive time on ID generation and scaling reads.
+
+## Requirements
+
+**Functional**
+
+- Shorten: given a long URL, return a short URL.
+- Redirect: `GET /{code}` sends the browser to the long URL.
+- Optional: custom alias (`sho.rt/winter-sale`), expiry time, click analytics.
+- Out of scope unless asked: editing a link's destination, user accounts beyond an API key.
+
+**Non-functional**
+
+- 100M new links a day; reads outnumber writes about **100:1**.
+- Redirect latency: **under 50 ms p99** at the server; the redirect sits in front of every click.
+- Availability: **99.99% for redirects**. If redirects fail, every link ever shared is broken. Creates can tolerate a little more downtime.
+- Uniqueness: two different URLs must never share a code. A collision sends someone to the wrong site.
+- Unpredictable codes: nobody should enumerate other people's links.
+- Durability: a created link lives until it expires, for up to 10 years.
+
+## Estimates
+
+```text
+Write QPS      = 100M / 86,400 s            ≈ 1,200 /s
+Read QPS       = 1,200 × 100                ≈ 120,000 /s   (peak ×2–3 ≈ 300,000 /s)
+Records        = 100M × 365 × 10 years      = 365 billion
+Record size    ≈ 500 B (code, long URL, owner, timestamps)
+Storage        = 365B × 500 B               ≈ 180 TB before replication (≈ 550 TB at RF 3)
+Code length    : 62^6 ≈ 56.8 billion   → lasts about 1.5 years at 100M/day
+                 62^7 ≈ 3.5 trillion   → about 96 years       → pick 7 characters
+Hot-link cache ≈ 20% of a day's distinct links × 500 B ≈ 10 GB (round up to tens of GB)
+```
+
+Two conclusions fall out. 180 TB does not fit on one server, so the store is partitioned. 120,000 reads per second is easy for a cache and painful for disks, so the cache is not optional.
+
+## Core entities and API
+
+Entities: **Link** (code, long URL, owner, created_at, expires_at), **User or API key** (for rate limits), **Click event** (code, timestamp, referrer, country).
+
+```http
+POST /api/v1/urls
+Authorization: Bearer <api-key>
+Content-Type: application/json
+
+{ "longUrl": "https://shop.example.com/products/winter-sale?utm_source=mail",
+  "customAlias": "winter-sale",
+  "expiresAt": "2027-01-31T00:00:00Z" }
+
+201 Created
+{ "shortUrl": "https://sho.rt/winter-sale", "code": "winter-sale" }
+```
+
+```http
+GET /aZ3kQ9x
+
+302 Found
+Location: https://shop.example.com/products/winter-sale?utm_source=mail
+Cache-Control: private, max-age=0
+```
+
+The create endpoint takes an API key so you can rate-limit per caller. An open shortener becomes a phishing tool within days. Add `GET /api/v1/urls/{code}/stats` if analytics is in scope.
+
+## High-level design
+
+```text
+            create path
+client ──▶ LB ──▶ API servers ──▶ ID allocator (range server or key service)
+                      │
+                      ▼
+            KV store, partitioned by code, RF = 3
+                      ▲
+client ──▶ CDN/edge ──▶ LB ──▶ redirect servers ──▶ Redis cache
+            redirect path          │
+                                   └──▶ click events ──▶ Kafka ──▶ analytics store
+```
+
+1. **Create.** The API server validates the URL (http or https only, a length limit, a malware blocklist check). It takes the next code from its local ID block, writes the record with a conditional insert, and returns the short URL.
+2. **Redirect.** The redirect server looks up the code in Redis. On a miss it reads the KV store and fills the cache. It checks `expires_at`, then returns a 302.
+3. **Analytics.** The redirect server emits a click event to Kafka without waiting. A stream job enriches and aggregates it.
+
+Split redirect servers from API servers even if they run the same binary. The redirect path is the one that must never go down, so it scales and deploys on its own.
+
+## Deep dives
+
+### Generating the short code
+
+Base62 (`0-9a-zA-Z`) is URL-safe without escaping and packs about 5.95 bits per character. Seven characters give 3.5 trillion codes. The question is which code a new link gets.
+
+| Approach | How | Problem |
+| --- | --- | --- |
+| Hash and truncate | base62(SHA-256(url))[0:7] | 7 chars ≈ 42 bits. By the birthday bound, a collision is 50% likely after about 2.2M links, a fraction of one day. Every create needs a check, a retry with a salt and an atomic insert. |
+| Single auto-increment counter | One DB sequence | Bottleneck and single point of failure for every create |
+| **Counter ranges** | A small consistent store (etcd, ZooKeeper or one DB row) hands each server a block of 1M IDs | Sequential codes are guessable, so scramble them |
+| **Key generation service** | An offline job fills a table with random unused codes; servers take batches of 1,000 | Another service to run; keys in a crashed server's batch are lost |
+| Snowflake IDs | 64-bit timestamp + machine + sequence | 64 bits encode to 11 base62 chars, too long |
+
+**Choice:** counter ranges plus a bijective scramble. Each server asks for a block once per million creates, so coordination is rare. If a server crashes, the rest of its block is skipped; gaps are harmless. A plain counter leaks order (`0000aZ3`, then `0000aZ4`), so pass it through a bijection on `[0, 62^7)` first, for example multiplying by a large constant coprime to 62 modulo 62^7, or a few Feistel rounds. A bijection keeps uniqueness and makes neighbours look random. Say the key service is equally valid; it trades an extra service for codes that are random from the start.
+
+```python
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+def base62(n: int) -> str:
+    out = []
+    while n:
+        n, r = divmod(n, 62)
+        out.append(ALPHABET[r])
+    return "".join(reversed(out)) or "0"
+
+base62(125_000)  # "ww8"
+```
+
+<HldBase62Lab />
+
+The widget encodes a counter value step by step (divide by 62, map the remainder), toggles the scramble so you can see sequential IDs stop looking sequential, and shows how many years each code length lasts at 100M links a day.
+
+### Scaling reads: cache, edge and hot keys
+
+Links are immutable after creation, so they cache almost perfectly. This is the "scaling reads" pattern from [caching at scale](/courses/system-design-interviews/caching-at-scale).
+
+- **Cache-aside in Redis**, keyed by code, LRU eviction. Popularity is heavily skewed, so a cache of tens of GB serves most redirects.
+- **Negative caching.** Cache "not found" for a minute, or bots probing random codes hammer the database.
+- **TTL capped at the link's remaining life**, so an expired link does not keep redirecting from cache.
+- **Hot keys.** A viral link can send a large share of all traffic to one cache shard. Add a small in-process cache (a few seconds TTL) on each redirect server, or replicate the hot key.
+- **Edge.** For the hottest links a CDN or edge worker can answer the 302 itself. You keep analytics only if the edge logs clicks.
+- **Read-your-writes.** The creator often clicks the link at once. Write the cache on create, or read the primary on a miss, never a lagging replica.
+
+### Redirect status: 301 or 302
+
+| | 301 Moved Permanently | 302 Found / 307 |
+| --- | --- | --- |
+| Browser caches it | Yes, often indefinitely | Not by default |
+| Repeat clicks reach you | No | Yes |
+| Click analytics | Lost after the first click per browser | Every click counted |
+| Expire or kill a phishing link | Unreliable; browsers keep the old answer | Takes effect at once |
+
+**Choice: 302** (or 307, which also keeps the HTTP method). You keep analytics, expiry and abuse takedowns. Use 301 only when the mapping truly never changes and you want the least traffic. Set `Cache-Control` explicitly either way. The semantics are defined in RFC 9110.
+
+### Storage and partitioning
+
+The access pattern is a pure key lookup: given a code, return a URL. No joins, no multi-row transactions, hundreds of TB. That fits DynamoDB or Cassandra: partition key = code, replication factor 3, every read a single-partition lookup. Hash partitioning on a random-looking code spreads load evenly (see [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing)). Keep users and billing in Postgres. Enforce uniqueness with a conditional put (`attribute_not_exists(code)` in DynamoDB, a primary key in SQL). Never "check, then insert" in two steps.
+
+**Custom aliases** use the same table. Validate characters and length, keep a reserved list (`api`, `admin`, `login`), insert with put-if-absent and return `409 Conflict` on a clash. Keep the alias namespace disjoint from generated codes (for example, require a hyphen or a different length) so the generator never produces an alias someone already owns.
+
+**Expiry** is enforced on read (return 404 or 410 when `now` is past `expires_at`) and cleaned up lazily with DynamoDB TTL or Cassandra TTL. Never recycle codes: a code printed on a poster years ago should not send people somewhere new.
+
+## Interview answer
+
+"Writes are about 1,200 a second and reads 120,000, so I design the redirect path first. Seven base62 characters give 3.5 trillion codes, enough for 100M links a day for decades. Each API server leases a block of a million IDs from a small consistent store and scrambles each ID with a bijection before base62 encoding, so codes are unique without per-create coordination and are not guessable. Links live in a key-value store partitioned by code with three replicas, written with a conditional put. Redirects go through a Redis cache-aside layer with negative caching and a per-server cache for viral links, and return a 302 so we keep analytics and can kill bad links. Clicks go to Kafka asynchronously, so analytics can never slow a redirect."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Hash and truncate | Stateless; same URL gives same code | Collisions from about 2M links; check, retry, atomic insert | Dedup per URL is a hard requirement |
+| Counter ranges + scramble | No collisions; coordination once per block | Range allocator to run; scramble to get right | Default |
+| Key generation service | Random codes; no collision checks | Extra service and key table; lost batches on crash | Team prefers random keys over arithmetic |
+| 302 redirect | Analytics, expiry, takedowns | Every click hits you | Default for commercial shorteners |
+| 301 redirect | Least traffic | No repeat-click data; cannot revoke | Static internal links |
+| KV store (DynamoDB, Cassandra) | Scales horizontally; single-key reads | No joins or ad hoc queries | Link table |
+| Sharded Postgres | Relational features | Resharding work | Small scale, or links tied to rich account data |
+
+## Failure modes
+
+- **ID allocator down.** Creates stall once local blocks run out. Make blocks large enough to ride out an outage and run the allocator on a replicated store. Alert on remaining block size per server.
+- **Hot link melts a cache shard.** One shard's CPU pegs while others idle, and p99 for unrelated links rises. Detect with per-key request counts; add in-process caching or replicate the key.
+- **Random-code scans.** Bots request millions of non-existent codes and bypass the cache. Negative caching, rate limits per IP and a Bloom filter of existing codes stop it.
+- **Phishing and spam.** Abuse reports climb and browsers start flagging your domain. Rate-limit creates, scan destinations against blocklists, and use 302 so you can disable a code.
+- **Analytics queue outage.** If the redirect waits on Kafka, redirects fail. Fire and forget, buffer locally, and accept losing a few clicks.
+
+## Likely follow-ups
+
+**How does it scale 10×?** At 1,200,000 reads a second the cache and edge carry it: add Redis shards and push the hottest links to the CDN. Writes at 12,000 a second are still small for a partitioned KV store. Storage grows to about 1.8 PB before replication, so tier old, never-clicked links to cheaper storage.
+
+**How do you make the same long URL return the same code?** Add a secondary index from `hash(long_url, owner_id)` to code and check it before creating. Do it per user, not globally; global dedup leaks that someone else shortened the same URL and is rarely worth the index.
+
+**How do you serve users worldwide?** Links are immutable, so replicate them asynchronously to every region and serve redirects from the nearest one. A rare miss in a far region falls back to the home region.
+
+**How would you count clicks in real time?** Not with an atomic increment per click; that makes viral links hot keys. Aggregate in the stream (count per code per minute) and write once per window to ClickHouse or a time-series store.
+
+## What changes by level
+
+- **Mid-level:** clear requirements, the estimate, base62 and code length, a cache in front of a database, and a correct explanation of 301 versus 302.
+- **Senior:** names why hash-and-truncate collides (birthday bound), picks counter ranges or a key service with the guessability fix, handles hot keys, negative caching and read-your-writes, and keeps analytics off the redirect path.
+- **Staff:** brings up abuse and takedown as a product requirement, multi-region replication, cost tiering, and what to monitor (cache hit rate, allocator headroom, redirect p99).
+
+## Common wrong answers
+
+- "MD5 the URL and take 7 characters." Truncation guarantees frequent collisions; say how you detect and resolve them, or pick a counter.
+- "Use 301 because it's permanent." It breaks analytics and stops you from killing a malicious link.
+- "Check if the code exists, then insert." Two servers can pass the check together. Use a conditional put.
+- "Postgres with a read replica is enough." 180 TB and 120,000 reads a second need partitioning and a cache; say so with the numbers.
+
+## Takeaway
+
+Design the redirect path first: a partitioned key-value store, cache-aside with negative caching, and a 302. Generate codes from leased counter ranges scrambled into base62, so they are unique, seven characters long and not guessable.
+
+## Further reading
+
+- [Hello Interview: Design Bitly](https://www.hellointerview.com/learn/system-design/problem-breakdowns/bitly)
+- [RFC 9110, HTTP Semantics: Redirection 3xx](https://www.rfc-editor.org/rfc/rfc9110#name-redirection-3xx)
+- [Amazon DynamoDB: condition expressions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ConditionExpressions.html)

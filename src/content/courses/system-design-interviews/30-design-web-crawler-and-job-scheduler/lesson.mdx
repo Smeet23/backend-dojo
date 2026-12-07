@@ -1,0 +1,227 @@
+## The prompt
+
+"Design a web crawler that fetches 10 billion pages in five days, for example to build a search index or a training corpus." A common variant, or the follow-up: "Now design the job scheduler that runs it, or any scheduled job: run this task at 9 a.m. every day, or 30 minutes from now."
+
+Both are **long-running, asynchronous work** problems. Nobody waits on a request. The work is huge, the steps fail often, and you must finish without losing or duplicating work. The crawler tests the frontier, politeness, deduplication and staged pipelines. The scheduler tests time-based dispatch, leases, retries and at-least-once execution. The patterns behind both live in [long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows) and [queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven). This lesson applies them.
+
+## Requirements
+
+**Crawler, functional**
+
+1. Start from seed URLs, fetch pages, extract text and links, and follow links.
+2. Store raw HTML and extracted text for downstream indexing.
+3. Obey `robots.txt` and do not overload any site.
+
+**Crawler, non-functional:** 10B pages in 5 days; fault tolerant (a dead worker loses no progress); no infinite loops on crawler traps; each URL fetched once per crawl, with near-duplicate content detected.
+
+**Scheduler, functional**
+
+1. Create a job that runs once at a time, or on a cron schedule.
+2. Run the job's task (an HTTP call or a message to a worker), with retries and a retry policy.
+3. Query a job's status and execution history.
+
+**Scheduler, non-functional:** 100M executions per day; a job starts within about 2 seconds of its scheduled time; at-least-once execution, never silently dropped; highly available scheduling.
+
+## Estimates
+
+```text
+CRAWLER
+Pages/s          10B ÷ (5 × 86,400 s)         ≈ 23,150 pages/s
+Avg page         ~100 KB of HTML (assumption; images and video are not fetched)
+Bandwidth        23,150 × 100 KB              ≈ 2.3 GB/s ≈ 18.5 Gbps sustained
+Raw storage      10B × 100 KB                 = 1 PB  (compressed text is far smaller)
+Fetchers         assume ~500 pages/s per async fetcher host → ~50 hosts, ×2 for headroom
+URL-seen set     10B × 8-byte hash            = 80 GB exact
+                 Bloom filter at 1% false positives ≈ 9.6 bits/URL ≈ 12 GB
+
+SCHEDULER
+Executions/s     100M ÷ 86,400 s              ≈ 1,160/s average
+Peaks            cron jobs cluster at :00 and midnight → 10–50× average for seconds
+Execution rows   100M × ~500 bytes            ≈ 50 GB/day
+```
+
+Two conclusions follow. The crawler is **network-bound and politeness-bound**, not CPU-bound: 23,000 pages per second must be spread across millions of hosts, at about one request per second per host. The scheduler's load is **spiky in time**, so the dispatcher must absorb "everything at midnight" without missing the 2-second target for the rest.
+
+## Core entities and API
+
+**Crawler entities:** `URL` (normalized URL, hash, host, depth, priority, last_fetched_at), `Host` (robots rules, crawl delay, next_allowed_at, DNS cache), `Page` (url_hash, content_hash, S3 path of raw HTML, extracted-text path, fetched_at, status).
+
+**Scheduler entities:** `Job` (job_id, owner, schedule: cron or run_at, task payload, retry policy), `Execution` (execution_id, job_id, scheduled_at, status: PENDING / QUEUED / RUNNING / SUCCEEDED / FAILED, attempt, worker, lease_until).
+
+The crawler is internal, so its "API" is a few control calls. The scheduler is a product API:
+
+```http
+POST /v1/crawls
+{ "seeds": ["https://example.org/"], "max_depth": 20, "per_host_qps": 1 }
+→ 202 { "crawl_id": "c_7" }
+
+POST /v1/jobs
+{ "schedule": "0 9 * * *", "timezone": "Asia/Kolkata",
+  "task": { "type": "http", "url": "https://svc.internal/reports/run", "timeout_s": 300 },
+  "retry": { "max_attempts": 3, "backoff": "exponential" } }
+→ 201 { "job_id": "j_42", "next_run_at": "2026-12-08T03:30:00Z" }
+
+GET /v1/jobs/j_42/executions?status=FAILED&limit=20
+→ 200 { "items": [{ "execution_id": "x_901", "scheduled_at": "...", "attempt": 3, "error": "timeout" }] }
+```
+
+## High-level design
+
+**Crawler pipeline**
+
+```text
+Seeds ─► Frontier (priority + per-host queues) ─► Fetchers ─► S3 (raw HTML)
+              ▲              │                        │
+              │        Host service:                  ▼
+              │        robots.txt cache,        Parse queue ─► Parsers ─► S3 (text) ─► indexers
+              │        DNS cache, rate limits                     │
+              │                                                   ▼
+              └──── URL filter: normalize ─► seen-set check ─► depth / trap limits
+```
+
+1. Seed URLs enter the **frontier**, which decides what to fetch next by priority and per-host politeness.
+2. A **fetcher** takes a URL whose host is allowed now. It checks cached `robots.txt` rules, resolves DNS from a cache, fetches with a timeout and writes raw HTML to object storage.
+3. The fetcher publishes "fetched `url_hash` at path P" to a **parse queue**. Fetching and parsing are separate stages, so a parser bug never forces re-downloading.
+4. A **parser** extracts text and links and stores the text. It computes a content hash to drop duplicate pages.
+5. Each extracted link is **normalized**, checked against the seen set, filtered by depth and trap rules, and added to the frontier.
+6. Every stage reads from a queue and acknowledges only after its output is durable. A crash means redelivery, not loss.
+
+**Job scheduler**
+
+```text
+API ─► Jobs + Executions DB (partitioned by time bucket)
+                   │  every ~1 min: "executions due in the next 5 min"
+                   ▼
+         Dispatchers (sharded by bucket) ─► Delay queue (SQS message timers / Redis sorted set)
+                                                   │ becomes visible at scheduled_at
+                                                   ▼
+                                     Workers (lease + heartbeat) ─► run task ─► update Execution
+```
+
+1. Creating a job writes the `Job` row and its first `Execution` row with `scheduled_at`.
+2. Every minute, **dispatchers** query executions due in the next few minutes. They push each one onto a **delay queue** that releases it at `scheduled_at`. A job created for "30 seconds from now" goes straight to the queue.
+3. A **worker** receives the message, which becomes invisible to others for a lease period. It marks the execution `RUNNING`, runs the task and heartbeats to extend the lease.
+4. On success it marks `SUCCEEDED` and deletes the message. On failure it schedules a new attempt with backoff. After the last attempt it marks `FAILED` and alerts.
+5. For cron jobs, the dispatcher inserts the **next** execution when it enqueues the current one, so a failing run never stops the schedule.
+
+## Deep dives
+
+### The frontier and politeness
+
+A single FIFO queue fails both ways. Pages from one big site arrive together, so workers hammer that host. Popular, fresh pages also wait behind junk.
+
+**Choice:** a two-level frontier, the classic Mercator design.
+
+- **Front queues by priority.** Score URLs by signals such as PageRank-like importance, freshness need and domain quality, and pick high-priority queues more often.
+- **Back queues by host.** Each back queue holds URLs for one host, and a heap keyed by `next_allowed_at` says which host may be fetched next. After each fetch, set `next_allowed_at = now + delay`. The delay is the host's `crawl-delay` if you honour it, or about 1 second, increased when the host is slow or returns 429 and 503.
+- At scale, partition the frontier **by host hash** across machines (consistent hashing; see [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing)). One host's politeness state then lives in exactly one place, and no global lock is needed.
+
+**`robots.txt` rules (RFC 9309).** Fetch it before crawling a host and cache it. The RFC says not to use a cached copy for more than 24 hours unless it is unreachable. A 4xx response means no rules apply. A 5xx response means assume complete disallow. Parsers must handle at least 500 KiB. `crawl-delay` is not part of the RFC: some crawlers honour it, and Google does not.
+
+**DNS** is a hidden bottleneck at 23,000 fetches per second. Cache resolutions per host, respecting TTLs, and run your own resolvers.
+
+### Deduplication and crawler traps
+
+**URL dedup.** Normalize first: lowercase the scheme and host, drop default ports and fragments, sort or strip tracking query parameters, and resolve relative paths. Then check the URL hash against a seen set.
+
+| Option | Memory for 10B URLs | Trade-off |
+| --- | --- | --- |
+| Exact set in a sharded KV store | About 80 GB of hashes plus overhead | Exact; a network hop per check |
+| Bloom filter | About 12 GB at 1% false positives | No false negatives; 1% of new URLs wrongly skipped |
+| Database unique constraint | Disk | Simple, but slow at 100k+ link checks/s |
+
+**Choice:** a Bloom filter per frontier shard as a fast first check, backed by the exact store for URLs the filter says are new. Or accept the 1% skip rate if completeness is not critical, and say so.
+
+**Content dedup.** Mirrors and URL variants serve identical pages. Hash the normalized text and skip indexing exact duplicates. Near-duplicates (same article, different ads) need SimHash or MinHash fingerprints.
+
+**Traps.** Calendars with infinite "next month" links, session IDs in URLs and generated paths like `/a/b/a/b/...` can produce unlimited URLs. Cap the depth from seed, the URL length and the pages per host per crawl. Detect repeating path segments.
+
+### Fault tolerance across stages
+
+At 23,000 pages per second, something is always failing: timeouts, 5xx errors, malformed HTML, dying workers.
+
+- **Stage queues with acknowledgements.** Fetch and parse are separate queues (SQS or Kafka). A worker acknowledges only after its output is in object storage. A crash leads to redelivery after the visibility timeout.
+- **Idempotent stages.** Output paths are derived from the URL hash, so redelivery overwrites the same object and duplicate links hit the seen set.
+- **Retries with exponential backoff and jitter** for transient errors (timeouts, 503). After N attempts the URL goes to a dead-letter queue. A 404 is final, never retried. See [resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads).
+- **Per-host circuit breaker.** A host returning errors repeatedly is paused, not hammered.
+- **Checkpointed frontier.** Frontier state lives in durable storage, so a restart resumes rather than recrawls.
+
+A workflow engine like Temporal is overkill per URL, because the queue gives you retries. It does fit the crawl as a whole: seed, run, monitor progress, re-crawl on a schedule.
+
+### The scheduler: two-tier dispatch, leases and at-least-once
+
+**Why not poll the database every second for "due now"?** At 1,000+ executions per second with midnight spikes, a 1-second poll is a heavy range scan run constantly. Missing one poll also makes every job late.
+
+**Choice: two tiers.**
+
+1. **Coarse tier.** Every minute, dispatchers read executions due in the next ~5 minutes from the database. The executions table is partitioned by time bucket (for example, the hour) and sorted by `scheduled_at`, so this is one cheap range read per bucket.
+2. **Fine tier.** Each execution goes onto a delay queue that releases it at the exact second. As of 2026, SQS supports per-message delays of up to 15 minutes (EventBridge Scheduler handles longer horizons). A Redis sorted set scored by timestamp is the self-hosted alternative.
+
+Mark executions `QUEUED` with a conditional update, so two dispatchers never enqueue the same one. Shard dispatchers by bucket, and give each shard a single owner via a lease or leader election (see [leader election and distributed locks](/courses/system-design-interviews/leader-election-and-distributed-locks)).
+
+**Execution guarantees.** A worker can die after doing the work but before reporting success, so **exactly-once execution is impossible** to promise in general. Promise at-least-once, and make it safe:
+
+- The worker's lease is the queue's visibility timeout (SQS allows up to 12 hours). Long tasks heartbeat to extend it. If heartbeats stop, the message reappears and another worker retries.
+- Pass `execution_id` to the task as an **idempotency key**, so the downstream system can drop the duplicate.
+- Status updates are conditional (`WHERE status = 'RUNNING' AND attempt = :n`), so a zombie worker cannot overwrite a newer attempt.
+
+**Midnight spikes.** Thousands of `0 0 * * *` jobs fire together. Add optional jitter for jobs that allow it, and use priority queues so latency-sensitive jobs are not stuck behind batch reports. Scale workers ahead of known peaks.
+
+## Interview answer
+
+"Both are long-running async pipelines, so the design is queues between stages, idempotent workers and retries. For the crawler, 10 billion pages in five days is about 23,000 pages a second, which is network- and politeness-bound. A two-level frontier ranks URLs by priority and keeps one queue per host, with a next-allowed time per host, sharded by host hash. Fetchers check cached robots.txt rules and DNS, write raw HTML to S3 and hand off to a parse queue. Parsers extract links, normalize them, and check a Bloom filter backed by an exact store. They cap depth and per-host pages to avoid traps. For the scheduler, executions are stored by time bucket. Dispatchers read the next five minutes every minute and push into a delay queue that releases each at its second. Workers hold a lease with heartbeats and pass the execution ID as an idempotency key, so the guarantee is at-least-once with safe duplicates."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single FIFO frontier | Trivial | Hammers big hosts; no priority | Toy crawls only |
+| Priority + per-host frontier, sharded by host | Politeness without global locks; important pages first | More moving parts | Default at scale |
+| BFS order | Broad coverage early | Ignores importance | Small or uniform sites |
+| Bloom filter for seen URLs | 12 GB instead of 80+ GB | About 1% of new URLs skipped | Completeness is not critical |
+| Exact seen set in a KV store | No misses | More memory and a network hop | Exhaustive crawls |
+| Poll DB every second for due jobs | Simple | Heavy scans; late jobs on a missed poll | Low volume |
+| Two-tier: DB window + delay queue | Precise timing, cheap reads | Two systems; a horizon limit on the queue | Default for the scheduler |
+| Workflow engine (Temporal) per job | Durable multi-step state, timers, retries | Another platform to run | Multi-step jobs, agent runs |
+
+## Failure modes
+
+- **Banned by a site.** The crawler ignored politeness and the host blocked its IPs. Enforce per-host delays in the frontier, back off on 429 and 503, and monitor error rates per host.
+- **Frontier explodes.** A trap such as a calendar generates millions of URLs from one host. Watch per-host URL counts and cap pages and depth per host.
+- **Stale robots rules.** The rules were cached for days, and the crawler hit newly disallowed paths. Refresh within 24 hours and treat 5xx as disallow.
+- **Hot frontier shard.** One giant host lands on one shard. Its politeness limit caps its fetch rate anyway, so the shard's queue just grows. Bound the per-host queue length.
+- **Duplicate job runs.** A worker finished the task but died before acknowledging, so the task ran twice. Pass `execution_id` as an idempotency key and make status updates conditional.
+- **Missed schedules.** A dispatcher shard lost its lease and no one took over. Alert on "executions past `scheduled_at` still `PENDING`", and let leases expire so another dispatcher claims the shard.
+
+## Likely follow-ups
+
+**How does this scale 10×?** At 230,000 pages per second, add fetchers and frontier shards; both scale horizontally by host hash. Bandwidth (around 185 Gbps) and DNS become the limits, so spread across regions near the hosts being crawled. The seen-set Bloom filter grows to about 120 GB, sharded with the frontier. For the scheduler, add time-bucket shards and dispatchers, and partition the delay queue.
+
+**How do you re-crawl pages that change?** Track each page's change rate from past fetches (content hash changed or not). Schedule re-crawls adaptively: news homepages hourly, static docs monthly. Use conditional GETs with `If-Modified-Since` or `ETag` to skip unchanged bodies.
+
+**How do you handle JavaScript-rendered pages?** Render with a headless browser only for hosts that need it, flagged when the raw HTML has little text. Rendering costs far more than fetching, so run it as a separate, smaller worker pool fed by its own queue.
+
+**Can the scheduler guarantee exactly-once?** Not end to end. A worker can crash after the side effect and before the acknowledgement. You offer at-least-once delivery plus an idempotency key, and the task makes the effect exactly-once by deduplicating on that key.
+
+## What changes by level
+
+- **Mid-level:** a queue-based pipeline (frontier, fetch, parse), robots.txt, a seen set and retries; for the scheduler, a jobs table, a poller and workers with a correct pages-per-second estimate.
+- **Senior:** per-host politeness via a sharded frontier, Bloom filter sizing, trap limits, idempotent stages with DLQs; two-tier dispatch, leases with heartbeats and the at-least-once plus idempotency argument.
+- **Staff:** adaptive re-crawl and priority economics, rendering cost, multi-region fetching; scheduler sharding with lease handoff, spike handling with jitter and priorities, and when to adopt a workflow engine.
+
+## Common wrong answers
+
+- **"One big queue of URLs and many workers."** Workers then hit the same host in parallel and get banned. Politeness needs per-host queues and a next-allowed time.
+- **"Store every seen URL in a SQL table and check with SELECT."** 100,000+ link checks per second hit disk. Use a Bloom filter or a sharded in-memory set.
+- **"The scheduler guarantees each job runs exactly once."** Crashes make that impossible. Say at-least-once plus idempotency keys.
+- **"A cron daemon on one machine runs all the jobs."** That is a single point of failure, and it cannot scale. Store schedules durably and dispatch through a queue to a worker fleet.
+
+## Takeaway
+
+Long-running work is a pipeline of durable queues and idempotent stages: the crawler adds per-host politeness, normalization and dedup, and the scheduler adds time-bucketed storage, a delay queue and leases. Promise at-least-once, and make duplicates harmless.
+
+## Further reading
+
+- [Hello Interview: Design a Web Crawler](https://www.hellointerview.com/learn/system-design/problem-breakdowns/web-crawler)
+- [RFC 9309: Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309)
+- [Amazon SQS delay queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-delay-queues.html)

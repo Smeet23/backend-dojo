@@ -1,0 +1,198 @@
+import { DeployStrategySim } from "@/components/widgets/DeployStrategySim";
+
+## The prompt change that passed every test
+
+A teammate shortens the system prompt to save tokens. Lint passes, unit tests pass, the image builds and deploys. Two days later support reports that the assistant stopped citing sources, and answers to policy questions quietly got worse. Nothing in the pipeline could have caught it, because nothing in the pipeline looked at answer quality. The interviewer asks: "Design the pipeline from PR to production for this LLM app."
+
+CI basics, trunk-based development and the generic pipeline are in [DevOps for backend engineers](/courses/backend/devops). This lesson adds what an LLM app needs on top.
+
+## What it means
+
+A CI/CD pipeline for an LLM app is a normal build-test-deploy pipeline plus **eval gates**. An eval gate is a stage that runs the changed app against a fixed set of inputs, scores the outputs, and blocks promotion if quality falls below a threshold. The rest is standard:
+
+- **CI on every PR:** lint, type-check, unit tests, build the image, run a small eval suite, optionally deploy a preview environment.
+- **CD on merge:** build once, push the image tagged with the git SHA, deploy to staging, run the full eval suite and smoke tests, then promote the *same* image to production behind an approval.
+- **Progressive release:** canary or blue-green, watched by metrics, with a one-command rollback to the previous SHA.
+- **Keyless auth:** the workflow gets short-lived cloud credentials through OIDC, so no AWS keys live in GitHub secrets.
+
+Prompts, model IDs and retrieval settings are versioned in the repo, so a prompt edit goes through the same gates as a code edit. How to build the eval set and judges is covered in [Evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production).
+
+## Example
+
+A trimmed GitHub Actions workflow for the RAG API on AWS:
+
+```yaml
+name: ci-cd
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write          # lets the job request an OIDC token
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run ruff check . && uv run mypy src
+      - run: uv run pytest -q
+
+  eval-pr:
+    if: github.event_name == 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      # 150 golden cases, compared with the baseline stored from main
+      - run: uv run python -m evals.run --suite smoke --baseline main --max-drop 0.05
+        env:
+          OPENAI_API_KEY: ${{ secrets.EVAL_OPENAI_KEY }}
+
+  build-push:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/gh-deploy
+          aws-region: ap-south-1
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: meta
+        run: echo "image=${{ steps.ecr.outputs.registry }}/rag-api:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+      - run: docker build -t ${{ steps.meta.outputs.image }} . && docker push ${{ steps.meta.outputs.image }}
+
+  staging:
+    needs: build-push
+    environment: staging
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./deploy.sh staging ${{ needs.build-push.outputs.image }}
+      - run: ./smoke.sh https://staging.example.com
+      - run: uv run python -m evals.run --suite full --target staging --min-pass 0.90
+
+  production:
+    needs: [build-push, staging]
+    environment: production   # required reviewers configured on this environment
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./deploy.sh prod ${{ needs.build-push.outputs.image }} --canary 10
+```
+
+What to point at in the interview: the image is built once and promoted by SHA, the eval gate compares with a stored baseline, `id-token: write` plus `role-to-assume` replaces stored keys, and production sits behind an environment with required reviewers.
+
+## Interview answer
+
+"On every PR I run lint, types and unit tests, build the image, and run a smoke eval of about 150 golden cases against the changed prompt and code. It fails if the pass rate drops more than a set margin below main's stored baseline. Evals only run when prompts, retrieval or model config change, so code-only PRs stay fast and cheap. On merge I build once, tag the image with the git SHA and push it. GitHub's OIDC token is exchanged for a short-lived AWS role, so there are no long-lived keys in the repo. Staging gets the full eval suite and smoke tests. Production needs an approval on the environment, and the release goes out as a canary at 5–10% of traffic. I watch error rate, latency, cost per request and sampled online eval scores, then promote or roll back. Rollback is redeploying the previous SHA, and prompts and model IDs sit behind config so I can revert them without a build."
+
+## Under the hood
+
+**Why a separate eval gate.** Unit tests check deterministic code paths. A prompt edit, a model version bump or a chunking change alters a distribution of outputs. You only see that by scoring many examples. Use cheap code checks first (valid JSON, citation present, schema-valid tool calls), then a calibrated LLM judge for groundedness or correctness.
+
+**Noise and sample size.** A pass rate measured on n cases has a standard error of about:
+
+```text
+SE ≈ √( p × (1 − p) / n )
+p = 0.90, n = 150  →  SE ≈ √(0.09 / 150) ≈ 0.024  (2.4 points)
+p = 0.90, n = 900  →  SE ≈ √(0.09 / 900) = 0.01   (1 point)
+```
+
+So a 150-case PR gate can catch a drop of roughly 5 points or more, not 1 point. Scoring baseline and candidate on the same cases (a paired comparison) and looking only at the cases that flipped cuts the noise further. Gate on a regression margin from the baseline, not an exact score. Pin the model version and seed where the API allows it. Even at temperature 0, hosted models are not guaranteed to be deterministic, so repeat flaky cases or score them by majority.
+
+**Where each suite runs.**
+
+| Stage | Suite | Typical size | Blocks on |
+| --- | --- | --- | --- |
+| PR | Smoke evals + code checks | 50–200 cases | Drop beyond margin vs main |
+| Staging | Full regression + safety set | Hundreds to a few thousand | Absolute floor per category |
+| Production | Sampled online evals, guardrail metrics | A few % of traffic | Canary abort or alert |
+
+**OIDC flow.** The job requests a JWT from GitHub's OIDC provider. The token's claims include the repo, branch or environment. AWS STS checks them against the IAM role's trust policy (for example `repo:acme/rag-api:environment:production`) and returns credentials that expire. A leaked workflow log exposes nothing reusable. Scope the trust policy to the environment, not the whole repo, so a PR branch cannot assume the production role.
+
+**Preview environments.** A PR deploys to its own short-lived namespace or service (`pr-412.preview.example.com`) with a seeded database. Reviewers click through the actual change, and eval jobs can hit a real deployment. Tear it down when the PR closes, or idle GPU and database costs pile up.
+
+**Release strategies.** Try them in the widget below: ship v2 with each strategy, then make v2 buggy and compare how many users see errors.
+
+<DeployStrategySim />
+
+- **Rolling:** the default on Kubernetes and ECS. Cheap, but both versions serve traffic at once, and there are no traffic weights.
+- **Blue-green:** a full second environment, then flip the router. Rollback takes seconds, at roughly double the cost during the switch.
+- **Canary:** a small share of traffic gets the new version, and automated analysis promotes or aborts. It fits LLM changes best, because quality regressions are statistical and show up as metric shifts. On AWS, ECS has built-in blue/green, linear and canary strategies (canary and linear since October 2025). On Kubernetes, use Argo Rollouts or weighted Gateway routes.
+- **Shadow:** mirror traffic to the new model and compare outputs offline. No user impact, but double the token spend.
+
+**Rollback has three layers.** Code: redeploy the previous image SHA or `kubectl rollout undo`. Config: flip the prompt version or model ID flag back. Data: database migrations use expand-then-contract, so the old code still works against the new schema. Rollback is only safe if all three are.
+
+## Numbers to know
+
+- **PR eval gate:** 50–200 cases, a few minutes, cents to a few dollars per run. Run it only on relevant paths.
+- **Standard error at p = 0.9:** 2.4 points at n = 150, 1 point at n = 900.
+- **Canary start:** 1–10% of traffic, with a bake time long enough to collect a few hundred requests.
+- **OIDC credentials:** short-lived and scoped to one job, versus static keys that live until someone rotates them.
+- **Kubernetes rollback depth:** 10 old ReplicaSets by default.
+- **Blue-green cost:** about 2x capacity during the switch window.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Eval on every PR | Catches regressions before merge | Token cost, slower PRs, flakiness | PRs touching prompts, retrieval or model config |
+| Eval only post-merge in staging | Fast PRs | Regressions land on main first | Small teams with quick revert habits |
+| Rolling deploy | Built in, no extra capacity | Mixed versions, no weighting | Low-risk code changes |
+| Blue-green | Instant switch and rollback | 2x capacity during switch | Risky infra or schema-adjacent changes |
+| Canary with automated analysis | Limits blast radius, measures quality | Needs good metrics and traffic | Model and prompt changes |
+| Feature flag for prompt or model | Revert without a deploy | Flag sprawl, must test both paths | Any change you may need to undo fast |
+
+## Failure modes
+
+- **Flaky eval gate.** The same commit passes and fails on reruns. Cause: too few cases for the threshold, or non-deterministic judging. Fix: gate on a margin from the baseline, enlarge the set, cache unchanged outputs, repeat borderline cases.
+- **Eval set rots.** The gate passes, but users hit failures the set never covered. Fix: feed production failures from error analysis back into the golden set every week.
+- **Built twice, shipped different bytes.** Staging and prod build separately and pick up different dependency versions. Fix: build once, promote the same digest.
+- **Prod role assumable from any branch.** The OIDC trust policy uses `repo:org/name:*`. Fix: bind it to the `production` environment claim, which needs reviewer approval.
+- **Rollback that doesn't roll back.** Code reverts, but the prompt lives in a database and stays on the new version. Version prompts with the release, or make prompt rollback part of the runbook.
+- **Canary looks fine on errors, bad on quality.** HTTP 200s with worse answers. Add online eval scores, citation rate or thumbs-down rate to the canary analysis, not just 5xx and latency.
+
+## Likely follow-ups
+
+**How do you keep eval costs and PR time down?**
+Run evals only when relevant paths change. Use a small smoke suite on PRs and the full suite in staging. Cache outputs keyed by prompt version, model and input, and put cheap code checks ahead of LLM judges.
+
+**What do you do in the first ten minutes after a bad deploy?**
+Mitigate first: roll back to the previous SHA or flip the prompt or model flag, then confirm the metrics recover. Announce in the incident channel. Debug afterwards from traces and the diff, and write the postmortem with an eval case that would have caught it.
+
+**How does the pipeline authenticate to AWS without stored keys?**
+The workflow has `id-token: write`. It requests a GitHub OIDC token and calls STS AssumeRoleWithWebIdentity through `configure-aws-credentials`. The IAM role's trust policy accepts only the expected repo and environment claims.
+
+**Canary or blue-green for a new model version?**
+Canary. Model quality regressions are statistical and may only show on certain traffic. A small share exposed for long enough, with quality metrics in the analysis, gives evidence before everyone is exposed. Blue-green flips everyone at once, so it suits infrastructure changes with a binary health signal.
+
+## Common wrong answers
+
+- **"Set temperature to 0 and assert exact outputs."** Hosted models are not guaranteed deterministic, and many correct answers differ in wording. Score with checks and judges against a threshold.
+- **"Store an AWS access key in GitHub secrets."** It works but is long-lived and broad. OIDC with a scoped role is the expected answer.
+- **"Rollback means reverting the commit and rebuilding."** That is slow and may build different bytes. Redeploy the previous image SHA.
+- **"Evals are a one-time thing before launch."** Models and prompts change, and providers update models. Evals run on every relevant change and on sampled production traffic.
+
+## Takeaway
+
+Treat prompts and model config as code, gate them with evals against a baseline, build once and promote by SHA with OIDC credentials, and release LLM changes as canaries you can roll back in one step.
+
+## Further reading
+
+- [GitHub Docs: Security hardening with OpenID Connect](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect)
+- [GitHub Docs: Managing environments for deployment](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment)
+- [AWS: Amazon ECS built-in linear and canary deployments (Oct 2025)](https://aws.amazon.com/about-aws/whats-new/2025/10/amazon-ecs-built-in-linear-canary-deployments)

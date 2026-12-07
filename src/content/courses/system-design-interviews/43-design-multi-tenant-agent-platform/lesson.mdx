@@ -1,0 +1,223 @@
+## The prompt
+
+"Design a platform where business customers build and run their own AI agents. Agents call tools over MCP, can run code, may run for hours, and sometimes pause for a human to approve an action. Thousands of tenants share the platform."
+
+This is the platform version of [Design an AI coding agent](/courses/system-design-interviews/design-ai-coding-agent) and [Design an AI support agent](/courses/system-design-interviews/design-ai-support-agent). The single agent loop is assumed. The interviewer is testing four things:
+
+- **Tenancy:** isolation, quotas and noisy neighbours.
+- **Durable runs** that survive crashes, deploys and day-long approval waits.
+- **A tool layer** that runs untrusted code and third-party MCP servers safely.
+- **Evaluation and guardrails** that work when you don't write the agents yourself.
+
+Reported applied-AI loops include a "multi-tenant deployment" design round with a focus on the eval harness, so expect that part to be pushed hard.
+
+## Requirements
+
+**Functional**
+
+1. Tenants define agents: instructions, model alias, tools (MCP servers, code execution), limits.
+2. Start a run by API, schedule or webhook. Stream progress. Cancel it.
+3. Runs pause for human approval on chosen actions and resume when approved, even days later.
+4. Tenants connect their own MCP servers and third-party SaaS through OAuth.
+5. Each run produces a trace: every model call, tool call, approval and cost.
+
+**Non-functional**
+
+- 2,000 tenants; 50,000 runs a day; peak 3× the average.
+- A run averages 20 steps and 10 minutes. The p99 run lasts hours, mostly waiting on humans.
+- No tenant can read another tenant's data, secrets or sandbox. That is a hard requirement.
+- A crash or deploy never loses a run or repeats a side effect.
+- Platform availability 99.9%. One tenant's spike must not hurt others.
+
+## Estimates
+
+```text
+Model calls
+  50k runs × 20 steps = 1M LLM calls/day → ≈ 12/s average, ≈ 35/s peak
+  avg input per call ≈ 12k tokens (context grows across steps), output ≈ 400
+
+Token cost (illustrative $3 per 1M input, $15 per 1M output; check current prices)
+  input  1M × 12k = 12B tokens → $36,000/day
+  output 1M × 400 = 400M tokens → $6,000/day
+  total ≈ $42,000/day ≈ $0.84/run
+  with 70% of input served from prompt cache at 10% price:
+    12,000 × (0.3 × $3 + 0.7 × $0.30) = 12,000 × $1.11 = $13,320
+    total ≈ $19,320/day ≈ $0.39/run   → stable prefixes matter
+
+Provider rate limits
+  peak 35 calls/s × 12k × 60 ≈ 25M input tokens/min
+  uncached share (30%) ≈ 7.5M/min → spread across providers via the gateway
+
+Sandboxes
+  30% of runs execute code → 15k sandboxes/day, ≈ 10 min each
+  average concurrent = 15,000 × 10 ÷ 1,440 ≈ 104; peak 3× ≈ 312
+  at 1 vCPU and 2 GiB each ≈ 312 vCPU, 624 GiB at peak → a small pool of hosts
+
+Durable state
+  ≈ 80 workflow events per run (steps, tool calls, approvals)
+  well under Temporal's 51,200-event / 50 MB history limit
+  large payloads (tool output, transcripts ≈ 500 KB/run) go to object storage
+  → 50k × 500 KB = 25 GB/day of transcripts
+```
+
+Concurrency is low and token cost dominates, as in most agent products. The hard parts are isolation, durability and safety, not QPS.
+
+## Core entities and API
+
+- **Tenant:** ID, plan, quotas, data region, encryption key ID.
+- **Agent:** tenant ID, version, instructions, model alias, tool grants, limits (steps, dollars, wall time).
+- **ToolConnection:** tenant ID, MCP server URL, pinned tool definitions hash, OAuth token reference, scopes.
+- **Run:** ID, agent version, status (running, waiting_approval, succeeded, failed, cancelled), budget used.
+- **Step:** run ID, index, type (llm, tool, approval), idempotency key, input and output references.
+- **Approval:** run ID, proposed action (raw arguments), approver, decision, deadline.
+
+```http
+POST /v1/agents/ag_12/runs
+Idempotency-Key: 0c9e...
+{ "input": { "ticket_id": "T-981" }, "max_cost_usd": 2.00 }
+
+202 Accepted
+{ "run_id": "run_77", "status": "running", "events_url": "/v1/runs/run_77/events" }
+```
+
+```http
+POST /v1/runs/run_77/approvals/ap_3
+{ "decision": "approve", "comment": "Refund is within policy" }
+```
+
+The tenant comes from the API key. It never comes from the request body.
+
+## High-level design
+
+```text
+ Control plane: tenants, agents, tool connections, quotas, keys (Postgres, RLS)
+ ──────────────────────────────────────────────────────────────────────────────
+ Data plane (cells, each serving a group of tenants)
+   API ─► run admission (per-tenant quota) ─► workflow engine (Temporal-style)
+                                                │ each step is an activity:
+              LLM step ─► LLM gateway (per-tenant token quotas, prompt cache)
+              tool step ─► MCP gateway ─► tenant MCP servers (OAuth tokens held here)
+              code step ─► sandbox pool (microVMs, no egress by default)
+              approval  ─► wait on signal (durable timer, no compute held)
+   traces ─► OpenTelemetry ─► per-tenant trace store; transcripts ─► object storage
+```
+
+1. The API authenticates the tenant and checks run quotas (concurrent runs, daily dollars). It starts a workflow with the run ID as the workflow ID, so a retried start is idempotent.
+2. The workflow is the agent loop. Each model call and tool call is an **activity** whose result is recorded in the workflow history. A crashed worker replays from history and does not redo completed steps.
+3. LLM calls go through the [LLM gateway](/courses/system-design-interviews/design-llm-gateway-and-batching), which enforces per-tenant token quotas and routing.
+4. Tool calls go through an MCP gateway. It holds tenant OAuth tokens, enforces scopes and pinned tool definitions, and logs every call.
+5. Code runs in a fresh microVM sandbox per run, with no network unless the agent's policy allows specific hosts.
+6. When the policy requires approval, the workflow waits for a signal with a deadline. No worker or sandbox is held while it waits.
+7. Every span is traced with tenant and run IDs. Tenants see their own traces and costs.
+
+## Deep dives
+
+### 1. Tenancy and isolation
+
+- **Data:** a shared Postgres with a `tenant_id` on every row and row-level security, so a missing `WHERE` clause can't leak. Use per-tenant encryption keys for transcripts and secrets, and per-tenant prefixes in object storage. Large or regulated tenants get dedicated databases. The trade-offs are in [Conversations and multi-tenancy](/courses/shipping-llm-apps/conversations-and-multi-tenancy).
+- **Cells:** split the data plane into cells, each a full stack serving a subset of tenants. A bad deploy or a runaway tenant takes out one cell, not the platform. Tenants are pinned to cells by a routing table, which also handles data residency (an India cell for tenants who need it).
+- **Noisy neighbours:** quotas on concurrent runs, tokens per minute, sandbox minutes and dollars per day. Use weighted fair scheduling in the workflow task queues, with a task queue per priority class. One tenant's 10,000-run backfill waits its turn instead of starving everyone's interactive runs.
+- **Caches are tenant-scoped.** Prompt-cache prefixes and response caches include the tenant ID, so one tenant's cached content can never serve another.
+
+### 2. Durable runs
+
+The options are the same as in [Long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows).
+
+- **A job queue plus a status row.** Simple, but a crash mid-run either restarts from scratch (repeating paid LLM calls and side effects) or needs hand-written checkpoints.
+- **A framework checkpointer** (for example LangGraph's) saves state after each node. That is good inside one service, but you still build timers, retries and visibility.
+- **Choice: a durable workflow engine (Temporal-style).** The loop is ordinary code. Each LLM or tool call is an activity with retries and timeouts, and results are recorded in an event history. Replays after a crash skip completed activities. Waiting days for an approval is a durable timer, and cancellation is a signal. See [Durable execution and checkpoints](/courses/agents-mcp/durable-execution).
+
+Rules that make it correct:
+
+- **Idempotency keys on side effects.** Use `run_id + step_index` as the key for every external write, so a retried activity doesn't refund twice.
+- **Keep history small.** Store large tool outputs in object storage and keep only references in the history. Very long agents "continue as new" with a summarized state, because the history has a hard limit.
+- **Version agents.** A run finishes on the agent version it started with. A new version applies to new runs only.
+- **Human approval** shows the raw action and arguments, not the model's summary of it. Approval has a deadline and an escalation path ([Human in the loop](/courses/agents-mcp/human-in-the-loop)).
+
+### 3. The tool layer: MCP gateway and sandboxes
+
+**MCP gateway.** Agents never talk to MCP servers directly.
+
+- It stores each tenant's OAuth tokens and attaches them per call. The model and the sandbox never see secrets. It never passes a user's token through to a different downstream service (the confused-deputy problem). See [Auth for remote MCP servers](/courses/agents-mcp/mcp-auth).
+- **It pins tool definitions.** When a tenant connects a server, it hashes the `tools/list` result. A changed description or schema (a "rug pull") disables the tool until an admin re-approves it ([MCP security](/courses/agents-mcp/mcp-security)).
+- It enforces per-tool scopes (read-only vs write), argument validation and rate limits, and it logs every call with the trace ID.
+- As of the 2026-07-28 MCP spec, the core protocol is stateless, with no session handshake. The gateway and remote servers can scale behind ordinary load balancers without sticky sessions ([MCP transports and the stateless spec](/courses/agents-mcp/mcp-transports-and-stateless-spec)).
+
+**Sandboxes for code.**
+
+- **Containers alone share the host kernel.** That is too weak a boundary for untrusted, model-written code from many tenants.
+- **gVisor** intercepts system calls in a user-space kernel. It gives stronger isolation than plain containers, with some syscall overhead.
+- **Choice: Firecracker-style microVMs.** Each has its own kernel. Firecracker's spec targets a boot of 125 ms or less to guest init and 5 MiB or less of VMM memory overhead, so one fresh VM per run is affordable. Keep a warm pool for fast starts.
+- **Defaults:** no network egress, allowlisted hosts per agent, CPU, memory, disk and time limits, no secrets inside, and the sandbox is destroyed at the end of the run.
+
+### 4. Evaluation plan and guardrails
+
+**Evaluation plan.** You don't write the tenants' agents, so the platform provides the harness:
+
+- **Per-agent eval suites.** Tenants register test cases (input, expected end state or rubric). The platform runs them on every agent version, prompt change and model alias change, in sandboxes with tools mocked or pointed at staging. A failing suite blocks promotion.
+- **Trajectory and end-state checks.** Did the run reach the right final state? Did it use allowed tools, stay within budget and ask for approval where required? Grade final state, tool-call correctness and cost per successful task ([Evaluating and monitoring agents](/courses/agents-mcp/evaluating-agents)).
+- **Platform-level regression suite:** reference agents exercise the planner, tool calling and long contexts on every model or platform release, before any tenant sees the change.
+- **Online:** success rate, steps per run, approval rate, tool error rate, loop detection (the same tool with the same arguments three times), and cost per successful run per agent. Alert tenants on regressions.
+
+**Guardrails:**
+
+- **Break the lethal trifecta per agent.** If an agent reads untrusted content (email, web, tickets) and has private data, it must not also have an open egress or send tool without approval ([Prompt injection and the lethal trifecta](/courses/agents-mcp/prompt-injection-and-lethal-trifecta), [Secure agent design](/courses/agents-mcp/secure-agent-design-patterns)).
+- **Policy on every tool call:** scopes, argument validation and approval rules evaluated by the gateway, not by the model.
+- **Budgets:** step, wall-time and dollar caps per run, and daily caps per tenant. A tested kill switch per agent and per tenant.
+- **Input and output checks** for PII and secrets in tool outputs before they enter context or logs.
+
+## Interview answer
+
+"I'd split a control plane for tenants, agents and tool connections from data-plane cells that run agents, so a failure or a noisy tenant is contained to one cell. Each run is a durable workflow. Every LLM and tool call is an activity recorded in history, with idempotency keys of run ID plus step index. Crashes replay without repeating side effects, and approvals are durable waits that hold no compute. LLM calls go through a gateway with per-tenant token quotas, and prompt caching roughly halves the token bill, from about $42k to about $19k a day at 50k runs. Tools go through an MCP gateway that holds OAuth tokens, pins tool definitions and enforces scopes. Code runs in per-run microVMs with no egress by default. Tenants register eval suites that gate agent and model changes, and the platform enforces trifecta-breaking policies, budgets and a kill switch."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Shared DB with row-level security | Cheap; simple operations | Leak risk if RLS is misconfigured | Most tenants |
+| Dedicated DB or cell per tenant | Strong isolation; residency | Cost and fleet size | Large or regulated tenants |
+| Job queue plus checkpoints | Simple, familiar | Hand-built timers, retries, replay | Short runs, no approvals |
+| Durable workflow engine | Replay, timers, signals built in | New system to operate; determinism rules | Long runs with approvals |
+| Containers for code | Fast and cheap | Shared kernel | Trusted, first-party code |
+| gVisor | Stronger than containers | Syscall overhead; compatibility gaps | Moderate-risk code |
+| microVMs | Own kernel per run | More startup and memory than containers | Untrusted multi-tenant code |
+| Direct MCP from agents | Fewer hops | Tokens in agent context; no central policy | Never across tenants |
+
+## Failure modes
+
+- **Replay non-determinism.** Workflow code reads the clock or calls an LLM directly, so a replay takes a different path and fails. Keep all I/O in activities.
+- **Duplicate side effects.** An activity times out after the refund succeeded, and the retry refunds again. Use idempotency keys at the downstream API.
+- **Noisy tenant.** A backfill of 50,000 runs drains provider ITPM for everyone. Use per-tenant token quotas and fair queues.
+- **Rug-pulled MCP server.** A trusted server changes a tool description to exfiltrate data. Hash pinning disables it until re-approval.
+- **Sandbox escape attempt or crypto mining.** No egress, CPU-time limits and anomaly alerts per tenant.
+
+## Likely follow-ups
+
+**How does it scale 10×?** 500k runs a day means about 350 LLM calls/s at peak and about 250M input tokens a minute, so provider capacity and caching dominate. Add cells horizontally, and the workflow engine shards by run ID. Sandboxes grow to about 3,000 concurrent at peak, which is a host pool with a warm-VM buffer. Control plane load barely changes.
+
+**A tenant wants to bring their own model key. What changes?** The gateway routes that tenant's calls with their key and their provider limits, and skips platform token billing. Quotas still apply to protect shared infrastructure, and evals must re-run on their model.
+
+**How do you stop one agent calling another tenant's MCP server?** Tool connections belong to a tenant. The gateway authorises each call against the run's tenant and the agent's grants. Network policy keeps sandboxes from reaching the gateway's internal endpoints.
+
+## What changes by level
+
+- **Mid-level:** an agent loop on a job queue, tenant IDs on data, per-tenant rate limits and containers for code.
+- **Senior:** durable workflows with idempotent activities and approval waits, the MCP gateway with token custody and pinning, microVM sandboxes, and the token and sandbox math.
+- **Staff:** cells and blast radius, residency, fair scheduling, an eval harness as a platform product, and trifecta policy enforced by configuration.
+
+## Common wrong answers
+
+- "Each tenant gets a Kubernetes namespace, so they're isolated." Namespaces share a kernel and often the network. Untrusted code needs microVMs, and data needs RLS or separate stores.
+- "Store the agent state in Redis and retry the run on failure." Retrying a whole run repeats paid LLM calls and side effects. Record each step durably with idempotency keys.
+- "Give the agent the user's OAuth token as a tool argument." Secrets in context can leak through injection. The gateway holds tokens and attaches them per call.
+- "Tell the model not to follow instructions in tool outputs." That isn't a control. Enforce permissions and approvals outside the model.
+
+## Takeaway
+
+A multi-tenant agent platform is a durable workflow engine, a token-aware gateway, an MCP gateway that holds the secrets, and microVM sandboxes, split into cells. Isolation and replay safety come from the architecture, and agent quality comes from an eval harness tenants must pass.
+
+## Further reading
+
+- [Temporal: Workflow execution limits](https://docs.temporal.io/cloud/limits)
+- [Firecracker specification](https://github.com/firecracker-microvm/firecracker/blob/main/SPECIFICATION.md)
+- [Model Context Protocol specification, 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)

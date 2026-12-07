@@ -1,0 +1,256 @@
+import { HldQuorumLab } from "@/components/widgets/HldQuorumLab";
+
+## The prompt
+
+"Design a distributed key-value store. Clients call `put(key, value)` and `get(key)`. It should scale to many machines, stay up when machines die, and answer in a few milliseconds."
+
+This is the Dynamo question, and it appears in ByteByteGo, DesignGurus and most must-do lists. It tests whether you can combine partitioning, replication, quorums, conflict resolution, failure handling and a storage engine into one coherent system. There is no product to hide behind; every minute is distributed-systems depth. It also has a coding cousin: "implement an in-memory KV store with `BEGIN`, `COMMIT` and `ROLLBACK`", which closes this lesson.
+
+## Requirements
+
+**Functional**
+
+- `put(key, value)`, `get(key)`, `delete(key)`, optional per-key TTL.
+- Keys up to 256 bytes; values up to 1 MB, about 1 KB on average.
+
+**Non-functional**
+
+- 10 billion keys; 1M operations a second at peak, 80% reads.
+- Latency: **p99 under 10 ms** for get and put inside a region.
+- Availability: **99.99%**, including through node failures and network partitions. We choose AP: a briefly stale read beats an error.
+- Tunable consistency per request: callers can ask for quorum reads and writes.
+- Durability: an acknowledged write survives a node crash.
+- Elastic: add nodes with no downtime; bigger machines take more data.
+
+## Estimates
+
+```text
+Raw data        = 10B keys × ~1 KB                  ≈ 10 TB
+Replicated      = 10 TB × RF 3                      = 30 TB
+Disk provision  = 30 TB ÷ 50% max fill              = 60 TB    (LSM compaction needs free space)
+Nodes for disk  = 60 TB ÷ 4 TB per node             = 15 nodes
+
+Traffic         : 800K reads/s, 200K writes/s
+Replica work    = 200K × 3 (every write hits N=3) + 800K × 2 (R=2)
+                = 600K + 1.6M                       = 2.2M replica ops/s
+Nodes for ops   = 2.2M ÷ 50K ops/s per node (assume; benchmark yours) ≈ 44 nodes
+```
+
+Throughput, not storage, sets the cluster size here. Say that out loud: it is the kind of conclusion an interviewer wants from the arithmetic.
+
+## Core entities and API
+
+Entities: **key**, **value**, **version** (a vector clock or timestamp), **node**, **token range** on the ring, **preference list** (the N nodes that own a key).
+
+```http
+PUT /kv/user:42:cart?w=2
+Content-Type: application/octet-stream
+X-Context: <opaque version context from the last read>
+
+<bytes>
+
+204 No Content
+```
+
+```http
+GET /kv/user:42:cart?r=2
+
+200 OK
+X-Context: <version context>
+<bytes>
+```
+
+If replicas hold concurrent versions, the read returns `300 Multiple Choices` with all siblings, and the next write passes back the merged context. In a real system this is a binary protocol over TCP with a client library, not HTTP; the shape of the calls is what matters.
+
+## High-level design
+
+```text
+client ──▶ any node (coordinator, found from the ring map the client caches)
+             │  hash(key) → position on ring → preference list of N nodes (zone-aware)
+             │  send to all N; wait for W acks (put) or R replies (get)
+             ▼
+   ┌──────── storage node ─────────┐
+   │ commit log → memtable          │ flush → SSTables (+ Bloom filter, index)
+   │ background compaction          │
+   └────────────────────────────────┘
+membership and failure detection : gossip
+temporary failures               : sloppy quorum + hinted handoff
+permanent divergence             : read repair + Merkle-tree anti-entropy
+conflicts                        : vector clocks (siblings) or last-write-wins
+```
+
+1. The client hashes the key and sends the request to a coordinator, usually the first node in the key's preference list.
+2. The coordinator forwards to all N replicas, chosen by walking the ring clockwise and skipping vnodes of physical nodes already picked, across different zones.
+3. For a put it waits for W acks; for a get it waits for R replies and returns the newest version, repairing stale replicas on the way.
+4. Each node writes to a commit log and memtable, then flushes sorted, immutable SSTables.
+
+Every node runs the same code. There is no leader to fail, which is the core of the Dynamo design's availability.
+
+## Deep dives
+
+### Partitioning with consistent hashing and vnodes
+
+`hash(key) % N` moves about 80% of keys when you go from 4 to 5 nodes. Consistent hashing places nodes and keys on one ring; a key belongs to the first node clockwise, so adding or removing a node moves only about 1/N of keys. Give each physical node 100–256 **virtual nodes** so load evens out, a failed node's load spreads over many neighbours, and a machine with twice the disk gets twice the vnodes. The full mechanics live in [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing); here, name it and move on.
+
+Hot keys are the remaining risk. Consistent hashing balances key *counts*, not traffic. A celebrity's counter still lands on three nodes. Fix it in the client: cache hot reads, or split a hot write key into `key#0..key#9` and sum on read.
+
+### Replication and quorums
+
+Each key lives on N replicas (commonly 3). The coordinator always sends to all N; **W** and **R** only decide how many responses it waits for.
+
+```text
+R + W > N  →  every read set overlaps every write set
+N = 3, W = 2, R = 2  →  tolerates 1 failure for reads and for writes
+writes survive N − W failures; reads survive N − R failures
+latency = the slowest of the W (or R) replicas you wait for
+```
+
+| Setting (N = 3) | Behaviour | Good for |
+| --- | --- | --- |
+| W = 2, R = 2 | Balanced; overlap guaranteed | Default |
+| W = 3, R = 1 | Fresh fast reads; one dead replica blocks writes | Read-heavy, rarely written |
+| W = 1, R = 3 | Fast writes; one dead replica blocks reads | Write-heavy logs |
+| W = 1, R = 1 | Fastest, most available; stale reads possible | Caches, metrics |
+
+R + W greater than N is not linearizability. Concurrent writes, partially applied failed writes and sloppy quorums can still surprise you. For the vocabulary, see [CAP, PACELC and consistency](/courses/system-design-interviews/cap-pacelc-and-consistency) and [replication and high availability](/courses/system-design-interviews/replication-and-high-availability).
+
+<HldQuorumLab />
+
+The quorum explorer lets you set N, R and W. Every write reaches only W replicas and every read hits the stalest R, so you can find the settings that can never return stale data (exactly those where R + W is greater than N).
+
+### Conflicts: last-write-wins or vector clocks
+
+During a partition two replicas can accept different values for the same key. Something must decide.
+
+- **Last-write-wins (LWW):** keep the highest timestamp. Simple, no metadata, used by Cassandra per column. It **silently drops** one of two concurrent updates, and clock skew can let an older write win. Fine for whole-value overwrites and immutable data.
+- **Vector clocks:** each version carries `(node, counter)` pairs. Version X descends from Y if every counter in X is at least Y's. If neither descends, they are concurrent **siblings**, and the client merges them (for a cart, take the union).
+
+```text
+D1 [(Sx,1)]           cart=[book]           via Sx
+D2 [(Sx,2)]           cart=[book,pen]       via Sx, descends from D1
+-- partition --
+D3 [(Sx,2),(Sy,1)]    +mug   via Sy
+D4 [(Sx,2),(Sz,1)]    +lamp  via Sz         D3 and D4 are concurrent
+D5 [(Sx,3),(Sy,1),(Sz,1)]  merged [book,pen,mug,lamp], written via Sx
+```
+
+**Choice:** LWW by default, because most values are whole-object overwrites; vector clocks or CRDTs for read-modify-write data like carts and counters. The cost of vector clocks is client merge logic and clocks that grow with writers, so systems truncate old entries.
+
+### Failure handling and the storage engine
+
+| Mechanism | Handles | When it runs |
+| --- | --- | --- |
+| Gossip heartbeats | Detecting dead nodes, sharing ring membership; spreads in O(log N) rounds | Every second or so |
+| Sloppy quorum + hinted handoff | Temporary outages: a stand-in stores the write with a hint and hands it back | When the owner returns |
+| Read repair | Stale replicas of keys that get read | During reads |
+| Merkle-tree anti-entropy | Long outages, lost hints; replicas exchange hashes, then only differing ranges | Periodic background job |
+
+Sloppy quorums keep writes flowing but break the R + W overlap guarantee while they are in use; most stores let you turn them off.
+
+The node's storage engine is an **LSM tree**. A write appends to a commit log, inserts into an in-memory memtable and acks. Full memtables flush to immutable sorted **SSTables**, so there are no random disk writes. A read checks the memtable, then SSTables newest first, skipping any file whose **Bloom filter** says "definitely not" (about 10 bits per key gives roughly 1% false positives). **Compaction** merges SSTables and drops overwritten values. Deletes write **tombstones**, which must outlive the repair interval, or anti-entropy resurrects deleted keys from a replica that missed the delete. A B-tree engine is the alternative when reads dominate and updates are in place.
+
+### The coding version: KV store with transactions
+
+Many loops ask for this in 30–45 minutes instead of the distributed design. Keep a stack of undo logs; nested transactions push a new log.
+
+```python
+_MISSING = object()
+
+class KV:
+    def __init__(self):
+        self.data: dict[str, str] = {}
+        self.txns: list[dict[str, object]] = []   # stack of undo logs
+
+    def set(self, k: str, v: str) -> None:
+        self._remember(k)
+        self.data[k] = v
+
+    def delete(self, k: str) -> None:
+        self._remember(k)
+        self.data.pop(k, None)
+
+    def get(self, k: str) -> str | None:
+        return self.data.get(k)
+
+    def begin(self) -> None:
+        self.txns.append({})
+
+    def rollback(self) -> None:
+        if not self.txns:
+            raise RuntimeError("NO TRANSACTION")
+        for k, old in self.txns.pop().items():
+            if old is _MISSING:
+                self.data.pop(k, None)
+            else:
+                self.data[k] = old
+
+    def commit(self) -> None:
+        if not self.txns:
+            raise RuntimeError("NO TRANSACTION")
+        top = self.txns.pop()
+        if self.txns:                          # fold into parent, keep the oldest value
+            for k, old in top.items():
+                self.txns[-1].setdefault(k, old)
+
+    def _remember(self, k: str) -> None:
+        if self.txns and k not in self.txns[-1]:
+            self.txns[-1][k] = self.data.get(k, _MISSING)
+```
+
+Reads and writes are O(1); rollback costs O(keys touched). Common follow-ups: `count(value)` in O(1) with a value-to-count map updated on every change, and commit semantics (here a nested commit merges into the parent, so an outer rollback still undoes it).
+
+## Interview answer
+
+"Ten billion 1 KB values is 10 TB, 30 TB at three replicas, but at a million ops a second throughput sets the size at about 44 nodes. Keys are placed with consistent hashing and vnodes, and each key lives on three nodes in different zones. Any node can coordinate; it sends to all three and waits for W = 2 on writes and R = 2 on reads, so reads overlap the latest write, and callers can tune W and R per request. We stay available in partitions, so replicas can diverge: last-write-wins by default, vector clocks for merge-able data. Gossip detects failures, hinted handoff covers short outages, read repair and Merkle trees fix long ones. Each node runs an LSM engine: commit log, memtable, SSTables with Bloom filters, and compaction."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Leaderless, quorum (Dynamo, Cassandra) | No failover; writes survive node loss | Conflicts to resolve; weaker guarantees | Availability first: carts, sessions, profiles |
+| Leader per shard with consensus (etcd, Spanner-like) | Linearizable reads and writes | Leader election pauses; cross-zone write latency | Metadata, locks, money |
+| Last-write-wins | Simple; no client logic | Drops concurrent updates; trusts clocks | Whole-value overwrites |
+| Vector clocks / CRDTs | No lost updates | Merge logic; metadata growth | Carts, counters, collaborative state |
+| LSM engine | High write throughput; compression | Read and space amplification; compaction I/O | Write-heavy |
+| B-tree engine | Predictable reads; in-place updates | Random writes | Read-heavy, update-in-place |
+
+## Failure modes
+
+- **Hot partition.** One key range's p99 climbs while the cluster average looks fine. Watch per-node and per-key load; split hot keys or cache them.
+- **Compaction debt.** Write bursts outpace compaction, SSTable count per read grows and read latency creeps up; disks fill. Throttle writes, provision disk at 50% fill and pick leveled compaction for read-heavy tables.
+- **Resurrected deletes.** Deleted keys reappear after a repair. A tombstone was purged before a replica that missed the delete was repaired. Keep the grace period longer than the repair interval and run repairs on schedule.
+- **Clock skew with LWW.** A node with a fast clock wins every conflict, and fresh updates vanish. Run NTP with alerting, or use logical versions.
+- **Gossip flapping.** A slow node is repeatedly marked down and up, triggering handoff storms. Use phi-accrual style detectors with suspicion thresholds, not single missed heartbeats.
+
+## Likely follow-ups
+
+**How does it scale 10×?** Add nodes; each new node takes vnodes from many peers, so about 1/N of data streams in, throttled. At 10M ops a second the client should route straight to replicas (token-aware) to skip a hop, and hot keys need client-side caching.
+
+**How would you give one table strong consistency?** Use W = N or R + W greater than N with sloppy quorum off for that table, or a per-key lightweight transaction (Paxos in Cassandra) for compare-and-set. If most of the data needs it, choose a leader-based store instead.
+
+**How do you add a node without downtime?** It joins the ring with its vnodes, streams the ranges it now owns from current replicas, and starts serving once caught up. Reads and writes continue against the old owners during the stream.
+
+**Why not just use Redis Cluster?** Redis keeps data in RAM, so 30 TB replicated is expensive. Its replication is asynchronous with failover, not quorum-based. It suits a cache or small hot dataset, not a 10 TB durable store.
+
+## What changes by level
+
+- **Mid-level:** consistent hashing, replication factor, the R + W greater than N rule, and why the CAP choice is AP for this product.
+- **Senior:** sizes the cluster and notices throughput dominates, explains conflicts with a concrete vector-clock trace, the failure-repair toolkit, and the LSM read and write paths with Bloom filters.
+- **Staff:** brings up operational risks (compaction debt, tombstones, repair scheduling, zone-aware placement), per-table consistency choices, and when a consensus-based store is the better product.
+
+## Common wrong answers
+
+- "R + W greater than N gives strong consistency." It gives overlap under normal operation, not linearizability; sloppy quorums and concurrent writes break it.
+- "Use `hash(key) % N`." Adding one node remaps most keys. Use consistent hashing with vnodes.
+- "Timestamps resolve conflicts." LWW loses concurrent updates and depends on clocks. Say when that is acceptable.
+- "Elect a leader for the whole cluster." That reintroduces the single point the leaderless design removes; leaders, if any, are per shard.
+
+## Takeaway
+
+A Dynamo-style store is consistent hashing for placement, N/R/W quorums for tunable consistency, versioning for conflicts, gossip plus handoff plus anti-entropy for failures, and an LSM engine per node. Size it, and let the numbers pick the node count.
+
+## Further reading
+
+- [Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)
+- [Apache Cassandra documentation: Dynamo](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html)
+- [Designing Data-Intensive Applications, chapters 3, 5 and 6](https://dataintensive.net/)

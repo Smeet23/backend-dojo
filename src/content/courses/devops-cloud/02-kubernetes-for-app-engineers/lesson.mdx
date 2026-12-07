@@ -1,0 +1,171 @@
+## "The platform team gave you a namespace"
+
+Your company runs everything on Kubernetes. The platform team hands you a namespace and says: "Ship the RAG API. Here's the Ingress controller, here's the secrets operator, the rest is yours." The interviewer wants to know whether you can write and read the manifests, explain how a request reaches your container, and debug a pod stuck in `CrashLoopBackOff`. Nobody expects you to run etcd.
+
+The control plane, the declarative model and the basic objects are covered in [DevOps for backend engineers](/courses/backend/devops). This lesson is the app engineer's working set, with the LLM-specific parts.
+
+## What it means
+
+Kubernetes keeps the cluster matching a desired state you declare in YAML. The objects an app engineer touches:
+
+- **Pod:** one or more containers sharing a network namespace and volumes. The unit that gets scheduled. Pods are disposable.
+- **Deployment:** declares "N replicas of this pod template". It manages a **ReplicaSet** per version and performs rolling updates and rollbacks.
+- **Service:** a stable virtual IP and DNS name in front of the ready pods that match a label selector. `ClusterIP` is internal. `LoadBalancer` provisions a cloud load balancer.
+- **Ingress** (or the newer **Gateway API**): L7 HTTP routing from outside the cluster to Services by host and path, with TLS.
+- **ConfigMap and Secret:** configuration injected as env vars or files. Secrets are only base64-encoded by default, so real secrets come from an external store (AWS Secrets Manager, Vault) through an operator.
+- **Requests and limits:** what the scheduler reserves for a container, and the cap it may use.
+- **Probes:** startup, readiness and liveness checks the kubelet runs against each container.
+- **HorizontalPodAutoscaler (HPA):** changes the replica count from a metric.
+
+## Example
+
+The RAG API from the previous lesson: three replicas, one Service, a probe for each purpose, and an HPA.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rag-api }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: rag-api } }
+  strategy:
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }
+  template:
+    metadata: { labels: { app: rag-api } }
+    spec:
+      terminationGracePeriodSeconds: 90      # let long streams finish
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: api
+          image: 1234.dkr.ecr.ap-south-1.amazonaws.com/rag-api:3f9c2ab
+          ports: [{ containerPort: 8000 }]
+          envFrom: [{ configMapRef: { name: rag-api-config } }]
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom: { secretKeyRef: { name: llm-keys, key: openai } }
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 1Gi }
+          startupProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 24           # up to 120 s to boot
+          readinessProbe:
+            httpGet: { path: /ready, port: 8000 }   # checks DB pool
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 } # process only
+            periodSeconds: 10
+          lifecycle:
+            preStop: { exec: { command: ["sleep", "10"] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: rag-api }
+spec:
+  selector: { app: rag-api }
+  ports: [{ port: 80, targetPort: 8000 }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: rag-api }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: rag-api }
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+```
+
+**The request path.** Client → DNS → cloud load balancer → Ingress controller (matches host and path) → Service `rag-api` → kube-proxy or the CNI picks one *ready* pod IP → container port 8000.
+
+## Interview answer
+
+"A Deployment owns ReplicaSets that own Pods, and a Service gives the ready pods a stable name. An Ingress or Gateway routes external HTTP to that Service. I set requests on every container because the scheduler places pods by requests, and a memory limit equal to the memory request, so the pod never uses more memory than the node reserved for it. Exceeding the memory limit gets the container OOMKilled, while exceeding CPU only throttles it. I use three probes with different jobs. Startup covers slow boots like model loading, readiness decides whether the pod gets traffic and checks local dependencies, and liveness only checks that the process isn't wedged, so a database blip doesn't restart everything. Rolling updates default to 25% surge and 25% unavailable, and the old ReplicaSet is kept for `kubectl rollout undo`. For an API calling a hosted LLM, CPU is a poor scaling signal because pods mostly wait on I/O, so I'd scale on in-flight requests through a custom metric or KEDA."
+
+## Under the hood
+
+**Requests, limits and what happens at each edge.**
+
+- The scheduler places a pod only on a node whose unreserved allocatable capacity covers its **requests**. Nothing fits → `Pending` with a `FailedScheduling` event.
+- **CPU over the limit:** the kernel throttles the container (CFS quota). Latency rises, nothing restarts. Many teams set a CPU request but no CPU limit for latency-sensitive APIs.
+- **Memory over the limit:** the kernel kills the process. Status `OOMKilled`, exit code 137, and a restart.
+- **QoS classes:** requests equal to limits for every resource → `Guaranteed`. Some requests set → `Burstable`. None → `BestEffort`, evicted first under node pressure.
+
+**Probes.** Defaults are `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3`. While a startup probe is configured and has not yet succeeded, liveness and readiness don't run. Failed readiness removes the pod from Service endpoints. Failed liveness restarts the container. A model server that needs 3 minutes to load weights needs a startup probe with `periodSeconds × failureThreshold` of at least 180 s, or liveness kills it in a loop.
+
+**Rolling update.** The Deployment creates a new ReplicaSet and scales it up while scaling the old one down, within `maxSurge` (default 25%) and `maxUnavailable` (default 25%). A new pod counts only once it is ready. `revisionHistoryLimit` defaults to 10 old ReplicaSets, and `progressDeadlineSeconds` defaults to 600, after which the rollout is marked failed. It is not rolled back automatically. `kubectl rollout undo deployment/rag-api` scales the previous ReplicaSet back up. Plain Deployments have no traffic-weighted canary. You use two Deployments behind one Service, or a tool like Argo Rollouts.
+
+**Graceful termination.** On delete, the pod is removed from endpoints and gets SIGTERM at about the same time. The `preStop` sleep covers the window where load balancers still route to it. Then the app drains, and SIGKILL arrives at `terminationGracePeriodSeconds` (default 30 s).
+
+**HPA algorithm.**
+
+```text
+desiredReplicas = ceil(currentReplicas × currentMetricValue / targetValue)
+```
+
+Changes within a 10% tolerance are ignored. Scale-down uses a 300 s stabilization window by default to avoid flapping. The kubelet only reports CPU and memory, so a custom metric such as in-flight requests or queue depth needs Prometheus plus an adapter, or KEDA, which builds the HPA for you.
+
+**GPU node pools (high level).** GPUs are exposed by a device plugin as an extended resource such as `nvidia.com/gpu`. You set it in `limits` (the request defaults to the same value) and only in whole units, so one pod owns the whole GPU unless the cluster uses MIG or time-slicing. GPU nodes are usually a separate node pool with a taint, so only pods with a matching toleration and node selector land there. That keeps ordinary CPU pods off the most expensive machines in the cluster. Details are in [Self-hosting LLMs on GPUs](/courses/devops-cloud/self-hosting-llms-on-gpus).
+
+## Numbers to know
+
+- **Rolling update defaults:** `maxSurge` 25%, `maxUnavailable` 25%, 10 revisions kept, 600 s progress deadline.
+- **Probe defaults:** period 10 s, timeout 1 s, failure threshold 3.
+- **Termination grace period:** 30 s default.
+- **HPA:** 10% tolerance, 300 s scale-down stabilization.
+- **Worked HPA:** 6 pods averaging 30 in-flight requests against a target of 20 → ceil(6 × 30 / 20) = 9 pods.
+- **OOMKilled:** exit code 137 (128 + SIGKILL 9).
+- **Startup budget for a model server:** `periodSeconds × failureThreshold` ≥ worst-case load time, for example 10 × 30 = 300 s.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| HPA on CPU | Built in, no extra components | Poor signal for I/O-bound LLM proxies and GPU servers | CPU-bound work such as embedding on CPU |
+| HPA on custom metric (in-flight, queue depth) | Tracks real load | Needs Prometheus adapter or KEDA | LLM APIs and model servers |
+| Memory limit equal to request | Predictable, no node-pressure eviction | Less bin-packing | Production APIs |
+| No CPU limit | No throttling spikes | One pod can starve neighbours above its request | Latency-sensitive services with sane requests |
+| Rolling update | Free, built in | Mixed versions during rollout, no traffic weights | Most deploys |
+| Argo Rollouts canary | Weighted traffic, metric-gated promotion | Another controller to run | Model or prompt changes judged statistically |
+
+## Failure modes
+
+- **CrashLoopBackOff.** The container keeps exiting and the restart delay grows. Run `kubectl logs <pod> --previous` to see the last crash. Usual causes: missing env var or secret, bad config, failing migrations at start-up, or liveness killing a slow boot.
+- **OOMKilled.** `kubectl describe pod` shows `Last State: Terminated, Reason: OOMKilled`. Common in LLM apps from loading a tokenizer or model per worker, or holding whole documents in memory during ingestion. Fix the leak or raise the request and limit together.
+- **Pending.** `kubectl describe pod` shows `FailedScheduling`: insufficient CPU, memory or `nvidia.com/gpu`, or no node tolerates the taint. Lower requests, add capacity, or fix selectors.
+- **ImagePullBackOff.** Wrong tag, or the node has no permission to pull from the registry. Check the event message and the node or pod IAM role.
+- **Restart storm when a dependency blips.** Liveness calls the database or the LLM provider, so an outage restarts every pod at once. Keep liveness process-local.
+- **502s during deploys.** No readiness probe, or no `preStop` delay, so traffic hits pods that aren't ready or are already shutting down.
+
+## Likely follow-ups
+
+**Liveness vs readiness for a model server that takes 3 minutes to load?**
+A startup probe with a budget above 3 minutes holds off the other probes until the model is loaded. Readiness then gates traffic on the server really answering, and liveness only catches a hung process. Without the startup probe, liveness fails during load and the pod restarts forever.
+
+**Deployment vs StatefulSet: where would you run Postgres?**
+A StatefulSet gives each pod a stable name and its own persistent volume, which a database needs. Deployments treat pods as interchangeable. Most app teams use a managed database (RDS) instead and keep only stateless services in the cluster.
+
+**How would you canary a new model version?**
+Run a second Deployment with the new version and route a small share of traffic to it, using replica ratios behind one Service, weighted Gateway routes, or Argo Rollouts. Promote on error rate, latency and eval scores, not just on "pods are ready". See [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates).
+
+**How do you keep CPU workloads off GPU nodes?**
+Taint the GPU node pool and add a matching toleration plus a node selector or affinity only to GPU workloads. Pods without the toleration can't schedule there.
+
+## Common wrong answers
+
+- **"Kubernetes Secrets are encrypted."** By default they are base64 in etcd. Encryption at rest must be enabled, and access controlled with RBAC. Production setups sync from an external secret manager.
+- **"Liveness should check the database."** That turns a database blip into a cluster-wide restart. Dependencies belong in readiness, if anywhere.
+- **"Limits are what the scheduler uses."** The scheduler uses requests. Limits only cap usage at run time.
+- **"`kubectl rollout undo` happens automatically when a rollout fails."** The Deployment only marks progress as failed after the deadline. Rollback is your pipeline's job or a progressive delivery tool's.
+
+## Takeaway
+
+Know the object chain (Deployment → ReplicaSet → Pod ← Service ← Ingress), set requests and a memory limit, give each probe a separate job, and scale LLM workloads on load metrics, not CPU.
+
+## Further reading
+
+- [Kubernetes docs: Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)
+- [Kubernetes docs: Liveness, readiness and startup probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)
+- [Kubernetes docs: Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)

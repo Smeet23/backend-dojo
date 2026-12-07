@@ -1,0 +1,202 @@
+## The prompt
+
+"Design an ad click aggregator. When a user clicks an ad, we redirect them to the advertiser's site. Advertisers then query click counts per ad over time, down to the minute. Also show the top 100 most-clicked ads in the last minute, hour and day."
+
+This is the standard "scaling writes" problem. It tests stream processing: partitioning a hot write path, event-time windows, late data, counting each click once, and finding heavy hitters. The same design answers "YouTube top-K videos", "trending hashtags" and "real-time leaderboard".
+
+## Requirements
+
+**Functional**
+
+- Record each click and redirect the user to the ad's landing page.
+- Advertisers query clicks per ad for any time range, at minute, hour or day granularity.
+- Return the top K ads (K up to 100) for the last 1 minute, 1 hour and 24 hours.
+
+**Non-functional**
+
+- 10M active ads. 10k clicks/s on average, 50k/s at peak.
+- Redirect latency under 50 ms. The click path must never wait on analytics.
+- Data freshness: counts visible within about 1 minute.
+- Query latency under 1 s for dashboards.
+- Counts used for billing must be exact after reconciliation. Duplicate clicks on the same impression count once.
+- Raw events kept for a year for audits and replays.
+
+## Estimates
+
+```text
+Clicks/day     10k/s × 86,400 s          ≈ 864M   (call it 1B)
+Peak ingest    50k/s × 200 B             = 10 MB/s  -> a modest Kafka cluster
+Raw storage    1B × 200 B                = 200 GB/day
+               × 365                     ≈ 73 TB/year in object storage
+
+Minute rollups only exist for ads clicked that minute:
+               ≤ 50k/s × 60 s            = 3M rows/minute worst case
+               real distinct ads/minute is far lower; roll minutes
+               into hours after 7 days to bound the table
+
+Top-K state    10M ads × (8 B id + 8 B count) ≈ 160 MB per window
+               -> fits in memory, split across partitions
+```
+
+The numbers say the write rate is fine for a stream processor. The hard parts are hot keys, correctness and windowing, not raw throughput.
+
+## Core entities and API
+
+- **Ad**: ad_id, advertiser_id, landing_url.
+- **Impression**: impression_id (signed), ad_id, user_id, shown_at. Issued when the ad is rendered.
+- **ClickEvent**: impression_id, ad_id, user_id, event_time, ip, user_agent.
+- **AdClicksByMinute**: (ad_id, minute) → count. The pre-aggregated table advertisers query.
+- **TopKSnapshot**: (window, computed_at) → ordered list of (ad_id, count).
+
+```http
+GET /r/{impression_id}
+-> 302 Found
+   Location: https://advertiser.example/landing?utm=...
+
+GET /v1/ads/ad_88/clicks?from=2026-12-01T00:00Z&to=2026-12-02T00:00Z&granularity=hour
+-> 200 OK  { "series": [ { "t": "2026-12-01T00:00Z", "clicks": 1204 }, ... ] }
+
+GET /v1/top-ads?window=1h&k=100
+-> 200 OK  { "computed_at": "...", "ads": [ { "ad_id": "ad_88", "clicks": 51230 }, ... ] }
+```
+
+The click goes through your server, not straight to the advertiser. Otherwise a blocked or failed client-side beacon loses the click.
+
+## High-level design
+
+```text
+browser ─► Click service ──302──► advertiser site
+                │ (async produce, acks=all)
+                ▼
+          Kafka "clicks"  (partitioned by ad_id)
+            │                      │
+            ▼                      ▼
+   Flink job                  S3 raw archive (hourly files)
+   • dedup impression_id           │
+   • 1-min tumbling windows        ▼
+   • local top-K per window   Nightly batch job (Spark)
+            │                 exact recount ─► corrects OLAP
+            ▼
+   OLAP store (ClickHouse / Pinot / Druid)
+   AdClicksByMinute + TopK snapshots
+            ▲
+   Query service ◄── advertiser dashboards
+```
+
+1. The click service validates the signed impression ID, produces the event to Kafka, and returns a 302. Producing is async so the redirect stays fast.
+2. Kafka partitions by ad_id, so all clicks for one ad reach one consumer in order (see [queues and streams](/courses/system-design-interviews/queues-streams-and-event-driven)).
+3. A Flink job deduplicates on impression_id, counts clicks per ad in 1-minute tumbling windows, and emits one row per ad per minute.
+4. Rows are upserted into an OLAP store keyed by (ad_id, minute). Hour and day queries sum minute rows or read rollups.
+5. The same job keeps a top-K heap per window and writes snapshots for the 1-minute, 1-hour and 24-hour views.
+6. A Kafka connector archives raw events to S3. A nightly batch job recomputes exact counts and fixes any drift.
+
+This is a lambda-style design: a fast stream path plus a slow exact batch path. A kappa design drops the batch job and replays Kafka instead.
+
+## Deep dives
+
+### Hot ads and partitioning
+
+Partitioning by ad_id keeps each ad's count on one consumer. A viral ad during a cricket final can push one partition past what one consumer handles.
+
+- **Salted keys for hot ads.** Send clicks for a known-hot ad to `ad_88#0` through `ad_88#9`. Each sub-key counts separately, and a second stage sums the ten partials.
+- **Pre-aggregate on the click service.** Count in memory for one second and send `(ad_id, +37)` instead of 37 events. This cuts Kafka volume but loses per-click dedup, so do it after dedup or only for unique impressions.
+
+Choice: salt only ads flagged hot, so the common path stays one stage. The general method is in [sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).
+
+### Windows, event time and late data
+
+Count by **event time** (when the click happened), not processing time (when Flink saw it). Mobile clients and retries deliver events seconds or minutes late.
+
+- **Tumbling window:** fixed, non-overlapping 1-minute buckets. Used for the stored per-minute counts.
+- **Sliding (hopping) window:** "last 60 minutes, updated every minute". Build it from 60 minute buckets instead of keeping 60 overlapping windows.
+- **Watermark:** Flink's estimate that no older events remain, for example max event time seen minus 30 s. A window fires when the watermark passes its end.
+- **Allowed lateness:** events after the watermark but within, say, 5 minutes update the window and re-emit a corrected row. The upsert key makes the correction overwrite the old count.
+- Events later than that go to a side output. The nightly batch job counts them.
+
+### Counting each click exactly once
+
+Three places can double-count, and each gets its own fix.
+
+1. **User double-clicks or bots replay.** Dedup on the signed impression_id in Flink keyed state with a TTL of a few hours. Unsigned or unknown impression IDs are rejected.
+2. **Processor crash and restart.** Flink checkpoints its state and Kafka offsets together, so after a restart it replays from the checkpoint with matching state.
+3. **Sink writes repeated after a replay.** Make writes idempotent: upsert by (ad_id, minute), which sets the count rather than adding to it. Or use Flink's transactional Kafka sink.
+
+The batch job is the billing source of truth. It recounts raw events from S3 and corrects the OLAP rows, so a stream bug cannot overcharge advertisers for long.
+
+### Top-K: exact heap or sketch
+
+**Exact, when the stream is partitioned by key.** Each partition sees every click for its ads, so its counts are complete. Each keeps a min-heap of size K. A final merge of all partitions' top K gives the true global top K. With 10M ads the count map fits in memory.
+
+**Approximate, when keys are unbounded or not partitioned.** Hashtags or search terms can have billions of keys. A **count-min sketch** keeps a d × w grid of counters. Each item increments one counter per row, and its estimate is the minimum across rows.
+
+```text
+width  w = ⌈e / ε⌉        depth d = ⌈ln(1/δ)⌉
+estimate ≤ true count + ε × N, with probability 1 − δ   (N = total events)
+
+ε = 0.001, δ = 0.01  ->  w = 2,719, d = 5
+13,595 counters × 4 B ≈ 54 KB, whatever the number of keys
+```
+
+Pair the sketch with a size-K heap of candidates. Sketches only overestimate and cannot be windowed directly. Keep one sketch per minute and merge them by adding counters.
+
+Choice for ads: exact counting, because ad IDs are bounded and billing needs exactness. Use a sketch when the key space is open-ended.
+
+## Interview answer
+
+"Clicks go through a redirect service that validates a signed impression ID, writes the event to Kafka asynchronously and returns a 302. Kafka is partitioned by ad_id. A Flink job dedups on impression ID, counts clicks per ad in 1-minute event-time windows with watermarks and allowed lateness, and upserts into an OLAP store keyed by ad and minute. Hot ads are salted across sub-keys and summed in a second stage. Each partition keeps a top-K heap, and a merge gives the global top 100. Raw events land in S3, and a nightly batch recount corrects the stream for billing. If keys were unbounded, I would switch top-K to a count-min sketch plus a heap."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Query raw events at read time | Simple writes, any query | Scans billions of rows; slow dashboards | Low volume or ad-hoc analysis |
+| Stream pre-aggregation (Flink) | Fresh, cheap reads | Windowing and state to operate | Known query shapes, high volume |
+| Lambda (stream + batch recount) | Exact billing, fast views | Two code paths to keep consistent | Money depends on counts |
+| Kappa (stream only, replay Kafka) | One code path | Needs long Kafka retention for replays | Counts not used for billing |
+| Exact per-key heap | Correct top K | Memory grows with key count | Bounded keys like ads or videos |
+| Count-min sketch + heap | Fixed tiny memory | Overestimates; tuning ε and δ | Unbounded keys like hashtags |
+
+## Failure modes
+
+- **Hot partition lag.** Symptom: consumer lag on one partition while others are idle. Fix: salt the hot key and add a second-stage sum.
+- **Watermark stuck.** Symptom: windows stop firing because one idle partition holds the watermark back. Fix: mark idle sources so they are excluded from the watermark.
+- **Double counts after a restart.** Symptom: minute counts jump after a deploy. Fix: upsert sinks and checkpoint-aligned commits; check against the batch recount.
+- **Click service blocks on Kafka.** Symptom: redirect p99 spikes during a broker failover. Fix: async produce with a local buffer, and a fallback that still redirects.
+- **Click fraud.** Symptom: one IP or device clicks thousands of times. Fix: signed impressions, dedup, and a fraud filter in the stream.
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+At 500k clicks/s you add Kafka partitions and Flink parallelism, both linear. Hot-key salting becomes the default for the top ads. The OLAP store grows, so you roll minute rows into hours after a few days.
+
+**Why not increment a counter in Redis per click?**
+It works at small scale, but every click becomes a network write. A crash between increment and acknowledgement double-counts, and you lose the raw events needed for audits. Streams batch the work and keep a replayable log.
+
+**How do you handle a click that arrives 2 hours late?**
+It is past allowed lateness, so the stream drops it to a side output. The nightly batch job counts it and corrects that minute. Dashboards show near-real-time numbers, and invoices use the reconciled ones.
+
+**How would you show "top K in the last 24 hours" cheaply?**
+Keep per-minute counts, or per-minute sketches, and maintain a rolling sum. Add the newest minute and subtract the one that left the window. Never re-scan 24 hours of events.
+
+## What changes by level
+
+- **Mid-level:** Kafka plus a stream job writing per-minute counts, and a heap for top K.
+- **Senior:** event time with watermarks and lateness, idempotent sinks, hot-key salting and a reconciliation path for billing.
+- **Staff:** lambda versus kappa cost, retention economics, fraud filtering and how corrections reach invoices.
+
+## Common wrong answers
+
+- "Write every click straight to Postgres and run GROUP BY." It fails at 50k writes per second and makes dashboards scan raw rows. Correct: pre-aggregate in a stream.
+- "Use processing time for windows." Late events land in the wrong minute. Correct: event time with watermarks.
+- "Kafka exactly-once means billing is exact." It covers Kafka-to-Kafka processing, not duplicate clicks or external sinks. Correct: impression dedup, idempotent upserts and a batch recount.
+- "Count-min sketch gives exact counts." It only bounds the overestimate. Correct: use it when approximate is acceptable.
+
+## Takeaway
+
+Ad-click aggregation is pre-aggregating a hot write stream by key and time. Partition by ad, count in event-time windows, make every write idempotent, and keep a batch recount for anything that costs money.
+
+## Further reading
+
+- [Hello Interview: Ad Click Aggregator](https://www.hellointerview.com/learn/system-design/problem-breakdowns/ad-click-aggregator)
+- [Apache Flink: Timely stream processing (event time and watermarks)](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/)
+- [Cormode and Muthukrishnan: An improved data stream summary, the count-min sketch (LATIN 2004)](https://dsf.berkeley.edu/cs286/papers/countmin-latin2004.pdf)

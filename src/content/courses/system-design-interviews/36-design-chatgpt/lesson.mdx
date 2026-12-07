@@ -1,0 +1,265 @@
+## The prompt
+
+"Design ChatGPT. Users send a message and watch the answer stream in. They can come back later and continue any past conversation. Assume we run our own models on our own GPUs."
+
+This is the serving-infrastructure flavour of GenAI design. Hello Interview's breakdown treats the model as a black box and puts the weight on the system around it. The interviewer tests whether you can:
+
+- stream tokens and keep streams alive across reconnects and deploys,
+- route and schedule work across scarce GPUs,
+- stop heavy users from starving everyone else,
+- control the cost of long conversations,
+- reclaim GPUs when users cancel,
+- and still say how you would know a new model is safe and better.
+
+Run it on the [GenAI design framework](/courses/system-design-interviews/genai-design-framework).
+
+## Requirements
+
+**Functional (in scope)**
+
+1. Users send a prompt and receive a streamed response.
+2. Users list, open and continue past conversations with their context.
+3. Users can stop a response mid-stream.
+
+**Out of scope:** branching, file uploads, tools and web search, sharing. Say these out loud so the interviewer can pull one back in.
+
+**Non-functional**
+
+- **Scale:** 200M daily active users, about 20,000 prompts per second at peak, about 120,000 concurrent streams.
+- **Latency:** p95 time to first token (TTFT) under 1 s for paid users and under 2 s for free users. Inter-token latency under 50 ms, which is faster than people read.
+- **Availability:** 99.9% for sending messages. Conversation history is durable; losing a finished message is not acceptable.
+- **Cost:** GPUs are the scarce, expensive resource. Utilisation and fairness matter more than squeezing out milliseconds.
+- **Safety:** input and output moderation on every message; no cross-user data leaks.
+
+## Estimates
+
+```text
+Traffic
+  200M DAU × 5 prompts/day      = 1B prompts/day
+  average                       = 1B ÷ 86,400 ≈ 11,600 prompts/s
+  peak (≈ 2× average)           ≈ 20,000–23,000 prompts/s → plan for 20,000
+
+Tokens per prompt (assumptions)
+  input  = system prompt + history + new message ≈ 2,000 tokens
+  output ≈ 500 tokens at ~80 tokens/s per stream ≈ 6 s per stream
+  concurrent streams            = 20,000/s × 6 s = 120,000
+
+Throughput at peak
+  output tokens/s = 20,000 × 500   = 10M tokens/s  (decode)
+  input tokens/s  = 20,000 × 2,000 = 40M tokens/s  (prefill, cut by prefix caching)
+
+GPUs (self-hosted 70B-class model)
+  benchmark: assume 2,500 output tokens/s per GPU at our latency SLO
+  GPUs = 10M ÷ 2,500 = 4,000, × 1.3 headroom ≈ 5,200 GPUs (650 nodes of 8)
+
+KV-cache memory check (Llama-3-70B shape, fp16 KV ≈ 320 KiB per token)
+  per stream: 2,500 tokens × 320 KiB ≈ 0.8 GB
+  per node:   120,000 streams ÷ 500 nodes (no headroom) = 240 streams
+              240 × 0.8 GB ≈ 192 GB  vs  640 GB HBM − 140 GB weights ≈ 500 GB
+              → fits; throughput, not memory, is the binding limit here
+
+Cost
+  self-host: 5,200 GPUs × $2.50/h (illustrative) × 24 h ≈ $312,000/day
+             ÷ 1B prompts ≈ $0.0003 per prompt (if provisioned for peak all day)
+  managed API at $3/M in, $15/M out (illustrative):
+             2,000 × $3/M + 500 × $15/M = $0.006 + $0.0075 = $0.0135 per prompt
+             × 1B = $13.5M/day → at this volume, self-hosting is the right call
+
+Storage
+  per turn ≈ 600 new tokens ≈ 2.5 KB of text
+  1B × 2.5 KB ≈ 2.5 TB/day ≈ 0.9 PB/year before compression
+```
+
+The GPU throughput per device is the number you must benchmark for your model, hardware and SLO. Say so: it can vary several-fold with model size, quantisation and batch size. The memory formula is in [the KV cache lesson](/courses/llm-fundamentals/kv-cache).
+
+## Core entities and API
+
+- **User:** id, tier (free, plus, enterprise), token quota.
+- **Conversation:** id, user id, title, created and updated time.
+- **Message:** id, conversation id, role, content, status (`streaming`, `complete`, `incomplete`, `cancelled`), model, input and output tokens.
+- **Generation:** message id, assigned GPU worker, sequence number of the last event, deadline.
+- **Stream buffer:** numbered events for one generation, kept for minutes with a TTL.
+
+```http
+POST /v1/conversations
+→ 201 {"id": "c_42"}
+
+POST /v1/conversations/c_42/messages
+Accept: text/event-stream
+Idempotency-Key: 7f1c...
+{"content": "Explain consistent hashing"}
+→ 200 text/event-stream
+id: 1
+event: delta
+data: {"message_id": "m_9", "text": "Consistent "}
+...
+event: done
+data: {"finish_reason": "stop", "usage": {"input_tokens": 1840, "output_tokens": 512}}
+```
+
+```http
+GET /v1/conversations/c_42/messages/m_9/stream
+Last-Event-ID: 42
+→ 200 text/event-stream   (replays events after 42, then tails live ones)
+
+POST /v1/conversations/c_42/messages/m_9/cancel
+→ 202
+
+GET /v1/conversations?cursor=...&limit=20
+GET /v1/conversations/c_42/messages?before=m_9&limit=50
+```
+
+The user id comes from the auth token, never the body. The idempotency key stops a retried POST from starting a second generation.
+
+## High-level design
+
+```text
+client ─SSE─► edge / API gateway (auth, per-user rate limit, tier)
+                 │
+                 ▼
+           chat service ──► conversation store (Postgres or Cassandra, by conversation id)
+                 │ 1. save user message, create assistant message (streaming)
+                 │ 2. build prompt: system + history (context manager)
+                 ▼
+          input moderation ──► scheduler / router ──► per-tier priority queues
+                                        │
+                                        ▼
+                           inference workers (vLLM-style engines on GPU nodes)
+                                        │ tokens
+                                        ▼
+                           stream buffer (Redis Streams, keyed by message id)
+                                        │
+           SSE handler ◄────────────────┘   output moderation on the stream
+                 │
+                 ▼
+         on done: final message → conversation store; usage → billing and quotas
+```
+
+1. The client POSTs the message over HTTPS. The gateway authenticates, applies per-user token buckets and tags the request with its tier.
+2. The chat service writes the user message and an empty assistant message with status `streaming`.
+3. The context manager assembles the prompt: system prompt, a summary of old turns and the recent turns, within a token budget.
+4. Input moderation runs. Flagged prompts get a refusal without touching a GPU.
+5. The scheduler places the generation in a priority queue and routes it to a GPU worker, preferring one that already holds this conversation's prefix in its KV cache.
+6. The worker streams tokens into a Redis Stream for that message, each with a sequence number.
+7. The SSE handler tails that buffer and writes events to the client. Generation no longer depends on the client's TCP connection.
+8. On completion, the final text and token usage go to the conversation store and billing. The buffer expires after a TTL.
+
+## Deep dives
+
+### Streaming that survives reconnects, deploys and Stop
+
+**Options.** (a) Proxy the GPU stream straight through the HTTP connection. (b) Decouple: the worker writes numbered events to a buffer and the SSE handler reads from it.
+
+**Choice: decouple.** With direct proxying, a phone switching networks or a rolling deploy of the chat service kills the answer. With a buffer, the client reconnects with `Last-Event-ID` and the handler replays from there. Any chat-service pod can serve the reconnect, so no sticky sessions are needed. A 500-token answer is a few KB of events, so 120,000 live buffers fit in a modest Redis cluster, partitioned by message id.
+
+**Cancellation.** Stop sends `POST .../cancel`. The chat service publishes a cancel to the worker, which aborts the request. The engine frees that sequence's KV blocks, so the GPU slot goes to the next request within one step. Mark the message `cancelled` and keep the partial text as history. Also treat "no reader for N seconds and the user is free tier" as an implicit cancel, so abandoned tabs stop burning GPU time.
+
+**Deploys.** Drain GPU workers: stop admitting new requests, let in-flight generations finish, then restart. Model loads take minutes, so roll node by node with readiness probes. Details on SSE, heartbeats and proxy buffering are in [streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses).
+
+### GPU routing and scheduling
+
+**Options for routing.**
+
+| Policy | Wins | Costs |
+| --- | --- | --- |
+| Round robin | Simple | Ignores load and cache; long prompts pile up |
+| Least outstanding tokens | Balances real work | Needs live load reports |
+| Prefix-cache-aware (conversation affinity) | Skips prefill for history already in KV cache, cuts TTFT | Hot spots; must fall back when a node is busy |
+
+**Choice:** route by conversation affinity first, with a load ceiling. If the preferred worker's queue or KV usage is above a threshold, send it to the least-loaded worker and accept a full prefill. Turn 10 of a conversation shares its whole history with turn 9, so cache hits save most of the 40M input tokens/s of prefill.
+
+**Inside a worker:** continuous batching. The engine adds and removes sequences at every decode step instead of waiting for a batch to finish. PagedAttention stores KV cache in blocks, so memory waste stays low and batches stay large. See [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency).
+
+**Autoscaling:** scale on queue depth and TTFT, not GPU utilisation. Utilisation looks high whenever KV memory is preallocated, so it is a poor signal. New nodes take minutes to load weights, so keep warm headroom (the 1.3× above) and shed load before the queue explodes.
+
+### Fairness and tiers
+
+A few heavy users can fill every GPU slot with long generations. Three layers stop that:
+
+1. **Per-user token buckets at the gateway**, counted in tokens, not requests. One 30,000-token prompt costs as much prefill as 15 normal ones. See [rate limiting](/courses/system-design-interviews/rate-limiting).
+2. **Priority queues per tier with weighted fair queuing.** Paid tiers get a larger share, but free traffic always gets some, so it never starves.
+3. **Preemption.** Under KV-memory pressure, the engine pauses the lowest-priority sequences and swaps or recomputes them later.
+
+At saturation, degrade in a fixed order: route free users to a smaller model, cap max output tokens, then show "at capacity, try again" for free tier. Paid users keep their SLO.
+
+### Context cost, evaluation and guardrails
+
+**Context cost.** Each turn resends the whole history, so cost grows with the square of conversation length.
+
+```text
+input at turn t ≈ S + d × (t − 1)       S = system prompt, d = tokens added per turn
+total over T turns = S × T + d × T(T − 1)/2
+S = 1,000, d = 600, T = 20 → 20,000 + 600 × 190 = 134,000 input tokens
+```
+
+Fixes, in order: prefix caching (history already in KV cache costs little prefill), a token budget per request, then a rolling summary of old turns plus the last N turns verbatim. Summarise asynchronously after a turn ends, so it never adds to TTFT.
+
+**Evaluation plan.** The model is a black box, but shipping a new model or system prompt is the riskiest change you make.
+
+- **Offline gates:** a golden set of real, anonymised prompts across categories (coding, writing, maths, refusals), scored by validated LLM judges with pairwise comparison against the current model. A separate safety set checks harmful requests are refused and benign ones are not.
+- **Serving checks:** TTFT, inter-token latency and throughput on the new model at the target batch size, before it takes traffic.
+- **Online:** canary 1–5% of traffic, then A/B. Watch thumbs-down rate, regenerate rate, stop rate and moderation flags. Roll back on regression. See [evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production).
+
+**Guardrails.** Input moderation classifies the prompt before a GPU is used. Output moderation runs on the stream in windows of a few sentences, so it adds no TTFT; if a window is flagged, the stream stops and the message is replaced with a refusal. Never put one user's data in another's prompt: the prefix cache is safe only because it is keyed on exact token prefixes, and shared prefixes across users should be limited to the system prompt. Abuse limits sit in the token buckets. See [input and output guardrails](/courses/agents-mcp/input-and-output-guardrails).
+
+## Interview answer
+
+"At 200M DAU, peak is about 20,000 prompts a second and 120,000 concurrent streams. That's about 10M output tokens a second, or roughly 5,000 GPUs at a benchmarked 2,500 tokens a second each with headroom, so GPUs drive the design. The client POSTs a message and reads SSE. I decouple generation from the connection: workers write numbered events to a Redis Stream per message, so clients resume with Last-Event-ID and deploys don't kill answers. Cancel aborts the request and frees its KV blocks. The router prefers the worker holding the conversation's prefix cache, with a load ceiling, and workers use continuous batching. Fairness comes from token-based buckets per user, weighted priority queues per tier and preemption. Long chats get a token budget and rolling summaries. New models ship behind golden-set and safety evals, then a canary, and moderation runs on input and on the stream."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| SSE with buffered, resumable stream | Survives reconnects and deploys; stateless handlers | Redis tier; generation runs if nobody watches | Default for chat at scale |
+| Direct streaming proxy | Simplest, no buffer | Answer lost on any disconnect | Prototype or internal tool |
+| Prefix-affinity routing | Lower TTFT and prefill cost | Hot spots; needs fallback | Multi-turn chat, long system prompts |
+| Least-loaded routing | Even load | Full prefill every turn | Single-turn traffic |
+| Self-hosted GPUs | About 40× cheaper per prompt at this volume (estimate) | GPU ops, capacity planning, model loads | Very high steady volume |
+| Managed API | No GPUs, newest models | Cost and rate limits at scale | Early stage or bursty load |
+| Rolling summary of history | Bounded cost per turn | Loses detail from early turns | Long conversations |
+
+## Failure modes
+
+- **GPU queue blow-up at peak.** TTFT climbs from 1 s to 20 s while utilisation looks normal. Autoscaling keyed on utilisation never fires. Fix: scale on queue depth and TTFT, keep warm headroom, and degrade free tier first.
+- **Hot worker from affinity routing.** One node holds many active long conversations and its p99 spikes. Fix: a load ceiling on affinity, then fall back to least-loaded.
+- **Abandoned streams burning GPUs.** Output tokens keep growing after users leave. Fix: cancel on Stop and on reader timeouts for free tier; track tokens generated with no reader.
+- **Lost partial answers.** A worker crashes mid-answer and the message stays `streaming` forever. Fix: a generation deadline and a sweeper that marks it `incomplete`; the client offers "regenerate".
+- **Duplicate generations.** The client re-POSTs after a network drop. Fix: idempotency keys on POST; reconnect through the GET stream endpoint.
+- **Model rollout regression.** A new model is faster but refuses more. Fix: safety and over-refusal sets in the gate, then canary with refusal-rate alerts.
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+Stateless services, Redis and the conversation store all shard by user or conversation id and scale out. The binding constraint is GPUs: 10× traffic is about 50,000 GPUs at the same efficiency. The levers are a smaller or quantised model for easy prompts, speculative decoding, better prefix-cache hit rates, output caps for free tier and buying capacity in more regions.
+
+**Why SSE and not WebSockets?**
+Tokens flow one way, and the next user message is a normal POST. SSE keeps HTTP auth, rate limiting and load balancing unchanged. WebSockets only earn their complexity for voice with barge-in.
+
+**How do you bill and enforce quotas?**
+Count tokens at the worker from the engine's usage, not estimates. Publish usage events to a stream; a consumer updates quota counters and the billing ledger. Gateway buckets read the counters, so a user over quota is stopped before a GPU is used.
+
+**What if a GPU node dies mid-stream?**
+The generation's events stop and its deadline expires. For short answers, the router restarts the generation on another node and the client gets a reset event. For long ones, mark it `incomplete` and offer to continue from the partial text, which becomes context for the retry.
+
+## What changes by level
+
+- **Mid-level:** streams with SSE, stores conversations, adds a queue in front of GPUs and a rate limiter, and estimates QPS and storage.
+- **Senior:** does the token and GPU math, decouples streams for resume, explains continuous batching and prefix-affinity routing, and designs tier fairness and cancellation.
+- **Staff:** brings up the eval and safety gate for model rollouts, the self-host vs API cost crossover, capacity planning across regions and the degradation policy as a product decision.
+
+## Common wrong answers
+
+- **"Autoscale on GPU utilisation."** Preallocated KV memory makes utilisation a poor signal. Scale on queue depth and TTFT.
+- **"Rate-limit by requests per minute."** One huge prompt costs as much as many small ones. Limit tokens.
+- **"Send the entire history every turn, models have big context windows."** Cost grows with the square of conversation length, and TTFT rises with it. Budget and summarise.
+- **"The stream is just a long HTTP response."** Without a buffer and sequence numbers, every reconnect or deploy loses the answer.
+
+## Takeaway
+
+ChatGPT is a GPU scheduling problem with a chat UI. Do the token and GPU math first, decouple generation from the connection, schedule fairly in tokens, budget context, and gate every model change with evals and moderation.
+
+## Further reading
+
+- [Kwon et al., 2023: Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180)
+- [Hello Interview: Design ChatGPT](https://www.hellointerview.com/learn/system-design/problem-breakdowns/chatgpt)
+- [vLLM docs: Automatic prefix caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html)

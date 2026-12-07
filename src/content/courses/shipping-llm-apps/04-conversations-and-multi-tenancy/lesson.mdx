@@ -1,0 +1,201 @@
+Every chat product needs a conversation store, and every B2B AI product serves many customers from one system. Interviewers probe both with the same question: "How do you store chat history, and how do you make sure tenant A never sees tenant B's data or burns their budget?"
+
+## The support ticket nobody wants
+
+Your B2B assistant serves 300 companies from one Postgres database. A customer reports that a conversation title from another company appeared in their sidebar. The cause was one list query missing `WHERE tenant_id = ...`. The same week, one tenant's bulk script used 70% of your provider's token limit for an afternoon, and every other customer got 429s.
+
+## What it means
+
+A **conversation store** keeps the messages of each chat so you can show history, rebuild the prompt for the next turn, and audit what the model said. The usual design is two tables: `conversations` and an **append-only** `messages` table, with token counts stored on each message.
+
+**Multi-tenancy** means many customers (tenants) share one deployment. The two guarantees you owe them are:
+
+- **Isolation:** a tenant can only read and write its own data. In shared Postgres tables this is a `tenant_id` column on every row plus **row-level security (RLS)**, so the database enforces the filter even when application code forgets.
+- **Fairness:** one tenant can't exhaust shared capacity. This means **per-tenant rate limits and token quotas**, enforced before you call the provider.
+
+## Example
+
+The schema:
+
+```sql
+CREATE TABLE conversations (
+  id          uuid PRIMARY KEY,
+  tenant_id   uuid NOT NULL,
+  user_id     uuid NOT NULL,
+  title       text,
+  last_seq    integer NOT NULL DEFAULT 0,          -- next message takes last_seq + 1
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE messages (
+  id                  uuid PRIMARY KEY,
+  tenant_id           uuid NOT NULL,
+  conversation_id     uuid NOT NULL REFERENCES conversations(id),
+  seq                 integer NOT NULL,            -- order within the conversation
+  parent_id           uuid REFERENCES messages(id), -- set on edits and regenerations
+  role                text NOT NULL CHECK (role IN ('system','user','assistant','tool')),
+  content             jsonb NOT NULL,              -- text, tool calls, citations
+  status              text NOT NULL DEFAULT 'complete',  -- streaming | complete | incomplete | failed
+  model               text,
+  prompt_version      text,
+  input_tokens        integer,
+  output_tokens       integer,
+  cached_input_tokens integer,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (conversation_id, seq)
+);
+
+CREATE INDEX conversations_by_user ON conversations (tenant_id, user_id, updated_at DESC);
+```
+
+The `UNIQUE (conversation_id, seq)` constraint also serves as the index for loading history in order.
+
+Row-level security on both tables:
+
+```sql
+ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE messages FORCE ROW LEVEL SECURITY;   -- applies to the table owner too
+
+CREATE POLICY tenant_isolation ON messages
+  USING      (tenant_id = current_setting('app.tenant_id')::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
+-- same for conversations
+```
+
+Every request sets the tenant inside its transaction, taken from the verified auth token, never from the request body:
+
+```python
+async with pool.acquire() as conn, conn.transaction():
+    await conn.execute("SELECT set_config('app.tenant_id', $1, true)", str(auth.tenant_id))
+    rows = await conn.fetch(
+        "SELECT id, role, content, seq FROM messages "
+        "WHERE conversation_id = $1 AND seq < $2 ORDER BY seq DESC LIMIT $3",
+        conversation_id, before_seq, limit + 1,
+    )
+```
+
+A forgotten `WHERE tenant_id` now returns nothing from other tenants instead of leaking.
+
+Paging history with a cursor:
+
+```http
+GET /v1/conversations/c_42/messages?limit=50&before=eyJzZXEiOjIwMX0 HTTP/1.1
+
+HTTP/1.1 200 OK
+{"data": [ {"id": "m_200", "seq": 200, "role": "assistant", ...}, ... ],
+ "next_cursor": "eyJzZXEiOjE1MX0", "has_more": true}
+```
+
+The cursor is an opaque encoding of `seq = 201`. Fetching `limit + 1` rows tells you whether `has_more` is true without a count query.
+
+## Interview answer
+
+"I store chats in two tables: conversations, and an append-only messages table ordered by a per-conversation sequence number. Each message keeps role, content as JSON for tool calls and citations, a status for streaming or incomplete replies, the model and prompt version, and the provider-reported token counts. I never rewrite old messages. An edit creates a new message, so history stays auditable and the token numbers stay true. History is cursor-paginated on the sequence number. For tenancy I use shared tables with tenant_id on every row and Postgres row-level security, with the tenant set per transaction from the auth token, so a missing filter fails closed. Fairness is a per-tenant token bucket for rate and a token ledger for daily or monthly quotas, checked before every provider call."
+
+## Under the hood
+
+**Why append-only.** Messages are a log. Appending is cheap and safe under concurrency. You can replay exactly what the model saw, which matters for debugging and evals. Edits and regenerations become new rows that point at the message they replace (`parent_id`), which also gives you branching conversations. The one controlled update is finishing a streaming reply: the row goes from `streaming` to `complete` or `incomplete` once.
+
+**Token counts on every message.** Store the provider's reported usage, not your own estimate. It is what you're billed for, and different models tokenize differently. These counts drive three things:
+
+- **Context assembly.** Walk back from the newest message, summing tokens until the history budget is spent. Older turns get replaced by a stored summary message. See [Context windows](/courses/llm-fundamentals/context-windows).
+- **Cost per tenant and per feature.** A `SUM` per tenant per day, without reprocessing text.
+- **Quotas.** The usage ledger is your quota source of truth.
+
+**Cursor vs offset pagination.** `OFFSET 1000` still scans and discards 1,000 rows, and new messages shift every page, so users see duplicates or gaps. A keyset cursor (`seq < 201 ORDER BY seq DESC`) uses the index, costs the same on page 1 and page 100, and stays stable while new messages arrive. Make the cursor opaque (base64 JSON) so you can change it later.
+
+**How RLS works.** With RLS enabled, Postgres adds the policy's `USING` expression to every query on the table, and checks `WITH CHECK` on inserts and updates. The details that trip people up:
+
+- **Superusers and roles with `BYPASSRLS` ignore policies.** The table owner does too, unless you `FORCE ROW LEVEL SECURITY`. Your app must connect as a plain role.
+- **Connection pools reuse sessions.** Set the tenant with `set_config(..., true)` or `SET LOCAL`, which lasts for the current transaction only. A session-level `SET` can leak one request's tenant into the next request on that connection, especially with PgBouncer in transaction mode.
+- **Fail closed.** `current_setting('app.tenant_id')` raises an error if the setting was never defined, so a code path that forgot to set it fails instead of seeing everything.
+- **Indexes.** Policies add a `tenant_id` predicate. Lead composite indexes with `tenant_id` so the planner can use them.
+
+**Isolation models.**
+
+| Model | Isolation | Cost and ops | Fits |
+| --- | --- | --- | --- |
+| Shared tables + `tenant_id` + RLS | Logical, enforced by the database | Cheapest, one schema to migrate | Many small and mid-size tenants |
+| Schema per tenant | Stronger, per-tenant backup and restore | Migrations run N times, catalog bloat past thousands | Tens to hundreds of tenants |
+| Database per tenant | Strongest, separate encryption keys and regions | Most expensive, fleet management | Regulated or very large customers |
+
+Many products mix them: pooled tenants by default, and a dedicated database for the enterprise customer who demands it.
+
+**Tenant scope beyond Postgres.** Every store needs the tenant key. Vector search must filter by `tenant_id` (see [Permission-aware retrieval](/courses/rag-fundamentals/permission-aware-retrieval)). Cache keys, especially semantic caches, must include the tenant, or one customer's answer gets served to another. Object storage paths, logs and traces should carry it too.
+
+**Per-tenant quotas.** Two different limits:
+
+```text
+rate:   token bucket per tenant in Redis, e.g. 60 requests/min and 200k tokens/min
+budget: usage ledger per tenant, e.g. 50M tokens/month on their plan
+
+per request:
+  1. estimate tokens = prompt tokens + max_tokens
+  2. reserve from the rate bucket and check remaining budget  → 429 if not
+  3. call the provider
+  4. record actual usage from the response; release the unused reservation
+```
+
+Return 429 with a `Retry-After` for rate limits. For an exhausted plan budget, return an error with a distinct problem `type` so clients can show "upgrade or wait until the 1st", not "try again". Keep a global limit under the provider's TPM as well, so the sum of tenant limits can't exceed what you can buy.
+
+## Numbers to know
+
+- **History fit:** history budget ÷ tokens per turn. A 6,000-token history budget at 400 tokens per turn holds the last 15 turns. The rest becomes a summary.
+- **Message storage:** 5 million messages a day at about 2 KB each (content, metadata, indexes) is about 10 GB a day, or about 300 GB a month. Plan partitioning or archiving for old conversations.
+- **Page size:** 20–50 messages per history page. Always cap `limit` on the server.
+- **Overfetch by one:** `LIMIT n + 1` gives `has_more` without a `COUNT(*)`.
+- **Quota headroom:** keep the sum of tenants' guaranteed rates under about 80% of your provider TPM, and let tenants burst into the rest.
+- **Schema-per-tenant ceiling:** past a few thousand schemas, migrations and catalog size become a real operational cost.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Append-only messages | Auditable, safe under concurrency, true token history | More rows; edits need branching | Default for chat |
+| Mutable message rows | Simple edits | Lost history, broken evals and billing | Rarely; drafts only |
+| JSON blob per conversation | One read per chat | Rewrite on every turn, write contention, hard to paginate | Prototypes |
+| RLS in Postgres | Database enforces isolation even if code forgets | Session setup on every transaction, harder query debugging | Shared-table multi-tenancy |
+| App-level `WHERE tenant_id` only | No database features needed | One missed filter leaks data | Never alone; combine with RLS |
+| Hard quota (block) | Predictable cost | Users hit a wall mid-task | Free tiers, prepaid plans |
+| Soft quota (alert, then throttle) | Smooth experience | Overage cost risk | Enterprise contracts |
+
+## Failure modes
+
+- **Cross-tenant leak through a pooled connection.** A request sees another tenant's rows intermittently. Someone used session-level `SET app.tenant_id` with transaction pooling. Fix: `set_config(..., true)` inside every transaction, and a test that runs two tenants on one connection.
+- **RLS silently off.** Isolation tests pass in CI but production leaks. The app connects as the table owner or a superuser. Fix: a dedicated app role without `BYPASSRLS`, plus `FORCE ROW LEVEL SECURITY`.
+- **Semantic cache serves another tenant's answer.** The cache key is the query embedding only. Fix: include tenant and permission scope in every cache key.
+- **Noisy neighbor.** One tenant's spike causes 429s for all. Fix: per-tenant buckets and concurrency caps on shared workers, below a global provider limit.
+- **Prompt grows until it fails.** Long chats hit the context limit or get slow and expensive. You send full history every turn. Fix: a token budget for history, summaries of older turns, and stored token counts to enforce it.
+- **Duplicate or missing messages in the UI.** Offset pagination while new messages arrive. Fix: keyset cursors on `seq`.
+
+## Likely follow-ups
+
+**How do you assign `seq` safely when two messages arrive at once?**
+Increment a `last_seq` counter on the conversation row inside the same transaction (`UPDATE ... RETURNING`), which serializes writers per conversation only. The unique constraint on `(conversation_id, seq)` catches any bug. A time-ordered ID like UUIDv7 works for ordering too, but a dense `seq` makes cursors and gap checks simpler.
+
+**How do you delete a user's data for a privacy request?**
+Hard-delete their conversations and messages, plus derived data: embeddings, caches, and analytics copies. Append-only means you don't update history in normal operation. It doesn't mean you never delete. Keep a record that the deletion happened, not the content.
+
+**Would you put tenants in separate vector indexes?**
+For many small tenants, one index with a tenant filter is cheaper, but filtered ANN search can lose recall when a tenant's slice is small. Big or sensitive tenants get their own partition or index. Use partitioning by tenant when filters hurt recall.
+
+**What does a tenant see when they hit their quota?**
+A clear error with a stable problem type, the limit, current usage and the reset time. Usage headers on normal responses warn them before they hit it. For streaming, check the quota before opening the stream, not halfway through.
+
+## Common wrong answers
+
+- **"Store the whole conversation as one JSON document."** Every turn rewrites the blob, concurrent writes clobber each other, and you can't paginate or count tokens per message cheaply.
+- **"We filter by tenant_id in the ORM, so we're isolated."** One raw query or missed scope leaks data. RLS makes the database enforce it.
+- **"Count tokens with tiktoken and bill on that."** Use the provider's reported usage. Your tokenizer can differ by model, and the provider bills its own count.
+- **"Rate limiting per tenant solves cost."** Rate caps speed. You also need a budget over a day or month, and a global cap under the provider limit.
+
+## Takeaway
+
+Model chat as an append-only log with token counts on every message and keyset pagination. Make the database enforce tenant isolation with RLS, and enforce fairness with per-tenant rate buckets and token budgets.
+
+## Further reading
+
+- [PostgreSQL docs: Row Security Policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
+- [AWS: Multi-tenant data isolation with PostgreSQL row level security](https://aws.amazon.com/blogs/database/multi-tenant-data-isolation-with-postgresql-row-level-security/)
+- [Databases with Postgres (backend course)](/courses/backend/postgres)

@@ -1,0 +1,186 @@
+Agent runs, document ingestion, batch embeddings and report generation all take longer than an HTTP request should. "How do you handle a long-running operation with a REST API?" is a standard API design question, and for AI engineers it is the bridge between API design and queues.
+
+## The upload that times out
+
+A user uploads a 300-page contract. Your endpoint parses it, chunks it, embeds 1,200 chunks and asks an LLM for a summary, all inside the request. It takes 4 minutes. The load balancer cuts the connection at 60 seconds, the user retries, and now two copies are being processed. A deploy in the middle kills both, and nobody knows which pages made it into the index.
+
+## What it means
+
+The **async request-reply** pattern splits slow work from the request that asks for it:
+
+1. The client submits the work. The server validates it, records a **job** (also called an operation), puts a message on a queue and returns **`202 Accepted`** within milliseconds.
+2. The response points to a **job resource** the client can read: status, progress, and later the result or error.
+3. **Workers** pull from the queue, do the work, and update the job.
+4. The client learns the outcome by **polling** the job, receiving a **webhook**, or watching a **progress stream**.
+
+Google's AIP-151 standardizes this as a long-running operation (LRO). The method returns an `Operation` with a `name`, `metadata` for progress, a `done` flag, and either a `response` or an `error`.
+
+## Example
+
+Submitting an ingestion job:
+
+```http
+POST /v1/collections/legal/ingestions HTTP/1.1
+Authorization: Bearer <token>
+Idempotency-Key: 6f1c2a9e-4b7d-4f0e-9a51-2d8e0c3b7a10
+Content-Type: application/json
+
+{"source_url": "s3://uploads/t_17/contract-0412.pdf", "webhook_url": "https://customer.example/hooks/ingest"}
+
+HTTP/1.1 202 Accepted
+Location: /v1/operations/op_8KQ2
+Retry-After: 5
+
+{"name": "operations/op_8KQ2", "done": false,
+ "metadata": {"state": "QUEUED", "created_at": "2026-12-07T09:30:00Z"}}
+```
+
+Polling while it runs:
+
+```http
+GET /v1/operations/op_8KQ2 HTTP/1.1
+
+HTTP/1.1 200 OK
+Retry-After: 5
+
+{"name": "operations/op_8KQ2", "done": false,
+ "metadata": {"state": "RUNNING", "stage": "embedding",
+              "progress": {"done": 480, "total": 1200}}}
+```
+
+Finished:
+
+```http
+HTTP/1.1 200 OK
+
+{"name": "operations/op_8KQ2", "done": true,
+ "metadata": {"state": "SUCCEEDED", "progress": {"done": 1200, "total": 1200}},
+ "response": {"document": "collections/legal/documents/doc_51",
+              "chunks": 1200, "summary_url": "/v1/collections/legal/documents/doc_51/summary"}}
+```
+
+A failure sets `done: true` with an `error` object instead of `response`. Cancel is a custom method: `POST /v1/operations/op_8KQ2:cancel`.
+
+The worker side, with Postgres as both the job table and the queue:
+
+```sql
+-- claim one job; SKIP LOCKED lets many workers poll without blocking each other
+UPDATE jobs SET state = 'RUNNING', locked_until = now() + interval '5 minutes',
+                attempts = attempts + 1
+WHERE id = (
+  SELECT id FROM jobs
+  WHERE state = 'QUEUED'
+     OR (state = 'RUNNING' AND locked_until < now())  -- crashed worker's lease expired
+  ORDER BY created_at
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING id, payload, checkpoint;
+```
+
+The worker extends `locked_until` as a heartbeat while it runs. If it crashes, the lease expires and another worker picks the job up from its last checkpoint.
+
+## Interview answer
+
+"Anything over a few seconds goes async. The POST validates, writes a job row and returns 202 with a Location header pointing at an operation resource, plus Retry-After as a polling hint. The operation follows AIP-151: name, done, metadata with state and progress, then a result or an error. Workers pull from a queue with at-least-once delivery, so every step is idempotent and the job checkpoints per chunk. Leases and heartbeats recover crashed workers, attempts are capped, and poison jobs go to a dead-letter queue. Clients poll by default, get a signed webhook if they're a server, or watch an SSE progress stream if they're a UI. I make the submit idempotent with a key so a retried upload doesn't start a second job."
+
+## Under the hood
+
+**Why not just a long request.** Proxies and load balancers cut idle connections (60 s is a common default). Deploys kill in-flight requests. Retries on timeout duplicate work. A worker holding a request open can't serve others. And the client gets nothing if it disconnects at minute 3.
+
+**The job state machine.**
+
+```text
+QUEUED → RUNNING → SUCCEEDED
+            │  ├──→ FAILED     (non-retryable error, or attempts exhausted → dead-letter)
+            │  └──→ CANCELLED  (cancel requested; worker stops at the next checkpoint)
+            └── lease expires → back to claimable, resume from checkpoint
+```
+
+Store state transitions with timestamps. They give you queue wait time, run time and failure rate per stage for free.
+
+**Getting the job onto the queue safely.** If you insert the job row and then publish to a broker, a crash between the two leaves an orphan. Either use Postgres itself as the queue (`FOR UPDATE SKIP LOCKED`, as above), or write an outbox row in the same transaction and relay it (see [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes)).
+
+**At-least-once means duplicates.** SQS, RabbitMQ, Celery with late acks and leased Postgres rows all redeliver after a timeout. So every step must be safe to repeat:
+
+- Upsert chunks by `(document_id, chunk_index)` rather than insert.
+- Cache embeddings by content hash, so a rerun doesn't pay twice.
+- Record per-step checkpoints (`embedded_through = 480`) and resume from them.
+- Make side effects such as emails and webhooks carry an idempotency key.
+
+**Leases and heartbeats.** The visibility timeout (SQS) or lease (`locked_until`) must outlive normal processing, or a healthy job gets handed to a second worker. Long LLM jobs should heartbeat to extend the lease rather than set a huge timeout, so a crashed worker's job is recovered in minutes, not hours.
+
+**Telling the client: poll, webhook or stream.**
+
+| Channel | How it works | Good for |
+| --- | --- | --- |
+| Poll | `GET /operations/{id}`, honoring Retry-After | Every client; the fallback that always exists |
+| Webhook | Server POSTs a signed event to the client's URL on completion | Server-to-server integrations |
+| SSE progress | `GET /operations/{id}/events` streams stage and progress events | Your own UI showing live progress |
+
+Always keep polling available, even when you offer webhooks. Webhooks get lost, and receivers go down. Sign them (HMAC over the body and a timestamp), retry with backoff, and include an event ID so receivers can dedupe (see [Webhooks](/courses/backend/webhooks)).
+
+**Cancellation and retention.** Cancel is best effort. The API records the request, and the worker checks for it between chunks and stops the LLM call. Keep finished operations for a fixed window (for example, 7 days), then delete them. Store the actual result on the domain resource (`documents/doc_51`), not only on the operation.
+
+**Agent runs are jobs too.** A multi-step agent that calls tools for 10 minutes is the same shape: a run resource, a worker, checkpoints after each step, and SSE for live events. Durable workflow engines such as Temporal take this further by persisting each step's result and replaying from history after a crash (see [Long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows)).
+
+## Numbers to know
+
+- **Go async above a few seconds** of server time, and always when the work can exceed your proxy's idle timeout (often 60 s).
+- **Submit latency:** the 202 should come back in tens of milliseconds. It only validates and writes a row.
+- **Workers needed (Little's law):** concurrency = arrival rate × time per job. 10,000 documents per hour at 90 s each = 2.78 per second × 90 s = 250 jobs in flight.
+- **Polling load:** in-flight jobs ÷ poll interval. 1,000 jobs polled every 2 s = 500 requests per second of GETs. Use Retry-After to slow clients down, or push.
+- **SQS visibility timeout:** default 30 s, maximum 12 hours. Heartbeat instead of setting it to the maximum.
+- **Attempts:** 3–5 per job, then dead-letter. Alert on dead-letter queue depth, not on single failures.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Synchronous request | Simplest, result in one call | Timeouts, duplicates on retry, lost work on deploy | Under a few seconds, cheap to redo |
+| 202 + polling | Works for every client, stateless server | Wasted requests, result arrives up to one interval late | The default; public APIs |
+| Webhook | No polling, near-instant notice | Receiver must be reachable, signed and idempotent; deliveries get lost | Server-to-server customers |
+| SSE progress stream | Live stages and progress in the UI | Long-lived connections, reconnect handling | First-party web app |
+| Postgres as the queue | One system, transactional with the job row | Polling cost, limited throughput at high scale | Up to roughly hundreds of jobs per second |
+| Dedicated broker (SQS, RabbitMQ, Kafka) | Scale, fan-out, built-in redelivery | Dual-write problem, another system to run | High volume or many consumers |
+| Durable workflow engine | Step-level replay, timers, human-in-the-loop | Learning curve, determinism rules | Multi-step agents and long pipelines |
+
+## Failure modes
+
+- **Duplicate jobs from retried submits.** Two `op_` IDs for one upload. The client retried after a timeout. Fix: an `Idempotency-Key` on the POST that maps to the existing operation.
+- **Job runs twice in parallel.** Lease shorter than processing time, so the queue redelivers to a second worker. Symptom: duplicate chunks or double LLM spend. Fix: heartbeats, idempotent upserts, and a fencing check on the lease before writing.
+- **Stuck in RUNNING forever.** The worker died, and nothing reclaims the job. Fix: leases that expire, plus an alert on jobs whose `locked_until` keeps getting extended without progress.
+- **Poison message.** One malformed PDF crashes the worker on every attempt and blocks the queue. Fix: cap attempts, dead-letter, and mark the job FAILED with a clear error.
+- **Polling melts the API.** Clients poll every 100 ms. Fix: Retry-After on every response, rate limits on the operations endpoint, and push options.
+- **Lost progress on deploy.** Workers get killed mid-job and restart from scratch. Fix: graceful shutdown that stops claiming new work, plus per-chunk checkpoints.
+
+## Likely follow-ups
+
+**Why return 202 and not 201?**
+201 means a resource was created and is ready. 202 says the request was accepted but processing isn't finished. Some APIs return 201 for the operation resource itself, which is also defensible. The point is that the client gets a URL to check right away.
+
+**How do you show progress for an LLM job that's one long call?**
+Split it into stages you can observe: parsed, chunked, embedded N of M, summarized. For a single long generation, stream its tokens into the job's event buffer, so the UI can show partial output.
+
+**A customer's webhook endpoint is down for an hour. What happens?**
+Deliveries retry with exponential backoff for a bounded window, such as a day, then go to a failed-deliveries list the customer can replay. The operation is still readable by polling, so no data is lost.
+
+**How do you scale ingestion for one huge tenant without hurting others?**
+Use per-tenant queues or per-tenant concurrency caps, so one tenant's 50,000 files can't occupy every worker. Combine that with per-tenant token budgets toward the provider (see [Conversations and multi-tenancy](/courses/shipping-llm-apps/conversations-and-multi-tenancy)).
+
+## Common wrong answers
+
+- **"Increase the timeout to 10 minutes."** Proxies, deploys and mobile networks still drop the connection, and retries still duplicate work.
+- **"Use a queue, so it's exactly-once."** Most queues deliver at least once. Make workers idempotent.
+- **"Webhooks replace polling."** Webhooks fail silently. Keep the job resource readable as the source of truth.
+- **"Put the result only on the job."** Jobs expire. The result belongs on the domain resource, and the job points to it.
+
+## Takeaway
+
+Return 202 with a pollable operation, run the work on idempotent workers with leases and checkpoints, and offer webhooks or SSE on top of polling, never instead of it.
+
+## Further reading
+
+- [AIP-151: Long-running operations](https://google.aip.dev/151)
+- [Azure Architecture Center: Asynchronous Request-Reply pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply)
+- [Task queues and background jobs (backend course)](/courses/backend/task-queues)

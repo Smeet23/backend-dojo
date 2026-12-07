@@ -1,0 +1,154 @@
+import { SdHashRing } from "@/components/widgets/SdHashRing";
+
+## The shard that melted
+
+Your chat app's messages table outgrew one Postgres primary, so last quarter you split it into eight shards by `created_at` month. Now every new message lands on the newest shard, which runs at 95% CPU while seven sit idle. Someone suggests `hash(user_id) % 8`, then asks what happens when you need a ninth shard. The interviewer wants your shard key, your hashing scheme and your resharding plan.
+
+## What it means
+
+**Sharding** (partitioning) splits one dataset across several machines, each holding a subset of rows. Replication copies the *same* data to scale reads and survive failures. Sharding splits *different* data to scale **writes and storage** past one machine.
+
+Three decisions define a sharded design:
+
+1. **Shard key:** the attribute that decides where a row lives, such as `user_id` or `tenant_id`.
+2. **Strategy:** range (sorted key ranges), hash (hash of the key), or directory (a lookup table from key to shard).
+3. **Placement and rebalancing:** how keys map to machines, and how little data moves when you add or remove one. **Consistent hashing** with **virtual nodes** is the classic answer.
+
+## Example
+
+**Choosing the key for chat messages.** Queries are "messages in conversation X, newest first" and "send a message to X".
+
+```text
+created_at (range)    all writes hit the newest range          → hot shard
+user_id (hash)        a group chat's messages spread over      → scatter-gather on reads
+                      every member's shard
+conversation_id (hash) one conversation on one shard,           → good fit
+                      writes spread across many conversations
+primary key           (conversation_id, message_id)            → newest-first range scan within one shard
+```
+
+**Why `% N` fails on resharding.** With 8 shards and `hash(key) % 8`, adding a ninth changes the owner of every key whose `hash % 8 ≠ hash % 9`. That is about 8/9 of all keys, which means copying almost the whole dataset. Consistent hashing moves about 1/9.
+
+The widget places six nodes (A to F) and 120 keys on a 32-bit hash ring. Remove or add a node and watch which keys move. With one point per node, the arcs are uneven and a removed node's keys all fall to one neighbour. Turn on 64 virtual nodes per server and the shares even out and moved keys scatter across all survivors.
+
+<SdHashRing />
+
+## Interview answer
+
+"I shard when write throughput or data size outgrows one primary, after vertical scaling, read replicas and caching. I pick the shard key from the access pattern: high cardinality, even write spread, and the hot queries should hit one shard. For chat that is `conversation_id`. For a multi-tenant SaaS it is `tenant_id`, with big tenants split further. I avoid monotonic keys like timestamps as the leading part of a range key, because every write hits the last shard. For placement, I hash keys onto a ring with virtual nodes, or onto a fixed set of logical partitions, such as 1,024, mapped to physical nodes. Then adding a node moves about 1/N of the data instead of nearly all of it. Hot keys still need special handling: salting for writes, caching or replicas for reads. Cross-shard queries go to a secondary index or a separate read model."
+
+## Under the hood
+
+**Strategies.**
+
+| Strategy | How | Wins | Weak spot |
+| --- | --- | --- | --- |
+| Range | Sorted key ranges per shard, split as they grow | Range scans, ordered reads | Hot tail for sequential keys |
+| Hash | `hash(key)` decides the shard | Even spread | No range scans across keys |
+| Directory | Lookup table key → shard | Any placement, easy moves of single tenants | The directory is a dependency to cache and keep available |
+| Geo | Shard by region of the user | Data residency, local latency | Users who move or talk across regions |
+
+Range partitioning: HBase, Bigtable, CockroachDB, Spanner. Hash rings: Dynamo-style stores and Cassandra. Fixed slots: Redis Cluster (16,384 slots), Elasticsearch (shard count fixed at index creation).
+
+**A good shard key** has high cardinality, spreads writes evenly over time, and keeps the hottest query on one shard. Compound keys help. In Cassandra, `PRIMARY KEY ((conversation_id), message_id)` puts one partition per conversation and sorts messages inside it. In DynamoDB, the partition key spreads load and the sort key orders items within a partition. See [Data modeling and indexing](/courses/system-design-interviews/data-modeling-and-indexing) for partition-key design per access pattern.
+
+**Consistent hashing.**
+
+```text
+1. Hash space 0 … 2^32 − 1, bent into a ring.
+2. Each node is hashed onto the ring at V points (virtual nodes): A#0 … A#99.
+3. A key belongs to the first point clockwise from hash(key).
+4. Add a node: it takes small arcs from many nodes, about K/N keys move.
+5. Remove a node: each of its arcs goes to the next point, spread over all survivors.
+```
+
+Lookup is a binary search over sorted ring positions, `O(log(N × V))`. Every client must use the same hash function (MurmurHash or xxHash, not cryptographic) and the same ring.
+
+**Why virtual nodes.** With one point per node, arcs are random lengths. The largest is typically around (ln N)/N of the ring, so with 10 nodes the busiest may own close to a quarter instead of a tenth. When a node dies, its entire load lands on one neighbour, which can cascade. With 100 to 200 vnodes per node, shares land within a few percent of fair, failures and joins spread over everyone, and a bigger machine can take more vnodes. Cassandra historically used 256 tokens per node. Since 4.0 the default is 16, with a token allocation algorithm that keeps balance with fewer tokens.
+
+**Replication on the ring.** A key is stored on the first R *distinct physical* nodes clockwise, which is Dynamo's preference list. Skip vnodes of machines already chosen, and spread replicas across racks or zones. See [Replication and high availability](/courses/system-design-interviews/replication-and-high-availability).
+
+**Alternatives.** Rendezvous (highest random weight) hashing scores every node with `hash(key, node)` and picks the highest, and also moves only about 1/N on change. Jump consistent hash maps a key to numbered buckets with minimal movement. Fixed logical partitions turn the mapping into an explicit table: start with many more partitions than nodes and move whole partitions when you scale.
+
+**Hot partitions.** Balanced keys do not mean balanced traffic.
+
+- **Write-hot key** (a viral post's like counter): salt it into `post:9#0` to `post:9#15`, write to a random sub-key, sum on read.
+- **Monotonic key** (timestamps, auto-increment ids in a range-partitioned store): hash or bucket the leading part of the key, such as `(day, hash(user) % 16)`.
+- **Huge tenant:** give it dedicated shards through a directory override.
+- **Read-hot key:** cache in front or read from all replicas.
+- **Bounded loads:** "consistent hashing with bounded loads" caps each node at about 1.25× the average and walks on when the owner is full.
+
+**Resharding a live database.** The safe sequence:
+
+```text
+1. Add the new shard and the new mapping (more logical partitions or a new ring).
+2. Backfill: copy affected key ranges in the background.
+3. Catch up: replay changes made during the copy (CDC or dual writes).
+4. Verify counts and checksums per range.
+5. Cut over routing for those ranges (directory or ring version bump).
+6. Delete the old copies after a safety window.
+```
+
+Moving fixed logical partitions is easier than re-hashing rows, which is why many systems start with, say, 1,024 logical shards on a handful of machines.
+
+**What sharding breaks.** Cross-shard joins, global secondary indexes, unique constraints across shards, and multi-shard transactions (2PC or sagas). Design so 95%+ of requests touch one shard. Serve the rest with scatter-gather, a global index or a separate search store.
+
+## Numbers to know
+
+- **Mod-N remap:** N → N+1 nodes moves about N/(N+1) of keys. 4 → 5 moves 80%.
+- **Consistent hashing remap:** about 1/(N+1) of keys move on a join. 4 → 5 moves 20%.
+- **Imbalance without vnodes:** the largest arc is about (ln N)/N. With 10 nodes, about 23% instead of 10%.
+- **Vnodes:** 100–200 per node gives near-even shares. Cassandra default 16 tokens since 4.0, 256 before.
+- **Redis Cluster:** 16,384 hash slots, `CRC16(key) mod 16384`.
+- **DynamoDB per-partition limits:** about 3,000 read units and 1,000 write units per second (as of 2026, check the docs). One hot key is capped there regardless of table capacity.
+- **When to shard:** when one primary's write throughput or storage is the measured bottleneck after vertical scaling, replicas and caching. Limits depend on hardware and workload, so estimate them with back-of-the-envelope math and confirm with load tests.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Range partitioning | Range scans, easy splits | Hot tail with sequential keys | Time-series reads by range, ordered keys with spread-out prefixes |
+| Hash partitioning | Even spread | No cross-key range scans | Point lookups by id |
+| Directory-based | Move any tenant anywhere, special-case big tenants | Lookup service to scale and keep consistent | Multi-tenant SaaS with skewed tenants |
+| Consistent hashing + vnodes | ~1/N movement, failure spread, weighted nodes | Ring metadata, harder to inspect | Caches, Dynamo-style stores |
+| Fixed logical partitions | Simple, inspectable, move whole partitions | Partition count chosen up front | Most new designs, Redis Cluster style |
+| Salting a hot key | Spreads writes | Reads must fan in and sum | Counters, viral items |
+
+## Failure modes
+
+- **Hot shard.** One shard at high CPU, others idle. Cause: a monotonic key or one giant tenant. Fix: re-key with a hashed prefix, salt, or move the tenant.
+- **Scatter-gather everywhere.** p99 latency equals the slowest shard and grows with shard count. Cause: the shard key does not match the main query. Fix: re-pick the key, or add a global index or read model.
+- **Resharding storm.** Adding a node with `% N` triggers a near-total data move or cache flush. Fix: consistent hashing or logical partitions, and throttle the backfill.
+- **Clients disagree on placement.** Different hash functions or stale ring versions send writes to the wrong node. Fix: one shared library, versioned ring metadata, `MOVED`-style redirects.
+- **Replicas on one machine.** Two of three copies land on vnodes of the same host. Fix: pick distinct physical nodes and zones.
+
+## Likely follow-ups
+
+**How do you pick a shard key for a multi-tenant app?**
+`tenant_id` keeps each tenant's queries on one shard and makes per-tenant isolation and deletion easy. The risk is skew from a few huge tenants. Handle it with a directory that gives them dedicated shards, or a compound key `(tenant_id, hash(entity_id) % k)` for the largest.
+
+**How do you add a shard without downtime?**
+Pre-split into many logical partitions so you move partitions, not rows. Backfill, catch up from CDC, verify, then flip routing for each partition and keep the old copy briefly. Throttle the copy so it does not hurt live traffic.
+
+**Does consistent hashing solve hot keys?**
+No. It solves remapping, and virtual nodes solve balance and failure spread. A single hot key still has one owner, so you need caching, replica reads or key splitting.
+
+**How do you do a query that spans shards, such as "top 10 posts globally"?**
+Either scatter-gather (ask every shard for its top 10 and merge), or keep a separate aggregate maintained from a stream. For frequent cross-shard queries, the separate read model wins.
+
+## Common wrong answers
+
+- **"Shard on a timestamp so old data is easy to drop."** All writes go to the newest shard. Use a time bucket plus a hashed component, or partition by time inside each shard.
+- **"Replication scales writes."** Replicas copy every write, so writes still funnel through one leader per shard. Sharding scales writes.
+- **"Use `hash(id) % N`, and we will add shards later."** Changing N moves almost every key. Plan logical partitions or a ring from day one.
+- **"More virtual nodes fix a hot partition."** Vnodes even out key counts, not per-key traffic.
+
+## Takeaway
+
+Pick the shard key from the hottest query and the write spread, map keys with consistent hashing or many logical partitions so growth moves about 1/N of the data, and treat hot keys as a separate problem.
+
+## Further reading
+
+- [DeCandia et al., Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)
+- [Karger et al., Consistent Hashing and Random Trees (STOC 1997)](https://dl.acm.org/doi/10.1145/258533.258660)
+- [Mirrokni, Thorup and Zadimoghaddam, Consistent Hashing with Bounded Loads](https://arxiv.org/abs/1608.01350)

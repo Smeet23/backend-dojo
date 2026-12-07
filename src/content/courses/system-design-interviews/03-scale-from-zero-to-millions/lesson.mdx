@@ -1,0 +1,152 @@
+import { SdScaleStory } from "@/components/widgets/SdScaleStory";
+
+Most design rounds secretly ask one question: you have a working app, so what do you add, and in what order, as traffic grows? This lesson is the building-block tour that every later lesson zooms into.
+
+## The app that outgrew its server
+
+A photo-sharing app launched on one VM running nginx, the app and Postgres. It now has 2 million daily users. The database CPU sits at 90% every evening, users in Singapore wait a second for each image, and last week a kernel patch took the whole product down for 20 minutes. The interviewer asks: "What do you change first, and why?"
+
+## What it means
+
+**Scaling from zero to millions** is the standard order in which a web system adds components, each one fixing a specific bottleneck:
+
+1. **Single server.** Everything on one box.
+2. **Separate the database.** App and database scale independently.
+3. **Load balancer + several stateless app servers.** App capacity and app-server failover.
+4. **Read replicas.** Read capacity and database failover.
+5. **Cache** (Redis, Memcached). Repeated hot reads.
+6. **CDN + object storage.** Static bytes served near users.
+7. **Message queue + workers.** Slow work leaves the request path.
+8. **Sharding.** Write throughput and data size beyond one primary.
+9. **Multiple regions.** Region outages and global latency.
+
+Each step answers three questions: what ran out, what is the smallest fix, and what new problem does the fix create. Add a component because a number crossed a limit, not because it appears in diagrams.
+
+## Example
+
+The photo app's growth, with the trigger for each step.
+
+```text
+Stage                Trigger (what ran out)                 Add
+-------------------  -------------------------------------  ------------------------------
+~1K users            nothing                                one VM: app + Postgres + disk
+~10K users           app and DB fight for CPU/RAM           managed Postgres on its own host
+~100K users          one app server at 80% CPU; deploys     L4/L7 load balancer, 3 stateless
+                     cause downtime                         app servers, sessions in Redis
+~1M users            DB reads 5,000/s, primary CPU 90%      2-3 read replicas; read-your-writes
+                                                            for a user's own uploads
+~1M users            same 1% of photos read constantly      Redis cache-aside, 5-min TTL
+~2M users            Singapore users wait ~200 ms per RTT;  photos in S3, served via CDN with
+                     uploads fill the app disk              versioned URLs
+~5M users            uploads take 4 s (thumbnails,          queue + thumbnail/moderation
+                     moderation, fan-out in the request)    workers; UI shows "processing"
+~50M users           writes 20,000/s, 30 TB on the primary  shard by user_id
+global               one region outage = full outage        second region, GeoDNS, async
+                                                            cross-region replication
+```
+
+Reading the table out loud is a strong interview narrative: "Reads now exceed one database, so I add replicas. That introduces lag, so a user's reads after an upload go to the primary."
+
+<SdScaleStory />
+
+The widget grows traffic stage by stage. At each one it shows a symptom, such as slow pages, a hot database or distant users, and asks you to pick the component that fixes it. Use it to drill the trigger-to-fix mapping until it is automatic.
+
+## Interview answer
+
+"I scale in response to bottlenecks, not upfront. Start with one server, then move the database to its own host. When the app tier runs hot, I make app servers stateless, with sessions in Redis or signed tokens, and put them behind a load balancer with health checks. Reads usually dominate, so next come read replicas, with read-your-writes for a user's own changes, and a cache-aside Redis layer for hot keys. Static media goes to object storage behind a CDN. Slow side effects like thumbnails go onto a queue with idempotent workers. Only when writes or data size outgrow one primary do I shard, and the shard key is the decision that matters. Multi-region comes last, for availability and latency, and the hard part there is data."
+
+## Under the hood
+
+**Vertical vs horizontal.** Scaling up (a bigger machine) needs no code change and often buys a year. It has a ceiling and stays a single point of failure. Scaling out (more machines) is close to linear but requires the tier to be **stateless** or partitioned.
+
+**Statelessness is the gate to scale-out.** If app-1 holds a session in memory, a request routed to app-2 finds nothing. Move every piece of state out of the process:
+
+```text
+sessions        -> Redis, or signed tokens (JWT)
+uploaded files  -> object storage, not local disk
+background jobs -> a queue, not an in-process thread
+locks           -> a shared lock service, not a local mutex
+```
+
+Sticky sessions are a stopgap. They skew load, and users lose sessions when their server dies or is scaled in.
+
+**Replication lag.** Replicas apply the primary's write-ahead log asynchronously, usually milliseconds behind, sometimes seconds. A user uploads a photo, the next read hits a lagging replica, and the photo is missing. Fix with **read-your-writes**: route the user's reads to the primary for a short window after a write. Details in [Replication and high availability](/courses/system-design-interviews/replication-and-high-availability).
+
+**Cache-aside**, the default read cache:
+
+```python
+def get_photo(photo_id: str) -> dict:
+    hit = redis.get(f"photo:{photo_id}")
+    if hit:
+        return json.loads(hit)
+    row = db.fetch_one("SELECT * FROM photos WHERE id = %s", (photo_id,))
+    redis.set(f"photo:{photo_id}", json.dumps(row), ex=300)  # 5-minute TTL
+    return row
+```
+
+On a write, update the database and then delete the key. The TTL is a safety net for missed deletes. See [Caching at scale](/courses/system-design-interviews/caching-at-scale).
+
+**CDN.** Edge servers in many cities keep copies of static files. Store the object URL in the database, not the bytes. Use content-hashed file names (`app.3f9c2a.js`) so a new version is a new URL and you never purge.
+
+**Queues.** The request does the minimum (store the original, return 202 or 201) and publishes an event. Workers scale on queue depth. Delivery is at-least-once, so workers must be idempotent, and failures go to a dead-letter queue. See [Queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven).
+
+**Sharding.** Replicas do not help writes: every write still goes through one primary. Sharding splits rows across independent databases by a shard key such as `user_id`. Plain `hash mod N` makes adding shards painful. Use consistent hashing or many logical shards mapped onto fewer machines. See [Sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).
+
+## Numbers to know
+
+- **One well-tuned relational primary** handles a few thousand to tens of thousands of simple queries per second and several TB. Most products never outgrow one primary plus replicas.
+- **Redis:** 100,000+ operations per second per node, sub-millisecond reads.
+- **Stateless API server:** 1,000–10,000 requests per second, depending on work per request.
+- **Replication lag:** usually milliseconds, can reach seconds under write bursts.
+- **Cross-ocean round trip:** 100–150 ms. Singapore to Virginia is around 200 ms, which only a nearby edge fixes.
+- **Cache effect:** at 90% hit rate, the database sees one tenth of reads. Going from 90% to 99% cuts database reads another 10×.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Scale up | No code change, fast | Ceiling, single point of failure, steep price at the top | First response to a hot tier |
+| Scale out (stateless + LB) | Near-linear capacity, survives node loss | State must move to shared stores | App tier beyond one box, or you need zero-downtime deploys |
+| Read replicas | Read capacity, failover | Replication lag, stale reads | Read-heavy, data fits one primary |
+| Cache | Sub-ms hot reads, offloads DB | Staleness, invalidation, stampedes | Same keys read far more than written |
+| Queue + workers | Fast responses, absorbs spikes | Eventual completion, duplicates, DLQs | Work the user need not wait for |
+| Sharding | Write throughput, data size | Resharding, hot shards, no cross-shard joins | Writes or data exceed one primary |
+| Multi-region | Region failover, lower global latency | Cross-region replication and conflicts | Global users or strict availability targets |
+
+## Failure modes
+
+- **Logged out at random.** Sessions live in app memory and the LB routes users to a different server. Symptom: logouts after deploys or autoscaling. Fix: shared session store or signed tokens.
+- **"My upload disappeared."** Reads hit a lagging replica right after a write. Symptom: support tickets that resolve on refresh. Watch replica lag. Fix: read-your-writes routing.
+- **Stampede after a cache flush.** A Redis restart or a hot key expiring sends every request to the database at once. Symptom: DB CPU spikes to 100% right after a cache event. Fix: request coalescing, staggered TTLs, warm-up.
+- **Hot shard.** One celebrity's `user_id` shard takes 10× the traffic of the rest. Symptom: one shard's p99 climbs while others idle. Fix: split the hot key, cache it, or choose a finer key.
+- **Queue backlog.** Workers fall behind, and "processing" lasts minutes. Symptom: queue depth and oldest-message age climb. Fix: autoscale workers on depth, find the slow dependency.
+
+## Likely follow-ups
+
+**What do you add first when the database is the bottleneck?**
+First I check whether reads or writes are the problem. For reads I add a cache for hot keys and read replicas. For writes I scale the primary vertically first, then batch or queue writes, and shard only when that runs out.
+
+**Why not shard from day one?**
+Sharding costs cross-shard joins, transactions and painless schema changes, and it adds resharding work forever. A single primary with replicas carries most products for years. I shard when the estimate or the metrics say one primary cannot take the writes or hold the data.
+
+**How do you make the app tier stateless?**
+Sessions go to Redis or signed tokens, files to object storage, background work to a queue, and locks to a shared lock service. Then any server can handle any request, and autoscaling can remove servers without losing anything.
+
+**What gets hard with multiple regions?**
+Data. Active-passive keeps one write region and replicates asynchronously, so failover can lose the last seconds of writes. Active-active needs conflict handling, or partitioning users by home region so each user's writes land in one place.
+
+## Common wrong answers
+
+- **"Add Kafka, Redis and sharding to handle millions of users."** Components without a trigger show no judgement. Name the metric that crossed a limit for each one.
+- **"Read replicas will fix our write bottleneck."** Every replica replays every write. Replicas scale reads only.
+- **"Use sticky sessions to scale out."** They skew load and lose sessions when a server dies. Make the tier stateless instead.
+- **"Put the images in the database so everything is in one place."** Blobs bloat the database and its backups. Store them in object storage and keep the URL in the row.
+
+## Takeaway
+
+Grow the system one bottleneck at a time, and for each component say what ran out, what it fixes, and what new problem it brings.
+
+## Further reading
+
+- [ByteByteGo, Scale from zero to millions of users](https://bytebytego.com/courses/system-design-interview/scale-from-zero-to-millions-of-users)
+- [Martin Kleppmann, Designing Data-Intensive Applications](https://dataintensive.net/)

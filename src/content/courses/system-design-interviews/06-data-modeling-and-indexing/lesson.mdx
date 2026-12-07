@@ -1,0 +1,173 @@
+import { HldCompositeIndexLab } from "@/components/widgets/HldCompositeIndexLab";
+
+In a design round the data model is where vague boxes become real. You choose a store, then a partition key and indexes, from the queries the system must serve. That choice decides whether the design scales.
+
+## The query that will not stay fast
+
+You are designing a chat app. The interviewer asks: "Where do messages live, and how do you load the last 50 messages of a conversation?" Saying "a database" scores nothing. A strong answer names the store, the primary key, the sort order and the index that serves that exact query. It also says what happens at 4 billion new messages a day.
+
+## What it means
+
+**Data modeling** is choosing how entities are stored so the important queries are cheap. **Indexing** is adding sorted lookup structures so those queries avoid full scans.
+
+The choice starts from **access patterns**, not from technology:
+
+- **Relational (Postgres, MySQL).** Normalized tables, joins, ad hoc queries, multi-row ACID transactions. The default when data has relationships and invariants such as money, inventory or bookings.
+- **Key-value (Redis, DynamoDB).** Get and put by key at huge rates. Sessions, counters, caches, short-URL lookups.
+- **Document (MongoDB, Postgres JSONB).** Nested records read and written as a whole, with varied fields. Catalogues and profiles.
+- **Wide-column (Cassandra, ScyllaDB, Bigtable).** A partition key plus a sorted clustering key. One table per query, very high write throughput. Messages, time series, activity logs.
+- **Graph (Neo4j).** Multi-hop relationship queries such as friends of friends or fraud rings.
+
+**Denormalization** means storing data where it is read, duplicating it on purpose, so a read needs no join. You pay on writes and in keeping copies in sync.
+
+## Example
+
+The chat message store, sized and modeled.
+
+```text
+Access patterns
+  1. Load the latest 50 messages of a conversation      (very hot)
+  2. Page older messages in that conversation          (hot)
+  3. Append a message                                  (~4B/day, ~120K/s peak)
+
+Store: wide-column (Cassandra/ScyllaDB). Write-heavy, append-only, read by key + time range,
+       ~300 TB/year: beyond one relational node.
+```
+
+```sql
+-- Cassandra CQL
+CREATE TABLE messages_by_conversation (
+  conversation_id  uuid,
+  message_id       timeuuid,      -- time-ordered, unique
+  sender_id        uuid,
+  body             text,
+  PRIMARY KEY ((conversation_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Pattern 1: one partition, read the first 50 rows in clustering order
+SELECT * FROM messages_by_conversation WHERE conversation_id = ? LIMIT 50;
+
+-- Pattern 2: cursor = last message_id seen
+SELECT * FROM messages_by_conversation
+WHERE conversation_id = ? AND message_id < ? LIMIT 50;
+```
+
+One partition holds one conversation, so both reads hit a single node and read rows already in order. For "all conversations of a user, newest first" you write a second table, `conversations_by_user`, keyed by `user_id`. That is denormalization by design.
+
+The same patterns in Postgres would use one composite index:
+
+```sql
+CREATE INDEX idx_messages_conv_time ON messages (conversation_id, created_at DESC, id DESC);
+```
+
+That is perfectly fine until the table no longer fits one primary. Then you shard by `conversation_id`, as in [Sharding and consistent hashing](/courses/system-design-interviews/sharding-and-consistent-hashing).
+
+## Interview answer
+
+"I start from the access patterns, not the database. If there are invariants across rows, like money, inventory or bookings, or I need ad hoc queries, I use Postgres. It goes much further than people think, with replicas and good indexes. For write-heavy, append-only data read by key and time range at a scale beyond one node, like messages or events, I use a wide-column store. The partition key keeps each read on one node, and the clustering key gives the sort order. I add indexes only for real queries: composite indexes with equality columns first, then the range or sort column, and covering indexes for hot paths. Every index slows writes. At scale I denormalize, one table per access pattern, and keep the copies in sync through events or change data capture."
+
+## Under the hood
+
+**B-tree (B+ tree).** The default index in Postgres, MySQL and SQLite. Each node is a page (8 KB in Postgres, 16 KB in InnoDB) holding hundreds of keys, so the tree is wide and shallow. Leaves are sorted and linked, so range scans walk sideways and `ORDER BY ... LIMIT` can stop early.
+
+```text
+keys reachable ≈ fan-out ^ levels       (fan-out ≈ 500)
+2 levels: 250,000    3 levels: 125 million    4 levels: 62.5 billion
+```
+
+A billion-row table needs about 4 levels. The upper levels stay in memory, so a lookup costs one or two disk reads. Updates happen in place, which means random writes and page splits.
+
+**LSM tree.** Used by Cassandra, ScyllaDB, RocksDB, LevelDB and HBase.
+
+```text
+write:  append to WAL (durability) -> insert into in-memory memtable -> ack
+flush:  memtable full -> write an immutable sorted file (SSTable) to disk
+compact: background merge of SSTables, dropping overwritten and deleted keys
+read:   memtable -> newest SSTable -> older SSTables
+        (Bloom filters skip files that cannot hold the key)
+```
+
+Writes are sequential and fast. Reads may touch several files, and compaction uses background I/O.
+
+| | B-tree | LSM tree |
+| --- | --- | --- |
+| Writes | Random in-place page updates | Sequential appends, batched |
+| Point reads | Predictable, about tree height | May check several SSTables |
+| Range reads | Excellent | Good after compaction |
+| Background cost | Vacuum or page splits | Compaction; write amplification |
+| Typical engines | Postgres, MySQL InnoDB | Cassandra, RocksDB, ScyllaDB |
+
+**Composite indexes and the leftmost-prefix rule.** An index on `(user_id, status, created_at)` sorts by `user_id`, then `status`, then `created_at`. It serves filters on `user_id`, on `user_id + status`, or on all three. It cannot seek on `status` alone. Put equality columns first, then the range or sort column.
+
+<HldCompositeIndexLab />
+
+The lab models a 1,000,000-row `orders` table. Pick one of four queries and one of five indexes, such as `(user_id, status, created_at)` or `(created_at)`. It shows which columns the seek uses, what is filtered row by row, whether a sort step is needed, how many index entries are examined and whether the index covers the query. Try the per-user query against `(user_id, created_at, status)` and `(user_id, status, created_at)` to see the cost of putting the range column before an equality column.
+
+**Covering indexes.** If every column the query needs is in the index, the database answers from the index alone and never touches the table (Postgres reports an Index Only Scan). `INCLUDE` adds payload columns without widening the sort key.
+
+**Indexes in a partitioned store.** Once data is sharded, secondary indexes come in two kinds:
+
+- **Local index** (per partition). Writes stay on one node, but a query by the indexed column must scatter to every partition and gather the results.
+- **Global index** (partitioned by the indexed value). Reads go to one place, but a write updates a different node, so the index is usually updated asynchronously. DynamoDB global secondary indexes, for example, support only eventually consistent reads.
+
+**Partition key design.** A good key spreads load evenly and appears in most queries. `conversation_id` and `user_id` are typical. Bad keys concentrate traffic: a date key sends all of today's writes to one partition, and a celebrity's ID becomes a hot key. Fixes include adding a bucket suffix (`user_id#3`), finer keys, or caching the hot reads.
+
+## Numbers to know
+
+- **Page size:** 8 KB in Postgres, 16 KB in InnoDB. Fan-out of a few hundred keys per node.
+- **B-tree depth:** 3–4 levels for a billion rows; 1–2 actual disk reads per lookup once upper levels are cached.
+- **Index write cost:** each insert writes the row plus one entry per index. Eight indexes means about nine tree writes.
+- **Full scan:** about 1 GB/s sequential. An 80 GB table takes over a minute and evicts the buffer cache.
+- **Index usefulness:** an index wins when a query returns a small fraction of rows. For a filter matching most of the table, a sequential scan beats millions of random lookups.
+- **Random UUIDv4 keys** scatter inserts across a B-tree. Time-ordered IDs (UUIDv7, ULID, Snowflake) append to the right edge and keep the hot pages in memory.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Relational, normalized | Integrity, transactions, ad hoc queries | Joins at read time; sharding is manual | Invariants across rows; default until one primary is outgrown |
+| Wide-column, one table per query | Huge write throughput, single-partition reads | No joins; every new query means a new table | Messages, events, time series at scale |
+| Document | Whole entity in one read, flexible fields | Weak cross-document relationships | Aggregates read as a unit: catalogues, profiles |
+| Denormalization | Fast reads, no joins | Write fan-out, copies drift out of sync | Read-heavy views at scale |
+| More secondary indexes | Fast varied reads | Slower writes, more storage and memory | Read-heavy tables |
+| Global secondary index | Single-place reads by a non-key column | Async, eventually consistent | Sharded data queried by another attribute |
+
+## Failure modes
+
+- **Missing index.** A query that took 2 ms in staging takes 8 seconds in production. Symptom: `Seq Scan` on a large table in `EXPLAIN ANALYZE`, high rows-removed-by-filter. Fix: an index matching the equality and sort columns.
+- **Wrong column order.** An index on `(created_at, user_id)` cannot seek a per-user query. Symptom: the index exists but the plan still filters row by row. Fix: equality first, range last.
+- **Index bloat on a write-heavy table.** Inserts slow as index count grows. Symptom: write latency rises, `idx_scan = 0` on some indexes in `pg_stat_user_indexes`. Fix: drop unused indexes.
+- **Hot partition.** One key takes most of the traffic. Symptom: one node at 100% while others idle, throttling on one partition. Fix: bucket the key, cache hot reads, or pick a finer key.
+- **Denormalized copies drift.** A user renames, but old messages still show the old name. Fix: update through events or CDC, or store IDs and resolve names at read time.
+- **Scatter-gather everywhere.** A sharded table queried by a non-partition column hits every shard. Symptom: p99 tracks the slowest shard. Fix: a global index or a second table keyed by that column.
+
+## Likely follow-ups
+
+**When would you pick Cassandra over Postgres?**
+When writes are very high and append-only, the data exceeds one node, and reads are by a known key plus a range, like messages or events. If I need joins, ad hoc queries or multi-row transactions, I stay on Postgres and shard or scale it first.
+
+**Why is an LSM tree faster for writes?**
+It turns random writes into sequential ones. Writes go to a log and an in-memory table, then flush as sorted files. The cost moves to reads, which may check several files, and to background compaction.
+
+**How do you choose a partition key?**
+It must appear in the main queries and spread load evenly. For chat, `conversation_id` keeps each conversation's reads on one node. I check for hot keys, such as a celebrity or a huge group, and plan bucketing or caching for them.
+
+**How would you find a slow query's fix?**
+Run `EXPLAIN ANALYZE`, look for sequential scans, filters that discard many rows, and sort steps. Then design an index for the equality filters, then the range or sort, then any covered columns. Re-check write latency after.
+
+## Common wrong answers
+
+- **"NoSQL because it scales; SQL doesn't."** One tuned Postgres primary with replicas carries most products. Choose on access patterns and guarantees.
+- **"Index every column to be safe."** Each index slows every write and uses memory. Index for real queries and drop unused ones.
+- **"A composite index on (a, b) also serves queries on b."** Only leftmost prefixes can seek. A query on `b` alone needs its own index.
+- **"Denormalization is a mistake."** At scale it is a deliberate trade: faster reads for more write work and sync logic. Say how you keep copies consistent.
+
+## Takeaway
+
+List the access patterns first, then choose the store, partition key and indexes that make each one a single-node, index-backed read, and price every index and copy on the write path.
+
+## Further reading
+
+- [PostgreSQL documentation, Index types](https://www.postgresql.org/docs/current/indexes-types.html)
+- [AWS, Designing partition keys to distribute your workload in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html)
+- [Martin Kleppmann, Designing Data-Intensive Applications (chapter on storage and retrieval)](https://dataintensive.net/)

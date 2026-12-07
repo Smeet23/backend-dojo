@@ -75,6 +75,46 @@ Use a trace ID that ties all stages together (for example OpenTelemetry spans pe
 - Prompt assembly: put the best chunks first, fix truncation budgets, avoid dropping near-duplicate chunks that hold different numbers.
 - Generation: tighten instructions ("answer only from the context, say when it is missing"), require citations, use a stronger model.
 
+### A catalogue of production pitfalls
+
+RAG fails silently: nothing returns a 500, the answer just looks a bit wrong. These seven pitfalls recur across real deployments. Each has a cheap check that finds it before you touch the model.
+
+| Stage | Pitfall | The question to ask | Cheap check |
+| --- | --- | --- | --- |
+| Indexing | Corpus coverage | Do we have the document at all? | Per topic, the share of queries with any relevant chunk in the top 50 |
+| Indexing | Extraction | Did the text come out of the PDF correctly? | Source next to extracted text for tables, code and figures |
+| Indexing | Chunk quality | Are chunks meaningful units? | Read the largest, smallest, never-retrieved and most-retrieved chunks |
+| Query | Query rejection | Was the query answerable as asked? | Reject or clarify rate on seeded vague queries |
+| Retrieval | Sufficiency | Can the whole question be answered from what was retrieved? | Human or judge label per query, not per chunk |
+| Generation | Hallucination | Are the citations real and do they support the claim? | Citation exists in context; cited passage supports the sentence |
+| Over time | Changing data | Did the source change under us? | Index version logged with every trace and eval run |
+
+**Coverage.** Group your query set by topic and count, for each topic, how many queries have any relevant chunk in a wide top 50. A segment such as "integrations: 0/14" means the document was never written. No retriever or prompt fixes that. Write the document, and until then decline those questions.
+
+**Extraction.** PDF-to-Markdown tools often run a model internally, so extraction is itself an AI step that can be wrong. Tables flatten, code blocks break, and headers and footers splice into body text. Once you know what breaks, add code checks, such as table row counts matching the source and every code fence closed.
+
+**Chunk quality.** Many pipelines over-chunk with tiny default sizes. In one support bot, each numbered help step became its own chunk, and the model stitched step 2 of one guide to step 3 of another. The help pages were short, so indexing whole pages fixed it. Log how often each chunk is retrieved across the query set:
+
+```python
+from collections import Counter
+
+counts = Counter(cid for q in queries for cid in retrieve_ids(q.text, k=10))
+never = [c for c in all_chunks if counts[c.id] == 0]                 # broken, or irrelevant?
+hot = [(cid, n / len(queries)) for cid, n in counts.most_common(5)]  # belongs in the prompt?
+```
+
+Chunks never retrieved are either irrelevant to users or broken by extraction. A chunk retrieved for a large share of queries (one team saw about 80%) is general context that belongs in the system prompt, not the index. Footer-only chunks show up at the small end.
+
+**Query rejection.** A query like "thing broken" has no answer, yet most pipelines retrieve something loosely related and reply confidently. Decide whether the query is answerable before retrieving: reject it, or ask a clarifying question ("Which product, and what error do you see?"). Seed vague queries into the eval set and measure how many are caught, and also the false-alarm rate on clear ones.
+
+**Sufficiency, not just relevance.** Five on-topic chunks can all omit the number the user asked for, and the model fills the gap. For a sample of queries, read only the retrieved context and ask: "Could I answer this using only this text?" Relevance is per chunk; sufficiency is per query, and it is the property you need. Once you have enough human labels, train or prompt an LLM judge for it and validate it against those labels.
+
+**Citation checks.** Force in-text citations, then run two checks on each one. First, a code check that the cited chunk ID was really in the retrieved context. Second, a semantic check, with a judge, that the cited passage supports the sentence it is attached to. Track both failure rates over time.
+
+**Changing data.** A help page said 1,000 requests per minute and later said 2,500. A system that worked yesterday now fails, and the team suspects the prompt. At a minimum, know when documents changed (a last-modified field). Better, version the index and log the version with every trace and eval run. Mature teams keep history so they can rebuild the index as of an old eval run. Gold labels age too, so tie each reference answer to the document version it was written against (see [index freshness](/courses/rag-fundamentals/index-freshness-and-incremental-ingestion)).
+
+**Where to start.** Don't build seven evals at once. Evaluate end to end, use error analysis to find the stage behind the most failures, build an eval for that stage, fix it and repeat. For indexing, look at the data between every step: extracted text, chunks, and what the retriever returns.
+
 ## Numbers to know
 
 | Quantity | Value |
@@ -103,6 +143,8 @@ Use a trace ID that ties all stages together (for example OpenTelemetry spans pe
 - **Silent truncation.** The prompt builder cuts the last chunks to fit the budget, and the needed chunk was sixth. Log a truncation flag and the token budget per section.
 - **Post-filtering.** ANN returns the top 50, then the ACL filter removes 48. The user sees answers from two weak chunks. Filter inside the search, or over-fetch.
 - **Stale index.** The source was updated, but the index wasn't. Answers match last month's policy. Compare document versions in the index with the source system.
+- **Confident answers to vague queries.** "Thing broken" gets a fluent, irrelevant reply, and the user rephrases in a loop. Add a reject-or-clarify step and measure it on seeded vague queries.
+- **Relevant but insufficient context.** Every retrieved chunk is on topic, but none states the needed fact, so the model guesses. Label sufficiency per query; the fix is usually coverage, chunking or a query rewrite.
 
 ## Likely follow-ups
 

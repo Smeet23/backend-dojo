@@ -1,0 +1,138 @@
+import { LgAssistantLadder } from "@/components/widgets/LgAssistantLadder";
+
+## The product manager wants "an agent"
+
+Your product manager asks for "an AI agent" that reads vendor invoices and enters them into the ERP. Every invoice goes through the same four steps: extract fields, validate totals, match the purchase order, post the entry. In the interview version of this story, the follow-up is blunt: "Would you build an agent here? Why or why not?" Most candidates say yes. The strong answer is "no, a workflow", with a reason.
+
+## What it means
+
+Anthropic's "Building effective agents" (Dec 2024) gives the vocabulary most interviewers now use. Both kinds of system are called **agentic systems**, but they differ in who decides the control flow:
+
+- **Workflow.** LLMs and tools are orchestrated through **predefined code paths**. Your code decides the steps. The model fills in each step.
+- **Agent.** The LLM **dynamically directs its own process and tool usage**. The model decides the next step, in a loop, based on what it observes.
+
+The shared building block is the **augmented LLM**: one model call enhanced with **retrieval, tools and memory**. A RAG chatbot is an augmented LLM. A tool-calling assistant is an augmented LLM. Neither is an agent until the model chooses its own sequence of steps.
+
+A useful test: **who writes the `for` loop?** If your code fixes the number and order of steps, it is a workflow. If the model decides when to call which tool and when to stop, it is an agent.
+
+Agency is a spectrum, not a badge. Systems differ in four traits: whether they pursue a goal rather than answer one prompt, plan the steps, act through tools, and adapt when an observation surprises them. The more of these the model controls, the more agentic the system, and the higher the cost and risk.
+
+## Example
+
+The same hiring task at four levels of capability shows what each upgrade adds. A plain LLM drafts a job description but does nothing else. RAG grounds it in your company's past JDs and salary bands. Tools let it post the JD and read application counts. Only the agentic level notices "2 applications after 3 days", proposes broadening the title, and acts after approval.
+
+<LgAssistantLadder />
+
+The widget shows one hiring task at four levels: plain LLM, RAG, tools, and agentic. Pick a level to see which steps the human still carries and which problems are solved: generic advice, can't act, reactive, no memory, can't adapt. The point: each level reuses the one below. The agent adds a goal, a loop and memory of progress on top of an augmented LLM.
+
+Now the invoice case as code. This is a workflow, and it should be:
+
+```python
+def process_invoice(pdf: bytes) -> Result:
+    fields = llm_extract(pdf, schema=InvoiceFields)        # augmented LLM call
+    if not totals_match(fields):                            # programmatic gate
+        return send_to_human(fields, reason="totals")
+    po = erp.find_purchase_order(fields.po_number)          # plain code, no LLM
+    if not po or not llm_check_match(fields, po):           # one narrow LLM call
+        return send_to_human(fields, reason="po_mismatch")
+    return erp.post_entry(fields, po)
+```
+
+Three LLM calls at most, fixed order, every branch testable. An agent version would let the model decide whether to validate, which could skip a step on a hard invoice.
+
+## Interview answer
+
+"I separate workflows from agents by who owns control flow. In a workflow, my code fixes the steps and the LLM fills them in. In an agent, the model picks the next tool call in a loop until it decides it's done. Both are built from an augmented LLM: a model with retrieval, tools and memory. I start with the simplest thing that works: one well-prompted call with retrieval and examples, then a workflow, and an agent only when the steps genuinely can't be known in advance. Agents trade latency, cost and predictability for flexibility, and their errors compound across steps. So I'd refuse an agent when the steps are fixed, when errors are expensive and hard to catch, or when the volume makes a 4x token bill matter. For open-ended tasks, like a coding change across unknown files, the agent earns its cost."
+
+## Under the hood
+
+**The two shapes.**
+
+```text
+Workflow:  input → [LLM step A] → gate → [tool] → [LLM step B] → output
+           (edges written in code; same path every run unless a gate branches)
+
+Agent:     goal → ┌→ LLM decides next action ─→ run tool ─→ observe ─┐
+                  └──────────── until model says "done" or limit hit ──┘
+```
+
+The agent loop itself is covered in [The agent loop](/courses/agents-mcp/the-agent-loop). The mechanics of a single tool call are in the primer, [Tool calling, agents and prompt injection](/courses/llm-fundamentals/tool-calling-and-prompt-injection).
+
+**Why agents cost more and fail more.** Two effects add up:
+
+```text
+P(run succeeds) ≈ p^k          p = per-step success, k = dependent steps
+tokens per task grows ~quadratically with steps (each call re-sends history)
+```
+
+A workflow with 3 steps at 99% each succeeds about 97% of the time. An agent taking 8 steps at 97% each succeeds about 78% of the time. Anthropic reported that its agents used about 4x the tokens of chat interactions, and multi-agent systems about 15x.
+
+**When not to build an agent.** Anthropic's guidance is to find "the simplest solution possible", which "might mean not building agentic systems at all". For many applications, "optimizing single LLM calls with retrieval and in-context examples is usually enough". A quick decision ladder:
+
+1. One prompt with good instructions and examples solves it? Stop.
+2. Needs private or fresh data? Add retrieval.
+3. Needs to act in another system? Add a tool call in fixed code.
+4. Steps known in advance? Use a workflow pattern ([Five workflow patterns](/courses/agents-mcp/workflow-patterns)).
+5. Steps depend on what you discover, task is valuable, and errors are recoverable? Build an agent, with a step limit and approval gates.
+
+**Four questions before building one.** Is the task complex and hard to specify in advance? Is the outcome worth the higher cost and latency? Is the model actually capable at this task type? Can errors be caught and recovered from (tests, review, rollback)? A "no" to any of them means stay at a simpler tier.
+
+**Frameworks.** Anthropic suggests starting with LLM APIs directly, because "many patterns can be implemented in a few lines of code", and frameworks can hide the prompts and responses you need to debug. See [Agent frameworks compared](/courses/agents-mcp/agent-frameworks-compared) for when one pays off.
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| Compounding: 8 steps at 97% each | 0.97^8 ≈ 78% success |
+| Compounding: 3 steps at 99% each | 0.99^3 ≈ 97% success |
+| Agent tokens vs chat (Anthropic, 2025) | about 4x |
+| Multi-agent tokens vs chat (Anthropic, 2025) | about 15x |
+| Augmented LLM | retrieval + tools + memory on one model call |
+| Always on an agent | a max-iterations stop condition and approval for side effects |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single augmented LLM call | Cheapest, fastest, easy to evaluate | Can't do multi-step work | Q&A, extraction, classification |
+| Workflow (fixed code paths) | Predictable, testable per step, cheap | Breaks on inputs its paths don't cover | Steps known in advance: invoices, ticket triage |
+| Agent (model-directed loop) | Handles open-ended tasks and surprises | 4x+ tokens, compounding errors, harder evals | Steps unknown up front: coding, research, debugging |
+| Agent inside a workflow | Bounded autonomy where it's needed | Two layers to reason about | One open-ended step in a fixed pipeline |
+
+## Failure modes
+
+- **Agent where a workflow fits.** Symptom: the same 4 tool calls in the same order in 95% of traces, at 3x the latency of a script. Fix: freeze that path into code and keep the model for the judgment steps.
+- **Skipped steps.** The agent sometimes skips validation on hard inputs. You notice in trajectory evals or audits. Fix: make mandatory steps code, not suggestions in a prompt.
+- **Runaway cost.** A loop without a step or token budget burns through spend on one bad input. Fix: max iterations, per-task token caps, alerts on p99 tokens per task.
+- **Silent wrong actions.** An autonomous write goes out unchecked. Fix: approval gates before irreversible or costly actions ([Human in the loop](/courses/agents-mcp/human-in-the-loop)).
+- **Framework opacity.** A bug hides in a prompt the framework built for you. Fix: log the exact request and response for every model call.
+
+## Likely follow-ups
+
+**Is a RAG chatbot an agent?**
+No. It is an augmented LLM: retrieval runs in fixed code before one model call. It becomes agentic when the model decides whether, what and how many times to retrieve, as in [agentic RAG](/courses/rag-fundamentals/agentic-rag).
+
+**What makes you switch from a workflow to an agent?**
+Traces show the workflow's fixed paths failing on inputs that need a different sequence of steps, and adding branches keeps growing. If the variety is open-ended and the task is valuable, I let the model choose steps, with a step limit and evals on end state.
+
+**How do you limit an agent's autonomy?**
+Least-privilege tools, a max step count and token budget, human approval before side effects, and hard rules enforced in code rather than in the prompt. Autonomy is a dial, not on or off.
+
+**Why not always use a framework?**
+For a first version, the raw API plus a loop is a few dozen lines and I can see every prompt. A framework earns its place when I need checkpoints, interrupts, streaming and tracing that I'd otherwise build myself.
+
+## Common wrong answers
+
+- **"Anything that uses tools is an agent."** A fixed tool call in code is a workflow step. The test is who decides the next step.
+- **"Agents are always better because they're more flexible."** They cost more, are slower and fail in compounding ways. Use the simplest pattern that passes your evals.
+- **"Autonomous means no humans."** Good agents pause for approval on consequential actions. The human moves from operator to supervisor.
+- **"I'd build it with framework X."** Naming a framework doesn't answer the design question. Explain the control flow first.
+
+## Takeaway
+
+Workflows run your code paths and agents let the model choose its own, and both are built from an augmented LLM. Start with one call, move to a workflow, and build an agent only when the steps really can't be known in advance.
+
+## Further reading
+
+- [Anthropic, Building effective agents (Dec 2024)](https://www.anthropic.com/engineering/building-effective-agents)
+- [Anthropic, How we built our multi-agent research system (Jun 2025)](https://www.anthropic.com/engineering/multi-agent-research-system)

@@ -1,0 +1,255 @@
+This is a timed drill. Set a 40-minute timer, read the prompt, and write your own answer before reading the worked one. It pulls together [streaming](/courses/shipping-llm-apps/streaming-llm-responses), [retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries), [long-running jobs](/courses/shipping-llm-apps/long-running-llm-jobs) and [multi-tenancy](/courses/shipping-llm-apps/conversations-and-multi-tenancy) into one round.
+
+## The 40-minute prompt
+
+"We're building an AI assistant for businesses. Users chat with it and get streamed answers grounded in their company's documents. Admins upload documents, which we ingest. Design the public API. You have 40 minutes, no code." The interviewer will push on three things: what happens when a client retries a message while the answer is streaming, how long uploads are handled, and what errors look like.
+
+## What it means
+
+A dedicated API design round lasts about 40–60 minutes. It differs from the 5-minute API step inside a system design round (see [API design in a system design round](/courses/system-design-interviews/api-design-in-system-design)). You lead, and the output is resources, endpoints, payloads, status codes and the contracts around them. Interviewers score:
+
+- **Resource modeling:** nouns, not verbs. Clean nesting.
+- **Retry safety:** idempotency on every POST that creates something or costs money.
+- **Async design:** what's synchronous, what returns 202, and how clients find out.
+- **Error contract:** one consistent, machine-readable format.
+- **Evolution and latency:** versioning, and a latency budget for the critical path.
+
+A time plan that works:
+
+| Minutes | Do |
+| --- | --- |
+| 0–5 | Requirements and scale; confirm who the clients are |
+| 5–10 | Resources and their relationships |
+| 10–25 | Endpoints with request and response shapes |
+| 25–35 | Deep dives: idempotency during streams, async ingestion, errors |
+| 35–40 | Latency budget, rate limits, versioning, recap |
+
+## Example
+
+A full worked answer, as you'd write it on the whiteboard.
+
+**1. Requirements (minutes 0–5).**
+
+- Functional: create conversations, send a message and stream the answer with citations, list history, stop a reply, upload documents, track ingestion.
+- Clients: our web and mobile apps, plus customers' backends through API keys.
+- Non-functional: TTFT p95 under 1.5 s. Tenant isolation. Uploads up to 100 MB. Ingestion takes minutes. Per-tenant rate limits.
+- Scale (assumed and stated): 5,000 tenants, 20,000 concurrent streams at peak.
+
+**2. Resources (minutes 5–10).**
+
+```text
+tenants/{t}                          implied by the API key or token, never in the URL
+  conversations/{c}
+    messages/{m}                     role, content, citations, status, usage
+  documents/{d}                      status: processing | ready | failed
+uploads/{u}                          a presigned upload slot
+operations/{op}                      long-running ingestion (AIP-151 shape)
+```
+
+**3. Endpoints (minutes 10–25).**
+
+Send a message and stream the reply:
+
+```http
+POST /v1/conversations/c_42/messages HTTP/1.1
+Authorization: Bearer <token>
+Idempotency-Key: 0c9f3d5e-8a61-4f2b-b7a4-5e1d2c9a7f30
+Accept: text/event-stream
+Content-Type: application/json
+
+{"content": "What is our refund window for annual plans?"}
+
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+X-Message-Id: m_901
+
+event: message.created
+data: {"user_message_id": "m_900", "assistant_message_id": "m_901"}
+
+id: 1
+event: delta
+data: {"text": "Annual plans can be refunded within 30 days"}
+
+id: 2
+event: citation
+data: {"document_id": "doc_51", "chunk": 14, "page": 3}
+
+event: done
+data: {"status": "complete", "usage": {"input_tokens": 2310, "output_tokens": 88}}
+```
+
+With `Accept: application/json`, the same endpoint waits and returns `201 Created` with the finished assistant message. Backend clients often prefer that.
+
+The other chat endpoints:
+
+```http
+POST /v1/conversations                                   → 201 {"id": "c_42", ...}
+GET  /v1/conversations?limit=20&after=<cursor>           → 200 {"data": [...], "next_cursor": ...}
+GET  /v1/conversations/c_42/messages?limit=50&before=<cursor>
+GET  /v1/conversations/c_42/messages/m_901               → 200 the message, any status
+GET  /v1/conversations/c_42/messages/m_901/events        → resume the stream (Last-Event-ID)
+POST /v1/conversations/c_42/messages/m_901:cancel        → 202, reply ends as "incomplete"
+```
+
+Ingestion, in two steps so large files never pass through the API servers:
+
+```http
+POST /v1/uploads HTTP/1.1
+{"filename": "refund-policy.pdf", "content_type": "application/pdf", "size_bytes": 4200000}
+
+HTTP/1.1 201 Created
+{"id": "up_77", "upload_url": "https://storage.example.com/...signed...", "expires_at": "2026-12-07T10:15:00Z"}
+
+-- client PUTs the bytes straight to object storage, then:
+
+POST /v1/documents HTTP/1.1
+Idempotency-Key: 5b2e8f41-0d3c-4a9e-a6f7-c18d92e4b035
+{"upload_id": "up_77", "title": "Refund policy 2026"}
+
+HTTP/1.1 202 Accepted
+Location: /v1/operations/op_8KQ2
+Retry-After: 5
+{"name": "operations/op_8KQ2", "done": false,
+ "metadata": {"state": "QUEUED", "document": "documents/doc_51"}}
+```
+
+`GET /v1/operations/op_8KQ2` returns progress, then `done: true` with the document or an error. A `document.ready` webhook is optional on top.
+
+**4. Deep dive: a retry during a stream (minutes 25–30).** The mobile app sends a message, the network switches 2 seconds into the reply, and the app retries the POST with the same `Idempotency-Key`.
+
+```text
+POST arrives → look up (tenant, key) in the idempotency store
+  not found              → store key + hash of the body + message ids, start generation
+  found, same body hash,
+    reply streaming      → do NOT start a second generation; attach this connection
+                           to the existing event buffer and replay from the start
+                           (or from Last-Event-ID)
+    reply finished       → replay the stored result (SSE events or the 201 body)
+  found, different body  → 422 problem: key reused with a different request
+```
+
+Generation runs in a worker that writes numbered events to a buffer, so the stream outlives any single connection. A different message sent to the same conversation while a reply is still streaming gets `409 Conflict` with a `conversation-busy` problem type.
+
+**5. Deep dive: errors (minutes 30–35).** Every error uses RFC 9457 problem details:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/problem+json
+Retry-After: 12
+
+{"type": "https://api.example.com/problems/tenant-rate-limited",
+ "title": "Tenant token rate limit exceeded",
+ "status": 429,
+ "detail": "This workspace used 200,000 of 200,000 tokens this minute.",
+ "instance": "/v1/conversations/c_42/messages",
+ "limit_tokens_per_minute": 200000}
+```
+
+Errors after the stream started can't change the 200 status, so they arrive as an event with the same body:
+
+```text
+event: error
+data: {"type": "https://api.example.com/problems/upstream-unavailable", "title": "Model provider unavailable", "status": 503, "detail": "The reply stopped after 140 tokens. Retry to continue.", "message_id": "m_901"}
+```
+
+**6. Latency, limits, versioning (minutes 35–40).**
+
+```text
+TTFT budget, p95 target 1,500 ms
+  auth + tenant rate check         20 ms
+  load history (indexed, cursor)   30 ms
+  query rewrite (small model)     250 ms
+  hybrid retrieval + rerank       300 ms
+  provider TTFT                   800 ms
+  headroom                        100 ms
+```
+
+Per-tenant rate limits return 429 problems with Retry-After. The version lives in the path (`/v1`). New fields and new SSE event types are additive, and clients must ignore what they don't recognize.
+
+## Interview answer
+
+"Resources are conversations, messages, documents, uploads and operations. The tenant comes from the token, never the URL. Sending a message is a POST on the conversation's messages. It streams SSE events for deltas, citations and a final done event with usage, or returns 201 with JSON for backend clients. Every creating POST takes an Idempotency-Key. A retry with the same key never starts a second generation: it attaches to the existing reply's event buffer, or replays the stored result. Reusing a key with a different body is a 422. Uploads go straight to object storage through a presigned URL, and creating the document returns 202 with an AIP-151 operation to poll, plus an optional webhook. All errors are RFC 9457 problem+json with stable type URIs, and mid-stream errors arrive as an error event. I'd hold TTFT under 1.5 s p95 with an explicit latency budget, and version in the path with additive changes."
+
+## Under the hood
+
+**Idempotency store.** One table or Redis hash keyed by `(tenant_id, idempotency_key)`, holding a hash of the request body, the created resource IDs, the status and the stored response. Insert it atomically before doing any work (`INSERT ... ON CONFLICT DO NOTHING`), so two concurrent retries can't both win. Keep keys for at least 24 hours, which is the minimum Stripe documents. The IETF `Idempotency-Key` header draft returns 409 while the first request is still processing and 422 for a reused key with a different payload. For streaming chat, attaching to the in-flight stream is friendlier than a 409, because the client wanted the answer, not an error.
+
+**Why the stream must outlive the connection.** If generation lives inside the request handler, a dropped connection either kills the reply (and the retry starts a new paid generation) or leaves it running with nowhere to send tokens. Moving generation to a worker with a numbered event buffer makes three features cheap: idempotent retries, `Last-Event-ID` resume, and `:cancel` from any device.
+
+**RFC 9457 in one paragraph.** RFC 9457 (July 2023) replaced RFC 7807. The media type is `application/problem+json`. The standard members are `type` (a URI identifying the problem kind, default `about:blank`), `title`, `status`, `detail` and `instance`. You may add extension members such as `limit_tokens_per_minute` or `errors` for field validation, and clients must ignore members they don't understand. Clients branch on `type`, never on the human-readable `detail`.
+
+**Status codes the interviewer expects.**
+
+| Situation | Code |
+| --- | --- |
+| Message created, JSON reply | 201 |
+| Streaming reply | 200, then SSE events |
+| Ingestion accepted | 202 + Location |
+| Invalid body | 400 or 422 with field errors |
+| Not yours, or doesn't exist | 404 (don't reveal other tenants' IDs) |
+| Conversation already generating | 409 |
+| Idempotency key reused with a different body | 422 |
+| Tenant rate limit or quota | 429 + Retry-After |
+| Upstream model down | 503 (or an error event mid-stream) |
+
+**Pagination and filtering.** Cursors everywhere (`before`/`after`, opaque), a server-side cap on `limit`, and filters as query parameters (`?status=ready`). Never `?page=40` on a chat history.
+
+## Numbers to know
+
+- **Round length:** about 5 minutes for the API step in a system design round; 40–60 minutes for a dedicated API design round.
+- **Idempotency key retention:** at least 24 hours (Stripe's documented minimum). Stripe accepts keys up to 255 characters.
+- **TTFT budget:** write it down. With a 1,500 ms target, retrieval plus rewrite plus rerank must fit beside the provider's own TTFT.
+- **Uploads:** send anything over a few MB through presigned URLs, not your API servers.
+- **Polling hint:** `Retry-After: 2`–`10` seconds on operations.
+- **History page size:** cap `limit` at 50–100.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| One POST that streams or returns JSON by `Accept` | One endpoint, one idempotency path | Two response modes to test | Mixed browser and backend clients |
+| Separate `POST` then `GET .../events` | Clean resume and multi-device viewing | Two round trips before the first token | Long replies, mobile, agent runs |
+| Attach retries to the in-flight stream | User gets the answer, no double spend | Needs a worker plus an event buffer | Streaming chat |
+| 409 on a retry while processing | Simple, matches the IETF draft | Client must poll or wait | Non-streaming creates |
+| Upload through the API | One request | Big bodies tie up API servers and time out | Small files only |
+| Presigned upload + 202 operation | Scales, resumable, async | Three calls instead of one | Documents of any real size |
+
+## Failure modes
+
+- **Double replies and double bills.** A retry during a stream starts a second generation. There's no idempotency key, or the key is checked only after generation finishes. Fix: claim the key atomically before starting, and attach retries to the existing stream.
+- **Key collisions across tenants.** Two customers send the same key string. Fix: scope keys by tenant (and by endpoint).
+- **Errors clients can't act on.** Every failure is a 500 with a text message. Fix: problem+json with stable `type` URIs, Retry-After on 429 and 503, and documented types.
+- **Clients break on a new event.** You add a `tool_call` SSE event, and an old client crashes. Fix: document from day one that unknown events and fields are ignored, and test old SDKs against new servers.
+- **Upload timeouts.** 100 MB bodies through the API time out at the load balancer. Fix: presigned uploads and async ingestion.
+- **Leaking existence.** Returning 403 for another tenant's conversation ID confirms it exists. Fix: return 404.
+
+## Likely follow-ups
+
+**How would you add "regenerate this answer"?**
+A custom method, `POST /v1/conversations/c_42/messages/m_901:regenerate`, with its own idempotency key. It creates a new assistant message whose `parent_id` is the user message, so both versions stay in history. The UI shows the newest sibling.
+
+**How does this scale 10×?**
+Streams scale with async API servers and a shared event buffer, so any node can serve any reconnect. Ingestion scales with workers and per-tenant concurrency caps. The real limit becomes provider tokens per minute, so per-tenant token budgets, a gateway with fallbacks, and batch APIs for ingestion matter more than servers.
+
+**Why not GraphQL or gRPC?**
+Public, multi-language customers expect REST with JSON and SSE, which works with any HTTP client and through proxies. gRPC streaming is a good fit between internal services, such as the API tier and the generation workers.
+
+**How do customers know about limits before they hit them?**
+Return rate-limit headers on every response, such as remaining tokens and the reset time, and expose a usage endpoint. Document the 429 problem types and give the quota reset time in the body.
+
+## Common wrong answers
+
+- **Action URLs like `/sendMessage` or `/ingestDocument`.** Model resources: `POST /conversations/{id}/messages`, `POST /documents`.
+- **"POST is fine, clients won't retry."** Mobile clients and SDKs retry on every timeout. Without keys you pay twice and show duplicate answers.
+- **Synchronous ingestion.** A 4-minute request will be cut by a proxy and retried. Return 202 and an operation.
+- **"Return 500 when the model fails mid-stream."** The status line already went out as 200. Send an error event in the problem-details shape.
+
+## Takeaway
+
+Model conversations, messages, documents and operations as resources. Stream with SSE, make every creating POST idempotent so retries attach instead of re-running, push slow work behind 202, and speak RFC 9457 for every error.
+
+## Further reading
+
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457.html)
+- [IETF draft: The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+- [Stripe API: Idempotent requests](https://docs.stripe.com/api/idempotent_requests)

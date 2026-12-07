@@ -1,0 +1,189 @@
+Terraform questions in AI engineer loops are short and pointed: what is state, why is it remote and locked, what does `plan` protect you from, and what is drift. The [backend DevOps lesson](/courses/backend/devops) gives the mental model. This lesson adds the details and the answers you say out loud.
+
+## Two engineers apply at once
+
+Your team keeps the RAG service's infrastructure in Terraform. On Friday evening two engineers run `terraform apply` from their laptops a minute apart. One adds a Redis cache, the other resizes the database. Monday morning the database is the old size, Terraform wants to create a second cache, and nobody can say what is real. The interviewer asks what went wrong and how you would set it up so it cannot happen again.
+
+## What it means
+
+**Terraform** is an infrastructure-as-code tool. You declare the resources you want in HCL files. Terraform works out the API calls that turn reality into that declaration.
+
+- A **provider** is a plugin that talks to one API: `aws`, `google`, `azurerm`, `kubernetes`, `github`.
+- A **resource** is one managed object, such as an S3 bucket or an RDS instance.
+- A **data source** reads something Terraform does not manage, such as the latest AMI or an existing VPC.
+- **Variables** are inputs and **outputs** are values a configuration exposes to callers or other stacks.
+- **State** is Terraform's record of which real object (by cloud ID) each resource block maps to, plus the attributes it last saw.
+- A **module** is a folder of `.tf` files you call with inputs. Every configuration is a module; the one you run from is the root module.
+
+The core loop is `init` (download providers, configure the backend), `plan` (diff desired vs recorded vs real), and `apply` (make the calls and update state).
+
+## Example
+
+A minimal stack with remote, locked state and one bucket for uploaded documents:
+
+```hcl
+terraform {
+  required_version = ">= 1.11"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 6.0" }
+  }
+  backend "s3" {
+    bucket       = "acme-tfstate"
+    key          = "rag-service/prod/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true   # S3-native lock file, no DynamoDB table
+  }
+}
+
+provider "aws" {
+  region = var.region
+}
+
+variable "region" {
+  type    = string
+  default = "ap-south-1"
+}
+
+resource "aws_s3_bucket" "docs" {
+  bucket = "acme-rag-docs-prod"
+}
+
+output "docs_bucket_arn" {
+  value = aws_s3_bucket.docs.arn
+}
+```
+
+The workflow, and what a plan line tells you:
+
+```bash
+terraform init                    # providers + backend
+terraform plan -out=tfplan        # save the exact plan you reviewed
+terraform apply tfplan            # apply that plan, nothing else
+```
+
+```text
+# aws_db_instance.main must be replaced
+-/+ resource "aws_db_instance" "main" {
+      ~ storage_encrypted = false -> true # forces replacement
+```
+
+`~` is an in-place update, `+` create, `-` destroy and `-/+` destroy-then-create. A `-/+` on a database is the line you stop and read twice.
+
+## Interview answer
+
+"Terraform declares infrastructure in code. Providers talk to cloud APIs, resources are the things I manage, and modules package reusable pieces. State maps each resource block to a real cloud ID. `plan` compares my code, the state and the real resources and shows the diff, and `apply` executes it. State must be remote, encrypted and locked: remote so the team and CI share one copy, locked so two applies can't run at once, and encrypted because state holds secrets in plain text. On AWS that's an S3 backend with versioning and `use_lockfile`. In practice only CI applies, from a plan someone reviewed on the pull request. Drift is when someone changes things in the console. `plan` shows it, and I either revert it by applying or adopt it into code."
+
+## Under the hood
+
+**How plan works.** Terraform builds a dependency graph from references (`aws_s3_bucket.docs.arn` makes anything using it depend on the bucket). It refreshes state by reading each real resource, compares the result with your configuration, and orders the changes by the graph. Independent resources are created in parallel, 10 at a time by default (`-parallelism`).
+
+**Replacement.** Some attributes can't change in place, such as encryption on an existing RDS instance or a subnet's CIDR. The provider marks them "forces replacement". By default Terraform destroys first, then creates. `lifecycle { create_before_destroy = true }` reverses that, and `prevent_destroy = true` makes any plan that destroys the resource fail.
+
+**State and locking.** State is JSON. It holds every attribute Terraform knows, including database passwords and generated keys, so treat it as a secret. Locking stops concurrent writes: whoever acquires the lock runs, and the other run fails with a lock error.
+
+```text
+Backend              Lock mechanism (as of Terraform 1.x docs, Dec 2026)
+S3                   use_lockfile = true: a .tflock object next to the state
+S3 (legacy)          dynamodb_table: deprecated, slated for removal
+HCP Terraform        built in, plus run queue and policy checks
+GCS / azurerm        native object or blob lease locking
+```
+
+The S3 backend docs mark DynamoDB-based locking as deprecated. Both settings can be set together while you migrate. Turn on bucket versioning so a corrupted state can be rolled back. If a crashed run leaves a stale lock, `terraform force-unlock <LOCK_ID>` removes it, after you confirm no run is active.
+
+**count vs for_each.** `count` addresses copies by index, `for_each` by key:
+
+```hcl
+resource "aws_subnet" "private" {
+  for_each          = { a = "10.0.1.0/24", b = "10.0.2.0/24", c = "10.0.3.0/24" }
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = each.value
+  availability_zone = "ap-south-1${each.key}"
+}
+```
+
+Remove `b` from that map and only `private["b"]` is destroyed. With `count` over a list, removing the middle item shifts every later index, so Terraform replaces those resources too.
+
+**Modules.** A module call passes inputs and reads outputs:
+
+```hcl
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 6.0"
+  cidr    = "10.0.0.0/16"
+  # ...
+}
+
+resource "aws_db_subnet_group" "db" {
+  subnet_ids = module.vpc.private_subnets
+}
+```
+
+Pin module and provider versions. Commit `.terraform.lock.hcl` so every machine uses the same provider builds.
+
+**Drift.** Drift is when reality differs from state because of a console click, a script or another tool. `terraform plan -refresh-only` shows only what changed outside Terraform. Then you pick one of two moves. Apply the code to revert reality, or edit the code to match and accept the new values. To bring an existing hand-made resource under management, use an `import` block (Terraform 1.5+) and let `plan` generate the matching config. `moved` blocks rename resources without destroying them.
+
+**Environments.** Use one root module per environment (`envs/staging`, `envs/prod`) calling shared modules, each with its own state key. Workspaces share one backend and one configuration. They suit identical copies, but separate roots make prod access and blast radius easier to control.
+
+**OpenTofu.** In August 2023 HashiCorp moved Terraform from MPL 2.0 to the Business Source License. The community forked the last open version as OpenTofu, now a Linux Foundation project under MPL 2.0. The `tofu` CLI is a drop-in replacement for most configurations, and it adds features such as client-side state encryption. HashiCorp is now part of IBM. For interviews: they share the language and the concepts. Pick one per organization and pin the version.
+
+## Numbers to know
+
+- **Default apply parallelism:** 10 concurrent resource operations.
+- **S3-native locking:** `use_lockfile = true`, generally available since Terraform 1.11 (experimental in 1.10). The same release deprecated DynamoDB locking.
+- **`import` blocks:** Terraform 1.5+. `moved` blocks: 1.1+.
+- **Lock file:** `.terraform.lock.hcl` is committed. State files and `.tfvars` with secrets never are.
+- **Version constraints:** `~> 6.0` allows 6.x but not 7.0. Pin providers and modules.
+- **License:** Terraform is BUSL 1.1 since August 2023. OpenTofu is MPL 2.0.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Terraform / OpenTofu | Multi-cloud plus SaaS providers, huge module ecosystem, readable plans | State to manage, HCL is a limited language | Default for most teams |
+| CloudFormation / CDK | No state file to run, native AWS rollback | AWS only, slower feedback on errors | AWS-only shops that want AWS to own state |
+| Pulumi | Real languages (Python, TypeScript), tests in the same language | Easier to write clever, hard-to-review code | Teams that want loops and abstractions in code |
+| Console clicks | Fastest for a one-off | No review, no history, drift guaranteed | Exploring a service in a sandbox account |
+| One big state | Simple references | Slow plans, huge blast radius, lock contention | Very small projects |
+| Split states per layer | Small blast radius, faster plans | Cross-stack references via outputs or data sources | Network, data and app layers owned separately |
+
+## Failure modes
+
+- **Local state on a laptop.** A second engineer has no state, so their plan wants to create everything again and hits name conflicts. Fix: move state to a remote backend with `terraform init -migrate-state`.
+- **No lock.** Two applies interleave and one overwrites the other's state. Symptom: resources exist in the cloud but not in state. Fix: enable locking, run applies only from CI, then `import` the orphans.
+- **Secrets in state or Git.** A generated DB password sits in plain text in state, or `terraform.tfstate` gets committed. Fix: restrict and encrypt the state bucket, use managed secrets such as RDS `manage_master_user_password`, and add state files to `.gitignore`.
+- **Surprise replacement.** An innocent-looking change forces replacement of a database. Fix: read every `-/+`, add `prevent_destroy` to stateful resources, and apply only a saved, reviewed plan.
+- **count index shift.** Removing one list item replaces several resources. Fix: use `for_each` with stable keys, or add `moved` blocks when migrating.
+- **Unpinned providers.** A new major version changes defaults and the plan shows dozens of diffs. Fix: version constraints plus the committed lock file, and upgrade on purpose.
+
+## Likely follow-ups
+
+**How does Terraform run in CI?**
+On a pull request, CI runs `fmt -check`, `validate` and `plan`, and posts the plan as a comment. After merge, it applies that reviewed plan to staging, then prod behind an approval. CI gets cloud credentials through OIDC, not stored keys (see [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates)).
+
+**Someone changed a security group in the console. What happens?**
+The next plan shows the difference as drift and proposes to revert it. If the change was a valid hotfix, I put it in code first so the apply is a no-op. Otherwise I apply to revert. Repeated drift means someone needs a better path than the console, so I find out why.
+
+**Terraform vs Kubernetes manifests vs Helm: where's the line?**
+Terraform provisions the platform: VPC, cluster, database, IAM, DNS. App deployments change many times a day, so they usually go through Helm or GitOps tools like Argo CD. Mixing them means two tools fight over the same objects.
+
+**How would you split state for a growing system?**
+By layer and environment: network, data and app per environment, each with its own state key. Cross-layer values flow through outputs read with `terraform_remote_state` or data sources. Smaller states plan faster and a mistake can only break one layer.
+
+## Common wrong answers
+
+- **"State is just a cache, you can regenerate it."** Without state Terraform can't tell which real resources it owns. Rebuilding means importing every resource by hand.
+- **"Put state in Git so it's versioned."** Git has no locking and state holds secrets. Use a versioned, encrypted bucket with locking.
+- **"`terraform apply` is safe because it shows a plan first."** An interactive apply re-plans at run time. In CI, apply the saved plan file you reviewed, or the code may have moved underneath you.
+- **"Terraform rolls back on failure."** It doesn't. A failed apply leaves whatever was created in place and recorded in state. You fix forward and apply again.
+
+## Takeaway
+
+State is the source of Terraform's power and its biggest risk. Keep it remote, encrypted and locked, apply only reviewed plans from CI, and treat drift as a process bug to fix.
+
+## Further reading
+
+- [Terraform docs: S3 backend (locking, encryption)](https://developer.hashicorp.com/terraform/language/backend/s3)
+- [Terraform docs: State](https://developer.hashicorp.com/terraform/language/state)
+- [OpenTofu documentation](https://opentofu.org/docs/)

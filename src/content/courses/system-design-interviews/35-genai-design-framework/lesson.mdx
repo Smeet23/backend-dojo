@@ -1,0 +1,185 @@
+## "Design an assistant over our 2 million support articles"
+
+The interviewer gives you one line: "Design an assistant that answers customer questions from our 2 million support articles, within two seconds." You know the classic framework: requirements, entities, API, high-level design, deep dives. If you run only that, you will draw a clean load balancer and a database and still fail. The interviewer is waiting to hear how good the answers must be, how you will know, what each answer costs and what happens when the model is wrong.
+
+## What it means
+
+A GenAI design round is a classic design round with a probabilistic, slow and expensive component in the middle. The [classic delivery framework](/courses/system-design-interviews/delivery-framework) still holds. You add five things it never asked for: a quality bar, a choice of AI approach, an evaluation plan, guardrails and a token budget.
+
+The framework this course uses has nine steps:
+
+1. **Requirements.** Functional, then non-functional, including AI-specific ones: quality bar, latency (TTFT and total), cost per request, safety and data rules.
+2. **AI approach.** Prompt only, RAG, fine-tune or agent. Pick the simplest that meets the bar.
+3. **Estimates.** QPS, tokens per request, cost per request and per month, provider rate limits or GPUs.
+4. **Data and indexing pipeline.** The offline path: ingest, parse, chunk, embed, index, update and delete.
+5. **Request pipeline.** The online path: auth, guardrails in, retrieval or tools, prompt assembly, model call, guardrails out, stream.
+6. **Evaluation plan.** Offline golden set, online signals, regression gates.
+7. **Guardrails.** Input, output and action controls, placed in the pipeline.
+8. **Failure modes and degradation.** What breaks and the order you shed features.
+9. **Scaling and cost.** What grows, what saturates first, which levers cut cost.
+
+Two flavours of question use the same framework with different weight. **Serving-infrastructure** problems such as [Design ChatGPT](/courses/system-design-interviews/design-chatgpt) treat the model as a black box and go deep on streaming, GPU scheduling and fairness. **Application** problems such as [a RAG assistant with ACLs](/courses/system-design-interviews/design-rag-assistant-with-acls) go deep on retrieval quality, evals and guardrails.
+
+## Example
+
+Here is the framework applied to the support-assistant prompt, as notes you would put on the whiteboard in the first 15 minutes.
+
+```text
+1. Requirements
+   - Answer customer questions from 2M public help articles, with citations
+   - 5M questions/month; peak 20 QPS; p95 TTFT under 2 s
+   - Quality: at least 90% of answers faithful to sources on the golden set;
+     refuse ("I could not find this") rather than guess
+   - Cost: under $0.02 per answer
+   - Safety: no account data in v1; block prompt injection from user text
+
+2. AI approach: RAG. Knowledge changes weekly and needs citations,
+   so fine-tuning is wrong; no actions, so no agent.
+
+3. Estimates
+   chunks   = 2M articles × 4 chunks = 8M vectors
+   memory   = 8M × 1,024 dims × 4 B ≈ 33 GB float32 (≈ 8 GB int8)
+              → fits one Postgres + pgvector node with a replica
+   tokens   = 4,000 in + 300 out per answer
+   cost     = 4,000 × $3/M + 300 × $15/M = $0.012 + $0.0045 = $0.0165
+   monthly  = 5M × $0.0165 ≈ $82,500
+   rate     = 20 QPS × 60 × 4,000 = 4.8M input tokens/min at peak
+
+4–5. Pipelines: CDC → parse → chunk → embed → pgvector + BM25
+     query → rewrite → hybrid search → rerank → top 6 → LLM → cite → stream
+
+6. Evals: 400 real questions with gold articles; Recall@20, faithfulness,
+   refusal accuracy; gate every prompt or model change in CI
+
+7–9. Guardrails, degradation ladder, cost levers (cache, smaller model)
+```
+
+The price line uses illustrative prices of $3 and $15 per million input and output tokens. Say "illustrative, I'd check the current price". The rate-limit line matters: 4.8M input tokens per minute is a real quota conversation with the provider.
+
+## Interview answer
+
+"I run GenAI rounds on the classic framework plus five additions. In requirements I pin down the quality bar, TTFT, cost per request and safety and data rules, because they drive everything else. Then I pick the AI approach, and I start from the simplest: a prompt, then RAG for private or changing knowledge, fine-tuning only for format or behaviour, and an agent only when the task needs multi-step actions. I estimate tokens per request, cost per month and the provider rate limit or GPU count. I draw two pipelines: offline indexing and the online request path, with guardrails placed in it. Then I give the evaluation plan: a golden set gating every change, plus online signals. I close with failure modes, a degradation ladder and the cost levers."
+
+## Under the hood
+
+**AI-specific requirements.** Ask for these by name. Each one changes the design.
+
+| Requirement | Question to ask | What it changes |
+| --- | --- | --- |
+| Quality bar | "What does a good answer look like? Is a refusal OK?" | Eval metrics, model size, reranker |
+| Latency | "Is TTFT or total time the SLO? Streaming?" | Context size, retrieval budget, model choice |
+| Cost | "Budget per request or per month?" | Model tier, caching, routing |
+| Safety | "Any actions with side effects? Regulated data?" | Guardrails, approvals, sandboxing |
+| Data | "Can data leave the tenant or the region?" | Provider vs self-host, ACLs, logging |
+| Freshness | "How fast must new content show up?" | Ingestion pipeline design |
+
+**Choosing the AI approach.** Walk this ladder out loud and stop at the first rung that meets the bar. The full decision is in [prompt vs RAG vs fine-tuning](/courses/llm-fundamentals/prompt-vs-rag-vs-fine-tuning).
+
+```text
+1. Prompt only         task needs only public knowledge and instructions
+2. RAG                 needs private, large or changing knowledge, or citations
+3. Fine-tune (LoRA)    needs a format, tone or narrow skill prompts can't hold,
+                       or a smaller, cheaper model at the same quality
+4. Workflow            fixed multi-step process: chain or route LLM calls in code
+5. Agent               steps not known in advance; needs tools and a loop
+```
+
+Fine-tuning teaches behaviour, not facts. Agents trade predictability for flexibility, so you must justify them; see [workflow patterns](/courses/agents-mcp/workflow-patterns).
+
+**The request pipeline.** Almost every GenAI design has the same online shape. Name each stage with a latency budget.
+
+```text
+client ─► gateway (auth, rate limit, tenant) ─► input guardrails
+      ─► retrieval / tools ─► context assembly (token budget)
+      ─► model call via LLM gateway (routing, retries, fallback)
+      ─► output guardrails (schema, citations, PII) ─► stream to client
+      └─► traces, tokens, cost, feedback ─► eval and monitoring store
+```
+
+The LLM gateway is its own component: see [routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks).
+
+**Evaluation plan.** Interviewers now grade this as heavily as the architecture. Cover three layers:
+
+- **Offline:** a golden set of 200–500 real inputs with expected outputs or gold sources. Score retrieval (Recall@k) and answers (faithfulness, correctness) with validated LLM judges. See [evals fundamentals](/courses/shipping-llm-apps/evals-fundamentals).
+- **Gates:** every prompt, model or retrieval change runs the set in CI and blocks on regression. See [evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production).
+- **Online:** sampled judge scores on live traffic, thumbs-down, refusal and escalation rate, cost and latency per request.
+
+**Guardrails.** Place them at three points: input (injection, PII, abuse), output (schema, grounding, policy) and actions (allowlists, approvals). Classifiers are a layer, not a fix. See [input and output guardrails](/courses/agents-mcp/input-and-output-guardrails).
+
+**Degradation ladder.** Decide the order before the incident. A common one, cheapest quality loss first:
+
+```text
+reranker off → smaller top-k → smaller model → queue as batch → honest error
+```
+
+Never fail silently: tell the user the answer is degraded or delayed.
+
+**Cost model.**
+
+```text
+cost/request  = input_tokens × p_in + output_tokens × p_out
+              (− cached prefix × discount, + retrieval and infra)
+monthly       = requests/month × cost/request
+peak TPM      = peak QPS × 60 × tokens per request   ← compare with quota
+GPUs (self)   = peak output tokens/s ÷ tokens/s per GPU at your SLO × headroom
+```
+
+## Numbers to know
+
+- **Time split for 45 minutes:** requirements and AI approach ~8 min, estimates ~3, pipelines ~12, evals and guardrails ~8, deep dives and failure modes ~10.
+- **Output price:** usually about 4–5× the input price per token. See [token pricing](/courses/llm-fundamentals/token-pricing).
+- **Cache reads:** about 0.1× the input price on current major models as of late 2026; batch APIs about 50% off with up to 24 hours of latency.
+- **Chat TTFT target:** p95 near 1 s; a 2 s budget leaves about 300 ms for retrieval and reranking.
+- **Golden set:** 200–500 real examples to start; 20–50 tasks is enough for a first agent eval suite.
+- **Errors compound:** 95% per step over 10 steps is about 60% end to end. This is the core argument against unnecessary agents.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompt only | Fastest to ship, no data pipeline | No private or fresh knowledge | Public knowledge, formatting tasks |
+| RAG | Fresh private knowledge, citations, ACLs | Ingestion pipeline, retrieval tuning | Docs, policies, tickets, wikis |
+| Fine-tune | Consistent format, smaller model, lower latency | Training data, retraining, stale facts | Narrow repeated task at high volume |
+| Workflow | Predictable, testable, cheap | Can't handle unplanned steps | Known multi-step processes |
+| Agent | Handles open-ended tasks with tools | Cost, latency, compounding errors, new attack surface | Steps vary per task and tools are needed |
+| Managed API | Best models, no GPUs to run | Rate limits, data leaves your boundary | Most products, bursty load |
+| Self-hosted model | Data control, cost at steady high load | GPU ops, weaker models | Strict residency or very high steady volume |
+
+## Failure modes
+
+- **No quality bar.** The design "works", but nobody can say if a change made it worse. Symptom: prompt tweaks ship on vibes and complaints rise. Fix: define the metric and golden set in requirements.
+- **Agent where a workflow fits.** Cost and latency balloon and success rate drops as steps compound. Fix: justify every loop; prefer a fixed chain with one LLM call per step.
+- **Token budget ignored.** The bill or the rate limit surprises you at launch. Symptom: 429 errors at peak. Fix: compute peak TPM against the quota, cap context and route easy requests to a smaller model.
+- **Guardrails as a single classifier.** Indirect prompt injection in retrieved text still reaches a tool. Fix: least-privilege tools, approvals for side effects and treating retrieved text as untrusted.
+- **Silent degradation.** Under load the system drops the reranker and quality falls without anyone knowing. Fix: tag degraded responses, alert on them and show the user.
+
+## Likely follow-ups
+
+**How is this different from a classic system design round?**
+The core component is probabilistic, slow and priced per token. So the interviewer expects a quality bar and eval plan, guardrails for wrong or unsafe output, and a cost and rate-limit budget. The distributed-systems parts still matter, but they are rarely where GenAI candidates lose points.
+
+**RAG or fine-tuning here?**
+RAG for knowledge that is private, changes or needs citations, because you update an index, not weights. Fine-tune for behaviour: a strict format, tone or a narrow task, often to move to a smaller model. They combine: a fine-tuned small model can still answer over retrieved context.
+
+**How do you know your design is good before launch?**
+I build a golden set from real queries, with gold sources and reference answers, and score retrieval and answers separately. Judges are validated against human labels. Launch is gated on thresholds agreed in requirements, then a shadow or canary run compares online signals.
+
+**How does it scale 10×?**
+The stateless services and retrieval scale horizontally. The model is the bottleneck in quota, GPUs and cost. The levers are caching, routing easy traffic to smaller models, batching offline work and raising quotas or adding self-hosted capacity, in that order.
+
+## Common wrong answers
+
+- **"I'd fine-tune the model on our documents."** Fine-tuning does not reliably add facts and goes stale. RAG is the default for knowledge.
+- **"Let's build a multi-agent system."** Without a reason, that is cost and failure compounding. Start with one call or a workflow and justify each step up.
+- **"We'll evaluate with user feedback after launch."** Feedback is sparse and biased. You need an offline golden set that gates changes before launch.
+- **Drawing boxes with no token numbers.** A GenAI design without cost per request and peak tokens per minute is missing its main constraint.
+
+## Takeaway
+
+Run the classic framework, but add the quality bar, the simplest AI approach that meets it, token and rate-limit math, an eval plan and guardrails. Close every GenAI design with failure modes and a degradation ladder.
+
+## Further reading
+
+- [Anthropic: Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+- [Hello Interview: Delivery framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery)
+- [Chip Huyen: Building a generative AI platform](https://huyenchip.com/2024/07/25/genai-platform.html)

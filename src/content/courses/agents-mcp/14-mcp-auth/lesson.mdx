@@ -1,0 +1,156 @@
+A remote MCP server is an OAuth 2.1 **resource server**. It validates tokens; it does not issue them. Know the discovery chain, the three ways a client gets a client ID, why tokens are audience-bound, and why passing the user's token through to an upstream API is forbidden. All details are as of the 2026-07-28 MCP spec.
+
+## The Jira server that forwarded tokens
+
+Your platform team ships a remote MCP server for Jira. Version one takes whatever bearer token the agent sends and forwards it to the Jira API. It works in the demo. Then security review finds that any token Jira accepts, including tokens issued to other apps, now works through your server. Your logs show "the MCP server" doing everything, so you cannot tell which client acted. The fix is the MCP authorization model, not a patch.
+
+## What it means
+
+Authorization is **optional** in MCP, and it applies to HTTP transports. A **stdio** server should not use this flow. It gets credentials from its environment, since the user launched it.
+
+For a protected remote server, the spec maps MCP onto OAuth roles:
+
+- **MCP server = OAuth 2.1 resource server.** It accepts and validates access tokens.
+- **MCP client = OAuth 2.1 client.** It gets a token on the user's behalf and sends it on every request.
+- **Authorization server (AS)** = issues the tokens and talks to the user. It can be co-hosted with the MCP server or be your existing identity provider.
+
+The client finds the AS through **OAuth 2.0 Protected Resource Metadata (RFC 9728)**, which the MCP server must publish. That split came in 2025-06-18. In the 2025-03-26 spec, the MCP server could play the authorization server itself. For OAuth basics (authorization code flow, PKCE, scopes), see [Auth](/courses/backend/auth).
+
+## Example
+
+The first request has no token:
+
+```http
+POST /mcp HTTP/1.1
+Host: mcp.example.com
+
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource",
+                         scope="files:read"
+```
+
+The client fetches the protected resource metadata. The fields come from RFC 9728, and the spec requires `authorization_servers`:
+
+```json
+{
+  "resource": "https://mcp.example.com",
+  "authorization_servers": ["https://auth.example.com"],
+  "scopes_supported": ["files:read", "files:write"]
+}
+```
+
+Then the client runs the flow:
+
+```text
+1. GET https://auth.example.com/.well-known/oauth-authorization-server
+   (fall back to /.well-known/openid-configuration)
+   Check: issuer matches, code_challenge_methods_supported present (else refuse).
+2. Get a client_id: pre-registered > Client ID Metadata Document > Dynamic Client Registration.
+3. Open the browser: /authorize?client_id=...&code_challenge=...(S256)
+                     &resource=https://mcp.example.com&scope=files:read&state=...
+4. User signs in and consents. Redirect back with code + iss.
+5. Check iss matches the recorded issuer (RFC 9207), then POST /token with code_verifier + resource.
+6. Every MCP request: Authorization: Bearer <access token>.
+```
+
+With a **Client ID Metadata Document**, the `client_id` is itself an HTTPS URL. The AS fetches it:
+
+```json
+{
+  "client_id": "https://app.example.com/oauth/client-metadata.json",
+  "client_name": "Example MCP Client",
+  "redirect_uris": ["http://127.0.0.1:3000/callback"],
+  "grant_types": ["authorization_code"],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+## Interview answer
+
+"A remote MCP server is an OAuth 2.1 resource server. On a request without a token it returns 401 with a `WWW-Authenticate` header pointing at its protected resource metadata, RFC 9728. That document names the authorization server. The client discovers the AS metadata, gets a client ID, and runs the authorization code flow with PKCE S256 and the `resource` parameter from RFC 8707, so the token is bound to that one MCP server. The server must check the token's audience and must never pass the token through to an upstream API. If it calls GitHub or Jira, it uses a separate token from that service's own authorization server. For client IDs, the 2026-07-28 spec prefers Client ID Metadata Documents, where the client ID is an HTTPS URL to a JSON document, and deprecates Dynamic Client Registration. In enterprises, the Enterprise-Managed Authorization extension lets the company IdP decide access through SSO instead of per-user consent screens."
+
+## Under the hood
+
+**Discovery.** The server must support either the `resource_metadata` parameter in its 401 challenge or a well-known URI. For an endpoint at `https://example.com/public/mcp`, that is `/.well-known/oauth-protected-resource/public/mcp`, then the root `/.well-known/oauth-protected-resource`. Clients must try both. For the AS, clients must try RFC 8414 OAuth metadata and OpenID Connect Discovery. They must reject a metadata document whose `issuer` differs from the URL they built.
+
+**Client registration, in priority order.**
+
+1. **Pre-registered** client ID, if the client already has one for this AS.
+2. **Client ID Metadata Documents (CIMD)**, if the AS advertises `client_id_metadata_document_supported: true`. The document must include `client_id`, `client_name` and `redirect_uris`, and `client_id` must equal its own URL. No registration call is needed, and the ID is portable across authorization servers. Added in 2025-11-25.
+3. **Dynamic Client Registration (DCR, RFC 7591)**, a `POST /register`. Deprecated in 2026-07-28 and kept for authorization servers without CIMD.
+4. Otherwise, ask the user to enter client details.
+
+**Token request rules.**
+
+- **PKCE is mandatory**, with `S256` when possible. If the AS metadata has no `code_challenge_methods_supported`, the client must refuse to proceed.
+- **The `resource` parameter** (RFC 8707) goes in both the authorization and token requests, set to the MCP server's canonical URI, such as `https://mcp.example.com`. The AS can then mint a token whose audience is that server only.
+- **`iss` validation** (RFC 9207, required on clients as of 2026-07-28). The client records the expected issuer before redirecting, and checks the `iss` returned with the code before redeeming it. This blocks **mix-up attacks**, where a malicious AS tricks the client into sending it a code from an honest AS. PKCE alone does not stop this.
+- Tokens go in the `Authorization: Bearer` header on **every** HTTP request, never in the query string.
+
+**Token validation on the server.** The MCP server must validate tokens per OAuth 2.1 and check that it is the intended audience. Invalid or expired tokens get `401`. A valid token with too little scope gets `403` with `error="insufficient_scope"` and the needed `scope`. The client then does **step-up authorization**: it requests the union of its old scopes and the new ones, and retries a few times at most.
+
+**No token passthrough.** The spec says the MCP server must not accept or transit any other tokens. If it calls an upstream API, it acts as that API's OAuth client and uses a separate token issued by the upstream AS. Passthrough breaks audience checks, bypasses the server's own rate limits and controls, and destroys the audit trail.
+
+**The confused deputy.** The spec's case is an MCP **proxy** server that uses one static client ID with a third-party AS, while letting MCP clients register dynamically. After a user consents once, the third-party AS sets a consent cookie for that static client ID. An attacker registers a client with `redirect_uri=attacker.com` and sends the user a link. The cookie skips the consent screen, and the proxy sends its own authorization code to the attacker. The fix: the proxy must show its own **per-client consent** before forwarding to the third party. It must also match redirect URIs exactly and validate `state`. More broadly, any server acting with the user's authority must check that this caller is allowed this action. See [MCP security](/courses/agents-mcp/mcp-security).
+
+**Enterprise-Managed Authorization (EMA).** This extension (`io.modelcontextprotocol/enterprise-managed-authorization`) was announced stable on June 18, 2026. The user signs in to the MCP client through company SSO. The client exchanges that identity assertion at the IdP for an **ID-JAG** (Identity Assertion JWT Authorization Grant) using RFC 8693 token exchange. The IdP applies company policy first. The client then trades the ID-JAG at the MCP server's AS for an access token using the JWT bearer grant, with no browser redirect. Revoking access at the IdP revokes it for every MCP server.
+
+## Numbers to know
+
+- **Roles:** 3 (resource server, client, authorization server). The MCP server is never required to be the AS.
+- **RFCs to name:** 9728 protected resource metadata, 8414 AS metadata, 8707 resource indicators, 9207 issuer identification, 7591 DCR (deprecated for MCP), 8693 token exchange (EMA).
+- **Status codes:** `401` no or invalid token, `403` insufficient scope, `400` malformed request.
+- **Registration priority:** pre-registered, CIMD, DCR, manual entry.
+- **CIMD required fields:** 3 (`client_id`, `client_name`, `redirect_uris`).
+- **Deprecation clock:** DCR deprecated 2026-07-28, kept at least 12 months.
+- **Refresh math, worked:** an 8-hour agent run with 15-minute access tokens needs 32 tokens, so 31 refreshes. Short-lived tokens limit the damage of a leak.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Pre-registered client | Simple, fully controlled by the AS admin | Manual setup per client and AS | Known first-party clients |
+| Client ID Metadata Document | No registration call, portable ID, AS sees a real domain | AS must fetch URLs safely (SSRF) | Open ecosystem, clients and servers with no prior relationship |
+| Dynamic Client Registration | Works with older authorization servers | Deprecated, unbounded client records, weak identity | Only when the AS lacks CIMD |
+| Enterprise-Managed Authorization | Central policy, SSO, one-place revocation | Needs IdP, client and AS support | Company-wide rollouts |
+| Static API key header | Trivial to build | No user identity, no scopes, hard to rotate | Internal prototypes only |
+
+## Failure modes
+
+- **No audience check.** The server accepts any token its AS signed, including ones minted for other services. Fix: validate `aud` against your canonical URI, and have clients always send `resource`.
+- **Token passthrough.** The server forwards the client's token upstream. Symptom: upstream logs show the wrong identity and your rate limits are bypassed. Fix: a separate upstream token per user, obtained through the upstream's own OAuth flow.
+- **Incremental scope challenges.** The server asks for one missing scope at a time, and the user sees three consent screens for one action. Fix: return every scope the operation needs in one challenge.
+- **Over-broad scopes.** The client requests everything in `scopes_supported` and a leaked token can do everything. Fix: minimal base scopes and step-up for writes.
+- **SSRF through discovery.** A malicious server's `resource_metadata` points at `169.254.169.254`. Fix: HTTPS only, block private ranges, and use an egress proxy for server-side clients. The same applies to an AS fetching CIMD URLs.
+- **Localhost redirect impersonation.** An attacker uses a real client's CIMD URL with a localhost redirect. Fix: the AS warns on localhost-only redirect URIs and clearly displays the redirect hostname.
+
+## Likely follow-ups
+
+**Why make the MCP server a resource server instead of its own authorization server?**
+Companies already run identity providers with MFA, policy and audit. Splitting the roles lets an MCP server plug into Okta, Entra ID or Auth0 instead of reimplementing login and token issuance. It also lets one AS protect many MCP servers.
+
+**How does the server call GitHub on the user's behalf?**
+It runs its own OAuth flow with GitHub as a GitHub client, stores the user's GitHub token server-side keyed to the MCP user, and uses it for upstream calls. It never reuses the token the MCP client sent.
+
+**Why did CIMD replace DCR?**
+With DCR every client registers anew with every AS, creating unbounded records with no verified identity. With CIMD the client ID is an HTTPS URL the client controls, so the AS can apply domain trust policies, and the ID is portable across authorization servers.
+
+**What about agents with no user, such as a nightly job?**
+The spec allows clients acting on their own behalf, such as `client_credentials` clients. They authenticate as themselves, so give them narrow scopes. They may skip step-up and fail fast.
+
+## Common wrong answers
+
+- **"The MCP server issues the tokens."** Since 2025-06-18 it is a resource server. The AS may be separate.
+- **"Just forward the user's token to the backend API."** Token passthrough is explicitly forbidden.
+- **"stdio servers need OAuth too."** The spec says stdio implementations should get credentials from the environment instead.
+- **"Dynamic Client Registration is how MCP clients register."** It is deprecated as of 2026-07-28. Client ID Metadata Documents are the default.
+
+## Takeaway
+
+The MCP server validates audience-bound tokens from a discoverable authorization server and never passes them through. Clients use PKCE, `resource` and CIMD.
+
+## Further reading
+
+- [MCP spec 2026-07-28: Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+- [MCP Security Best Practices: confused deputy and token passthrough](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+- [Enterprise-Managed Authorization extension](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization)

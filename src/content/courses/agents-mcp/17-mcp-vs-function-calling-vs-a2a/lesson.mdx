@@ -1,0 +1,152 @@
+## Three protocols in one architecture review
+
+Your team built a travel-booking agent. Product wants partners' agents to hand it trips to book, and the booking agent needs your flights database and a payments API. One engineer says "just use function calling", another says "wrap it all in MCP", a third says "this is what A2A is for". The interviewer asks you to settle it.
+
+## What it means
+
+They are three layers, not three competitors.
+
+- **Function calling** (tool use) is the contract between a model and *your application* inside one provider API. You send JSON schemas; the model returns a structured call; your code runs it. It says nothing about where the tool lives or how it is discovered.
+- **MCP** is the contract between an *AI application* and *tool and data servers*. A host's client talks JSON-RPC 2.0 to a server that advertises tools, resources and prompts. It turns N apps × M integrations into N + M. The model still invokes MCP tools through function calling; MCP standardizes the other side.
+- **A2A (Agent2Agent)** is the contract between *agents*. The remote agent is opaque: you do not see its tools, prompts or memory. You discover it through an **Agent Card**, send it a **message**, and get back a **task** with a lifecycle, plus **artifacts** as outputs.
+
+Rule of thumb: MCP gives an agent hands (tools and data). A2A gives it colleagues (other agents that own their own reasoning). Function calling is the nerve between the model and either one.
+
+## Example
+
+A partner's planner agent books through yours. The full stack for one request:
+
+```text
+Partner planner agent
+   │  A2A: SendMessage("Book LHR→BLR, 12 Jan, under ₹60k")
+   ▼
+Your booking agent  ── returns Task {id, state: TASK_STATE_WORKING}
+   │  model emits tool call: search_flights(...)      ← function calling
+   ▼
+Your MCP client  ── tools/call search_flights         ← MCP (JSON-RPC 2.0)
+   ▼
+Flights MCP server ── Postgres
+```
+
+The partner first reads your Agent Card from `https://booking.example.com/.well-known/agent-card.json` (abridged, A2A 1.0 shape):
+
+```json
+{
+  "name": "Booking Agent",
+  "description": "Books flights and hotels within a budget.",
+  "version": "2.1.0",
+  "supportedInterfaces": [
+    { "url": "https://booking.example.com/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }
+  ],
+  "capabilities": { "streaming": true, "pushNotifications": true },
+  "skills": [
+    { "id": "book-flight", "name": "Book a flight", "description": "Search and book flights given route, date and budget." }
+  ],
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["application/json"],
+  "securitySchemes": { "oidc": { "openIdConnectSecurityScheme": { "openIdConnectUrl": "https://id.example.com/.well-known/openid-configuration" } } }
+}
+```
+
+Then it sends a message (HTTP+JSON binding shown; the JSON-RPC method is `SendMessage`):
+
+```http
+POST /message:send
+Content-Type: application/json
+
+{ "message": { "messageId": "6f1c…", "role": "ROLE_USER",
+               "parts": [ { "text": "Book LHR to BLR on 12 Jan, under ₹60,000" } ] } }
+```
+
+The reply is a task: `{"task": {"id": "task-uuid", "contextId": "ctx-uuid", "status": {"state": "TASK_STATE_WORKING"}}}`. The partner streams updates or gets a webhook when it reaches `TASK_STATE_COMPLETED` with an artifact holding the booking.
+
+## Interview answer
+
+"They sit at different layers and I'd use all three here. Function calling is how the model asks my code to do something; it's provider-specific and has no discovery. MCP standardizes the app-to-tool side: my booking agent's host connects to a flights MCP server and a payments MCP server, so the same servers work in any MCP host. A2A is for agent-to-agent delegation, where the other side is an opaque agent with its own reasoning. The partner discovers us through our Agent Card at `/.well-known/agent-card.json`, sends a message, and gets a task with states like working, input-required and completed, with results as artifacts. If the partner only needs a deterministic 'book this flight' call, I'd expose an MCP tool or plain API instead. A2A earns its keep when the work is long-running, multi-turn or owned by another team's agent."
+
+## Under the hood
+
+**Function calling.** A per-request list of tool schemas, a structured model output, and your loop (see [the agent loop](/courses/agents-mcp/the-agent-loop)). Schemas and message formats differ by provider; frameworks paper over them.
+
+**MCP.** Hosts, clients and servers over stdio or Streamable HTTP. Discovery is `tools/list`, `resources/list`, `prompts/list`. As of the 2026-07-28 spec the core is stateless: no `initialize` handshake or session header, a required `server/discover`, and per-request `_meta` (see [transports and the stateless spec](/courses/agents-mcp/mcp-transports-and-stateless-spec)). Results come back in one call; long jobs use the official tasks extension.
+
+**A2A 1.0.** The core concepts:
+
+- **Agent Card**: identity, `supportedInterfaces` (each with a URL and binding), `capabilities`, `skills`, input and output modes, `securitySchemes`, and optional JWS `signatures`. An authenticated client can fetch a richer card with `GetExtendedAgentCard`.
+- **Message** with `role` and `parts` (text, file or structured data). **Task** with an `id`, a `contextId` grouping related tasks, a status and **Artifacts** (outputs built from parts).
+- **Operations**: `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, push-notification config CRUD, `GetExtendedAgentCard`. In 1.0, JSON-RPC methods use PascalCase; 0.x tutorials show slash names such as `message/send`.
+- **Bindings**: JSON-RPC, gRPC and HTTP+JSON. Streaming uses Server-Sent Events. Push notifications are HTTP POSTs to a client webhook.
+- **Task states**: `SUBMITTED`, `WORKING`, `INPUT_REQUIRED`, `AUTH_REQUIRED`, `COMPLETED`, `FAILED`, `CANCELED`, `REJECTED` (each prefixed `TASK_STATE_`). Completed, failed, canceled and rejected are terminal.
+
+**Version-history cheat sheet.**
+
+```text
+Function calling   OpenAI function calling: Jun 2023; every major provider followed.
+MCP 2024-11-05     Initial release (Anthropic).
+MCP 2025-03-26     Streamable HTTP replaces HTTP+SSE; OAuth 2.1.
+MCP 2025-06-18     Structured tool output, elicitation, servers as OAuth resource servers.
+MCP 2025-11-25     Experimental tasks, Client ID Metadata Documents.
+MCP → AAIF         9 Dec 2025: donated to the Linux Foundation's Agentic AI Foundation.
+MCP 2026-07-28     Stateless core; Sampling, Roots, Logging, HTTP+SSE, DCR deprecated.
+A2A launch         Apr 2025 (Google).
+A2A → LF           Jun 2025: donated to the Linux Foundation. Aug 2025: IBM's ACP merges in.
+A2A 1.0            Early 2026 (AAIF says March): first stable spec; 0.1, 0.2, 0.3 before it.
+A2A → AAIF         17 Aug 2026: joins MCP under the Agentic AI Foundation.
+```
+
+## Numbers to know
+
+- **Integration math:** 5 apps × 20 tools = 100 custom integrations without a protocol; 5 + 20 = 25 with one.
+- **Agent Card path:** `/.well-known/agent-card.json`. Older 0.x material used `agent.json`.
+- **A2A task states:** 8 meaningful states (plus `UNSPECIFIED`), 4 terminal.
+- **A2A bindings:** 3 (JSON-RPC, gRPC, HTTP+JSON). MCP transports: 2 current (stdio, Streamable HTTP).
+- **Polling cost:** a 20-minute task polled every 5 s is 240 `GetTask` calls; push notifications need a handful of webhooks.
+- **Current versions as of Dec 2026:** MCP 2026-07-28, A2A 1.0. Check both sites before an interview.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Plain function calling | Simplest, no extra process, full control | Provider-specific, no reuse across apps | One app, its own tools |
+| MCP server | Reusable across hosts, standard discovery and auth | A server to run and secure; tool text enters context | Tools or data many AI apps should share |
+| A2A agent | Delegation to opaque agents, long-running tasks, streaming, push | Heavier: cards, task store, auth between orgs | Another team's or vendor's agent owns the work |
+| Plain REST API | Deterministic, well understood | Model needs a wrapper tool | The callee needs no reasoning |
+
+## Failure modes
+
+- **A2A for a CRUD call.** Every "agent" is a thin wrapper around one function, so you pay for task stores and model calls for nothing. Symptom: tasks complete in one step, every time. Fix: expose an MCP tool or REST endpoint.
+- **MCP for delegation.** A tool that blocks for 20 minutes while a hidden agent runs. Symptom: client timeouts, no progress. Fix: A2A tasks or the MCP tasks extension.
+- **Trusting Agent Cards.** A spoofed card advertises skills it lacks or points to an attacker URL. Fix: fetch over TLS from the expected domain, verify card signatures, authenticate with the declared schemes.
+- **Version drift.** A 0.3 client sends `message/send` to a 1.0 server. Fix: read `protocolVersion` in `supportedInterfaces` and pin SDK versions.
+- **Untrusted output from peers.** A remote agent's artifact contains injected instructions. Fix: treat A2A outputs like any untrusted tool result (see [prompt injection](/courses/agents-mcp/prompt-injection-and-lethal-trifecta)).
+
+## Likely follow-ups
+
+**Couldn't you wrap a remote agent as an MCP tool?**
+Yes, and for short, single-shot delegations that is fine. You lose A2A's task lifecycle, multi-turn input-required flow, streaming of partial artifacts and cross-org discovery. Choose by how long and interactive the work is.
+
+**Does MCP replace function calling?**
+No. The model still emits a tool call through the provider's function-calling interface. MCP standardizes how the host finds and executes the tool on a server.
+
+**How do two companies' agents authenticate in A2A?**
+The Agent Card declares `securitySchemes` such as OAuth 2.0 or OpenID Connect. The client obtains credentials out of band and sends them on each request. Cards can be signed with JWS so the client can verify who published them.
+
+**What happens when the remote agent needs more information?**
+The task moves to `TASK_STATE_INPUT_REQUIRED`. The client sends another message with the same task and context IDs to continue it.
+
+## Common wrong answers
+
+- **"A2A and MCP compete; pick one."** They are complementary layers and now share a home in the Agentic AI Foundation.
+- **"MCP is a REST replacement."** It is a protocol for AI hosts to discover and call capabilities, not a general API style.
+- **"Function calling means the model calls the API."** The model emits a request; your code executes it.
+- **"A2A agents share their tools with the caller."** A2A agents are opaque. The caller sees skills on the card, not internal tools.
+
+## Takeaway
+
+Function calling connects a model to code, MCP connects an app to tools and data, and A2A connects agents to agents. Use the lightest layer the work needs.
+
+## Further reading
+
+- [A2A Protocol Specification](https://a2a-protocol.org/latest/specification/)
+- [MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+- [AAIF: A2A joins the Agentic AI Foundation](https://aaif.io/blog/a2a-joins-aaif)

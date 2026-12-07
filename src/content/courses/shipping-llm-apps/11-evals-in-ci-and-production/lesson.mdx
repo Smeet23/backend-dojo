@@ -1,0 +1,148 @@
+import { EvCicdGuardrailSorter } from "@/components/widgets/EvCicdGuardrailSorter";
+
+## A one-line prompt edit ships on Friday
+
+A teammate shortens the system prompt of your real-estate assistant to cut tokens. Nobody notices a problem, and the change merges on Friday. By Monday, support has twelve tickets: the assistant now emails clients without checking the calendar first. No exception fired. The interviewer asks: "How would your pipeline have caught this before merge, and how would you have noticed it in production?"
+
+## What it means
+
+Evals run in two places, and they answer different questions.
+
+- **CI evals (offline)** are regression tests for **known** failure modes. A fixed golden set runs on every prompt, model or tool change. If a check that used to pass now fails, the build fails.
+- **Production evals (online)** look for **unknown** failure modes and measure how often known ones happen on real traffic. They take two forms:
+  - **Async evals** score a sample of finished traces. They add no latency.
+  - **Guardrails** run in the request path and block a bad output before the user sees it.
+
+A short way to say it: CI covers the known unknowns, production monitoring covers the unknown unknowns. Both feed new cases back into the golden set.
+
+## Example
+
+The golden set is a JSONL file in the repo, built from error analysis (see [Error analysis](/courses/shipping-llm-apps/error-analysis)). Each case names the failure mode it guards.
+
+```json
+{"id": "cal-004", "check": "calendar_before_email",
+ "input": "Book John B. a viewing of 456 Oak Ave on Thursday and email him",
+ "reference": {"must_call_before": ["check_calendar", "send_email"]}}
+```
+
+The CI job runs the pipeline on every case and applies code checks first, then a few pinned LLM judges.
+
+```python
+@pytest.mark.parametrize("ex", cases("calendar_before_email"), ids=lambda e: e["id"])
+def test_calendar_checked_before_email(ex):
+    out = run_assistant(ex["input"])
+    names = [c.name for c in out.tool_calls]
+    assert "send_email" in names
+    assert names.index("check_calendar") < names.index("send_email")
+```
+
+The gate compares the candidate with the last green run on `main`, per failure mode:
+
+```text
+failure mode            baseline   candidate   delta   gate
+calendar_before_email   20/20      13/20       -35pp   FAIL (any new failure on a past incident)
+factual_consistency     47/50      46/50       -2pp    pass (within noise)
+email_recipient_exists  30/30      30/30        0      pass
+```
+
+The Friday change would have failed on seven cases that each came from a past incident. In production, a daily 2% sample scored by a "sent email without calendar check" judge would have shown the rate jump on Saturday.
+
+## Interview answer
+
+"I treat evals like tests in two layers. In CI, a golden set of about 100 to 200 hand-picked cases runs on every prompt, model or tool change. It covers core flows, every past incident and known edge cases. Code assertions run first, because they're free and deterministic, and a few LLM judges handle things like faithfulness. Judges are pinned to a dated model version. The gate compares per failure mode against the last green baseline, and any regression on a past-incident case blocks the merge. In production I log full traces and run five to seven evaluators asynchronously on a 1–5% stratified sample, report a corrected pass rate with a confidence interval, and alert on it. Only fast, near-zero-false-positive checks like schema validation or PII regexes go inline as guardrails. Every new failure I find in production becomes a new golden case."
+
+## Under the hood
+
+**What goes in the golden set.** It is curated, not sampled. It holds core features, every past critical failure, edge cases from error analysis, and at least one case per tool and branch. That is why a CI pass rate means "stable on known issues", not "98% accurate in production".
+
+**Gate design.**
+
+- Gate on **regressions against a baseline**, not on an absolute score. The baseline is the last green run on `main`, with the same judge versions.
+- Use **per-failure-mode thresholds**. Past-incident cases are hard gates: one new failure blocks. Subjective judge checks get a tolerance.
+- **Read the flips.** Compare the same case IDs across runs. "Three cases went pass→fail and two went fail→pass" says more than a net change of −1.
+- **Handle nondeterminism.** Rerun a failed judge case once or twice, or run each case k times and require a majority. Use temperature 0 where the product allows it.
+
+**Noise floor.** A pass rate on n cases has a standard error of about √(p(1 − p)/n). At p = 0.9 and n = 100, that is 0.03. So a 2–4 point drop on 100 cases is often noise. A drop on cases that never failed before is not.
+
+**When things run.** Code checks run on every commit. The full suite with judges runs before merge to `main`, and it also runs when the provider ships a new model snapshot you plan to adopt. Model upgrades are code changes, so they go through the same gate (see [Prompt versioning and rollouts](/courses/shipping-llm-apps/prompt-versioning-and-rollouts) and [CI/CD with eval gates](/courses/devops-cloud/ci-cd-with-eval-gates)).
+
+**Async evals in production.**
+
+```text
+traces ──► sampler (1–5%, stratified by feature/intent, + all thumbs-down)
+       ──► evaluators (code + pinned judges) ──► scores on the trace
+       ──► θ̂ per failure mode + 95% CI ──► dashboard, alert on CI lower bound
+```
+
+A judge's raw pass rate is biased by its errors. Correct it with the judge's measured TPR and TNR from [Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge):
+
+```text
+θ̂ = (p_obs + TNR − 1) / (TPR + TNR − 1)
+```
+
+**Guardrails in the request path.** Every request pays their latency, and every false positive breaks a good interaction. So guardrails are usually code: schema validation, a SQL parser, a PII regex, a blocklist, sometimes a small classifier. Each needs a defined action: **reject** with a safe reply, **retry** once, or **fall back** to a simpler path. Log every hit, because the **guardrail trigger rate** is itself a production metric. A jump in it after a deploy is a regression signal. Guardrail design is covered in [Input and output guardrails](/courses/agents-mcp/input-and-output-guardrails).
+
+The widget below gives six checks for the real-estate assistant. Sort each into "Guardrail" or "Async eval", then compare the latency, cost and false-positive profile it shows for each.
+
+<EvCicdGuardrailSorter />
+
+**Judge drift.** Pin judge models in CI and production. Every few weeks, hand-label a fresh sample of traces and recompute each judge's TPR and TNR. If a judge's TPR falls from 0.90 to 0.75, its raw pass rate drops even though the product did not get worse. Stale TPR and TNR then produce a fake regression.
+
+## Numbers to know
+
+- **Golden set size:** about 100–200 curated cases to start. Grow it with every incident.
+- **Noise:** SE ≈ √(p(1 − p)/n). At p = 0.9 and n = 100, that is ±3 points, so about ±6 points at 95%.
+- **CI cost:** 120 cases × (pipeline $0.003 + 2 judges × $0.004) ≈ $1.32 per full run. Run judges only on merges to keep the daily bill low.
+- **Online sampling:** 5–7 evaluators on 1–5% of traffic. At 40,000 requests a day, 2% is 800 traces. Three judges on each at $0.004 is about $9.60 a day. Judging everything would cost about $480 a day.
+- **Guardrail budget:** milliseconds, with a false-positive rate near zero. A judge with a 4% false-fail rate blocks 4,000 good replies a day at 100,000 requests.
+- **Judge re-alignment:** every few weeks, and after any judge model change.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Code assertions in CI | Free, instant, deterministic | Only catches objective failures | Tool order, schemas, recipients, formats |
+| LLM judges in CI | Catches faithfulness, tone | Cost, flakiness, judge drift | A few subjective failure modes, pinned and calibrated |
+| Async evals on a sample | No latency, measures real rates | Finds problems after users saw them | Monitoring known failure modes on live traffic |
+| Inline guardrail | Stops harm before the user sees it | Latency on every request, false blocks | Irreversible harm or output that would break anyway |
+| Judge as inline guardrail | Catches semantic problems live | 1–3 s per request, false blocks at scale | Rarely; only high-stakes, low-volume flows |
+
+## Failure modes
+
+- **The CI set always passes.** It has no hard cases left, so it gives no signal. Add recent production failures and refresh it now and then.
+- **Golden examples leak into prompts.** A case appears as a few-shot example in the pipeline or judge prompt. The pass rate inflates. Keep golden IDs out of all prompts and check for overlap in CI.
+- **Unpinned judge.** CI goes red overnight with no code change, because the provider updated the model behind an alias. Pin a dated snapshot.
+- **Fake regression from judge drift.** θ̂ drops, but hand labels show the judge got stricter. Re-measure TPR and TNR before rolling back.
+- **Flat metrics, angry users.** Every evaluator is green, but engagement falls. The failure is one no evaluator measures. Read a random sample of traces every week, not only flagged ones.
+- **Sampling only failures.** Reviewing only thumbs-down traces overstates the failure rate and misses silent failures. Always keep a random slice.
+
+## Likely follow-ups
+
+**How do you set the CI pass threshold?**
+I don't use one global number. Past-incident cases are hard gates, and one new failure blocks the merge. Judge-scored checks gate on a drop larger than the noise floor against the baseline. For 100 cases at 90%, that is roughly 6 points.
+
+**How do you test a model upgrade from the provider?**
+I treat it as a code change. I run the full golden suite on the new snapshot, read every flipped case, and check cost and latency. Then I roll it out behind a flag, canary it, and compare online eval rates before switching everyone.
+
+**Why not run the LLM judge on 100% of production traffic?**
+It costs about 50 times more than a 2% sample and adds little statistical precision. The confidence interval is driven by sample size, and 800 traces a day is already tight. I spend that money on more human review instead.
+
+**What do you alert on?**
+I alert on the lower bound of the confidence interval for each failure mode's corrected rate, and on the guardrail trigger rate. I also alert on product signals such as thumbs-down rate. An alert opens traces for a human. It is not an automatic rollback, unless it is a hard guardrail metric.
+
+## Common wrong answers
+
+- **"Our CI pass rate is 97%, so the app is 97% accurate."** The golden set is curated around known issues, not sampled from traffic. Production accuracy comes from sampled online evals.
+- **"We'll put an LLM judge in the request path to block hallucinations."** It adds seconds to every request and blocks good answers at its false-fail rate. Use code guardrails inline and judges asynchronously.
+- **"We use the latest model alias for the judge so it stays current."** That makes CI results change without any code change. Pin dated versions and re-align deliberately.
+- **"Once CI is green we don't need to read traces."** CI only checks failures you already know. New failure modes are found by people reading sampled production traces.
+
+## Takeaway
+
+CI replays known failures on every change and gates on regressions against a baseline. Production samples traces, scores them asynchronously with calibrated judges, and blocks only with fast, near-exact guardrails. Every new failure flows back into the golden set.
+
+## Further reading
+
+- [Hamel Husain and Shreya Shankar, LLM Evals FAQ](https://hamel.dev/blog/posts/evals-faq/)
+- [Eugene Yan, Task-specific LLM evals that do and don't work](https://eugeneyan.com/writing/evals/)
+- [Shankar et al., Who Validates the Validators?](https://arxiv.org/abs/2404.12272)

@@ -1,0 +1,281 @@
+## The prompt
+
+"Design an internal LLM gateway. About 200 product teams call LLMs today with their own API keys. We want one endpoint in front of two hosted providers and our own GPU fleet serving an open-weights 8B model. Add routing and fallbacks, per-team token quotas, caching and cost tracking. The self-hosted fleet should batch requests efficiently."
+
+This is the infrastructure flavour of GenAI design. The model is a black box. What is being tested is classic distributed systems with LLM twists:
+
+- **Rate limiting on tokens, not requests.** You don't know the output length until the stream ends.
+- **Streaming through a proxy.** One request holds a connection for seconds.
+- **GPU scheduling.** Batching, KV cache pressure and backpressure.
+- **Cost as a first-class requirement.**
+
+The single-app version of routing, fallbacks and caching is in [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks) and [Caching for LLM apps](/courses/shipping-llm-apps/caching-llm-apps). This lesson is the multi-tenant platform around them.
+
+## Requirements
+
+**Functional**
+
+1. Teams call one OpenAI-compatible API (`/v1/chat/completions`, `/v1/embeddings`) with a gateway key. Streaming is supported.
+2. Teams ask for a **model alias** (`chat-fast`, `chat-smart`, `embed-default`). The gateway maps it to a provider and model, with fallbacks.
+3. Per-tenant quotas: tokens per minute and a monthly budget in dollars, set per org, team and key.
+4. Response caching (opt-in), provider prompt-cache support and prefix-aware routing on the self-hosted fleet.
+5. An async batch endpoint for offline jobs.
+6. Usage, cost and latency per tenant, per alias and per model.
+
+**Non-functional**
+
+- 5M requests a day; peak 3× average.
+- Average request: 1,500 input tokens and 300 output tokens.
+- Gateway overhead: p99 under 20 ms, excluding the model.
+- Availability 99.95% for the gateway. Survives one provider being down.
+- Quota enforcement may overshoot by a few percent, but must never stop working.
+- No prompt or response leaves the company for aliases flagged "internal-only". Those go to the self-hosted fleet.
+
+## Estimates
+
+```text
+Traffic
+  5M requests/day ÷ 86,400 s          ≈ 58 rps average
+  peak 3×                              ≈ 175 rps
+  stream duration ≈ 0.5 s TTFT + 300 tokens ÷ 50 tok/s ≈ 6.5 s
+  concurrent streams at peak ≈ 175 × 6.5 ≈ 1,140
+
+Tokens/day
+  input  5M × 1,500 = 7.5B
+  output 5M × 300   = 1.5B
+
+Cost if everything went to a frontier-class model
+  (illustrative $3 per 1M input, $15 per 1M output; check current prices)
+  input  7,500 × $3  = $22,500
+  output 1,500 × $15 = $22,500
+  total ≈ $45,000/day ≈ $1.35M/month   → routing and caching are the product
+
+Routing split: 60% of requests to the self-hosted 8B, 40% to providers
+Self-hosted GPU math
+  output tokens/day = 3M × 300 = 900M  → 10,400 tok/s average, 31,250 tok/s peak
+  assume 2,500 output tok/s per H100 on our real prompt mix at the TPOT SLO
+  (benchmark it; prefill is included in that measurement)
+  peak GPUs = 31,250 ÷ 2,500 = 12.5 → 13, plus 30% headroom → 17
+  at an illustrative $3 per GPU-hour: 17 × 24 × $3 ≈ $1,224/day if provisioned for peak
+  KV cache: Llama-3-8B fp16 ≈ 128 KiB/token; 1,800-token sequence ≈ 225 MiB
+  ~50 GB free for KV on an 80 GB card → room for ≈ 210 sequences per GPU
+  but 2,500 tok/s ÷ 50 tok/s per stream ≈ 50 streams per GPU
+  → this fleet is throughput-bound, not KV-bound (long contexts flip that)
+
+Provider rate limits (the 40%)
+  2M requests/day → 23 rps average, 69 rps peak
+  ITPM at peak = 69 × 60 × 1,500 ≈ 6.2M input tokens/min
+  OTPM at peak = 69 × 60 × 300   ≈ 1.24M output tokens/min
+  if our tier gives 4M ITPM on provider A, one provider is not enough:
+    prompt caching (on some providers cache reads don't count toward ITPM),
+    split across two providers or regions, and move offline work to batch
+
+Quota store
+  2 ops per request (reserve + reconcile) × 175 rps ≈ 350 Redis ops/s → trivial
+```
+
+The interesting numbers are the dollars, the ITPM at peak and the GPU count. The QPS is small. Say that out loud: this is not a throughput problem at the gateway, it is a cost, quota and scheduling problem.
+
+## Core entities and API
+
+- **Tenant:** org, team and API key, in a hierarchy. Each level has quotas and a budget.
+- **Alias:** a name mapped to an ordered list of deployments (provider, model, region) with weights and fallbacks.
+- **Deployment:** one upstream target with its own limits (RPM, ITPM, OTPM) and health state.
+- **UsageRecord:** request ID, tenant, alias, deployment, input, cached and output tokens, cost, latency, status.
+- **BatchJob:** an uploaded file of requests, status and results location.
+
+```http
+POST /v1/chat/completions
+Authorization: Bearer gw_team_search_7f3a
+Idempotency-Key: 6b1c...
+X-Cache: allow
+
+{ "model": "chat-fast", "stream": true, "max_tokens": 512,
+  "messages": [ ... ] }
+
+200 OK
+Content-Type: text/event-stream
+X-Gateway-Deployment: selfhost-llama-8b-a
+X-Gateway-Request-Id: req_91f2
+```
+
+```http
+429 Too Many Requests
+Retry-After: 12
+{ "error": { "type": "tenant_quota_exceeded", "scope": "team:search", "limit": "tpm" } }
+```
+
+```http
+POST /v1/batches
+{ "input_file_id": "file_abc", "endpoint": "/v1/chat/completions", "completion_window": "24h" }
+```
+
+## High-level design
+
+```text
+ clients ──► L7 LB ──► Gateway pods (stateless, async I/O)
+                         │ 1 auth + tenant lookup (cached config)
+                         │ 2 guardrail pre-checks (PII, size limits)
+                         │ 3 quota reserve ──────────────► Redis (token buckets)
+                         │ 4 response cache lookup ──────► Redis / KV (tenant-scoped)
+                         │ 5 route alias → deployment ───► health + limit state
+                         ├──► Provider A / Provider B (streaming HTTPS)
+                         └──► Fleet router ──► vLLM replicas (continuous batching)
+                         │ 6 stream tokens back, count them
+                         │ 7 reconcile quota, write UsageRecord ─► Kafka ─► ClickHouse
+ Batch API ─► object store ─► batch workers ─► provider batch APIs or off-peak fleet
+```
+
+1. The client sends an OpenAI-shaped request. The gateway authenticates the key and loads tenant config (quotas, allowed aliases, data rules) from an in-process cache refreshed every few seconds.
+2. Pre-checks reject oversized prompts and run cheap guardrails (deep dive 4).
+3. The gateway counts input tokens and **reserves** input plus `max_tokens` against every quota level.
+4. If the tenant allows it, it checks an exact-match response cache keyed by tenant, alias, model version and the normalized request.
+5. The router picks a deployment for the alias: healthy, under its provider limits, and allowed by the tenant's data rules.
+6. Tokens stream back through the gateway. It counts them as they pass and enforces a per-request deadline.
+7. At the end it **reconciles** the quota with actual tokens, emits a usage event to Kafka, and analytics land in ClickHouse for dashboards and chargeback.
+
+Gateway pods hold no state beyond caches, so they scale horizontally. All shared state is in Redis (quotas, health) and the event pipeline (usage).
+
+## Deep dives
+
+### 1. Per-tenant token quotas
+
+Request-count limits are wrong for LLMs. One request can be 50 tokens or 100,000. Quotas are on tokens and dollars.
+
+**The problem:** at admission you know input tokens but not output tokens.
+
+**Options:**
+
+- **Count after completion.** Simple, but a burst of long requests blows through the limit before any is counted.
+- **Reserve then reconcile (choice).** Reserve `input + max_tokens` up front, refund the unused part at the end. Tenants who leave `max_tokens` huge get throttled early, which pushes them to set realistic limits. Use an estimate (p95 of recent output length per alias) instead of `max_tokens` when it is unset.
+
+**Mechanics:** a token bucket per scope (key, team, org, plus a global bucket per deployment) in Redis. A Lua script checks and debits all levels atomically, so a team can't exceed its org. The rate-limiting algorithms are in [Rate limiting](/courses/system-design-interviews/rate-limiting).
+
+```text
+reserve = input_tokens + min(max_tokens, p95_output[alias])
+on finish: refund = reserve − (input_tokens + actual_output_tokens)
+dollars  = input × price_in + cached × price_cached + output × price_out
+```
+
+**Hot path latency:** one Redis round trip is about 1 ms in-region. At thousands of rps per tenant you would lease budget locally: each pod takes a slice of tokens and returns what it doesn't use. That trades a few percent of overshoot for no network call.
+
+**Redis down:** fail open with a local, conservative per-pod limit. Failing closed would turn a cache outage into a full LLM outage. Budgets in dollars are reconciled from the usage stream, so overspend is visible within minutes.
+
+**Fairness inside a deployment:** when the shared provider limit is the bottleneck, use weighted fair queuing across tenants. Otherwise one batch-heavy team starves everyone's interactive traffic. Give interactive and batch traffic separate priority classes.
+
+### 2. Continuous batching and backpressure on the self-hosted fleet
+
+The interviewer's "batching window" question has three layers. Name all three.
+
+**Engine-level: continuous batching.** vLLM schedules at every decode step. Finished sequences leave and waiting ones join, so you never wait for a batch to fill. Throughput comes from raising concurrent sequences, which is limited by KV cache memory (see [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency) and [KV cache](/courses/llm-fundamentals/kv-cache)). The gateway should **not** add its own window in front of a continuous-batching engine. That only adds latency.
+
+**Gateway-level: micro-batching windows.** For models that run static batches (embeddings, rerankers, safety classifiers) the gateway collects requests for up to T ms or N items, whichever comes first.
+
+```text
+added latency ≤ T            (5–20 ms is typical)
+batch size    ≈ rps × T      at 2,000 embedding rps and T = 10 ms → about 20 per batch
+flush when    count = N  or  oldest request age = T
+```
+
+**Offline: batch APIs.** Hosted batch endpoints run within 24 hours at about 50% off on the major providers (check current terms). Evals, backfills and nightly summaries go there, which also frees interactive rate limit.
+
+**Routing across replicas.** Round-robin is a poor fit. The fleet router reads each replica's queue depth and KV cache usage from its metrics. It sends a request to the least-loaded replica, preferring one that already holds the same prompt prefix (prefix caching). Affinity is by hash of the system prompt plus tenant, with a load cap so one popular prefix doesn't create a hot replica.
+
+**Backpressure (the senior part).** When the fleet is saturated, queues grow and TTFT explodes for everyone. Define saturation as waiting requests above a threshold or KV usage above about 90% across replicas. Then, in order:
+
+1. Spill `chat-fast` traffic that is allowed off-prem to a hosted provider.
+2. Shed batch and low-priority classes first.
+3. Return 429 with `Retry-After` for the rest, instead of queueing them past their deadline.
+
+Autoscale on queue depth and TTFT, not CPU. GPU nodes take minutes to start and load weights, so keep a warm floor and scale ahead of the daily peak.
+
+### 3. Routing, fallbacks and caching
+
+**Routing.** Each alias has an ordered list of deployments. Pick among healthy ones by weight, then by remaining provider headroom. The gateway tracks each deployment's limit headroom from provider rate-limit response headers, so it routes away before it hits 429s.
+
+**Fallbacks.** On a 429, 5xx or timeout before the first token, retry once on the next deployment in the alias. Never retry after tokens have streamed, since the client has already shown them. Cap total attempts across all layers at about 3, and use a circuit breaker per deployment. A fallback model must pass the same eval suite as the primary (deep dive 4). The detail is in [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks) and [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries).
+
+**Caching at three levels** ([Caching for LLM apps](/courses/shipping-llm-apps/caching-llm-apps)):
+
+- **Provider prompt caching.** Keep system prompts and tool lists byte-stable and first in the request. On some providers cache reads cost about 10% of the input price. That is the biggest single lever on the $22,500 a day of input.
+- **Self-hosted prefix caching.** The same idea, through prefix-affinity routing.
+- **Exact-match response cache.** Opt-in per tenant, only for `temperature: 0` and deterministic tasks. Keys include tenant ID and model version, so data never crosses tenants. Semantic caching stays inside the app that owns the risk, not at the platform.
+
+### 4. Evaluation plan and guardrails
+
+A gateway changes model behaviour without anyone touching application code. Every alias change is a silent model swap for 200 teams, so it needs evals.
+
+**Evaluation plan:**
+
+- **Golden set per alias.** 200–500 representative, consented, de-identified requests per alias, with checks: schema validity, exact-match tasks, and a calibrated LLM judge for open answers ([Evals fundamentals](/courses/shipping-llm-apps/evals-fundamentals), [Code checks and LLM judges](/courses/shipping-llm-apps/automated-evaluators)).
+- **Gate alias changes.** A new deployment or fallback joins an alias only if it is within a set margin of the primary on the golden set. Teams can register their own suites, which run before the change goes live.
+- **Shadow, then canary.** Mirror 1% of traffic to the candidate and compare outputs offline. Then shift 5% → 25% → 100% with automatic rollback on error rate, latency or judge score.
+- **Online:** per-alias dashboards for error rate, TTFT, tokens per request, cache hit rate, fallback rate and cost per request. Sample production traces to the judge ([Evals in CI and production](/courses/shipping-llm-apps/evals-in-ci-and-production)).
+
+**Guardrails at the gateway:**
+
+- **Data rules:** "internal-only" tenants route only to the self-hosted fleet. That is enforced in the router, not by convention.
+- **PII and secret scanning** on prompts (regex plus a small NER model). Redact or block per tenant policy. Never log raw prompts by default.
+- **Size and cost caps:** max input tokens, max `max_tokens` and a per-request dollar ceiling to stop runaway agent loops.
+- **Optional input and output classifiers** as plugins (see [Input and output guardrails](/courses/agents-mcp/input-and-output-guardrails)). They run in parallel with the model call where possible, so they add little latency.
+- **Audit log** of who called what model with what data class. Stored apart from content.
+
+## Interview answer
+
+"The gateway is a stateless async proxy with an OpenAI-compatible API. At 5M requests a day the QPS is small, around 175 at peak, but cost would be about $45k a day on a frontier model. So routing, caching and quotas are the core. Teams call aliases. The router maps them to deployments by health and remaining provider headroom, and falls back once before the first token. Quotas are token buckets in Redis per key, team and org. I reserve input plus expected output and reconcile when the stream ends, and fail open with local limits if Redis is down. The self-hosted 8B runs on vLLM with continuous batching, about 17 H100s at peak by my numbers. The router is aware of KV cache use and prefixes, and backpressure spills to providers, then sheds batch traffic, then returns 429. Every alias change is gated by a golden-set eval and a canary, and usage flows through Kafka for cost per tenant."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Reserve `max_tokens` up front | Never overshoots | Throttles tenants who set huge limits | Strict budgets |
+| Reserve p95 estimate, reconcile | Fair, high utilization | Small overshoot on long tails | Default |
+| Central Redis per request | Exact global count | 1 ms per call; Redis on the hot path | Up to thousands of rps |
+| Local leased budgets | No network call | A few percent overshoot | Very high rps per tenant |
+| Self-hosted fleet | Data stays in-house; flat cost at high utilization | GPUs, on-call, idle cost at low load | Privacy rules or steady high volume |
+| Hosted small model | No ops; pay per token | Provider limits; data leaves | Spiky or modest volume |
+| Gateway micro-batch window | Throughput for static-batch models | Adds up to T ms | Embeddings, rerankers, classifiers |
+| Continuous batching in engine | No window latency | Needs KV-aware routing | All generative traffic |
+
+## Failure modes
+
+- **Provider brownout.** Latency doubles but there are no errors, so no fallback fires. Use a TTFT deadline that counts as a failure for the breaker.
+- **Retry storm.** Client SDK retries, gateway retries and fallbacks multiply into 27 attempts. Set one retry budget, pass deadlines downstream and disable SDK retries behind the gateway.
+- **Quota drift.** Streams that disconnect never reconcile, so reservations leak. Expire reservations with a TTL equal to the request deadline.
+- **KV cache thrash.** Too many long prompts lead to preemption and recomputation in vLLM, and throughput collapses. Watch preemption counts and cap concurrent long-context requests per replica.
+- **Hot prefix.** One tenant's huge shared system prompt pins one replica. Cap affinity load and spread.
+- **Silent model swap.** A provider updates a model behind an alias and JSON validity drops. Pin dated model versions and run the golden set nightly.
+- **Cost surprise.** An agent loop burns a month's budget overnight. Use per-request dollar caps, budget alerts at 50/80/100%, and a hard stop on the key.
+
+## Likely follow-ups
+
+**How does it scale 10×?** At 1,750 rps peak the gateway just adds pods. Quotas move to local leases, and usage stays on Kafka. The pressure is upstream. Provider ITPM needs more providers, regions and higher tiers, plus prompt caching. The fleet grows to around 170 GPUs, so routing and autoscaling quality decide the bill. Offline work moves fully to batch APIs.
+
+**Where exactly does a batching window help?** Only in front of models that execute static batches: embeddings, rerankers and classifiers. In front of vLLM generation it adds latency for nothing, because the engine already joins requests every decode step.
+
+**How do you bill tenants fairly with prompt caching?** Record input, cached-input and output tokens separately on each UsageRecord, priced per deployment. Pass the cache discount through, so teams have an incentive to keep prefixes stable.
+
+**Why not just use LiteLLM?** You might. It gives the unified API, routing and budgets. The interview is about the decisions it encodes: reservations, failure policy, KV-aware routing and the eval gate. Say which parts you'd buy and which you'd build.
+
+## What changes by level
+
+- **Mid-level:** a proxy with auth, per-key rate limits, a fallback list and usage logging, with token-based limits explained correctly.
+- **Senior:** reserve-and-reconcile quotas across a hierarchy, fail-open behaviour, the ITPM and GPU math, continuous batching vs windows, and backpressure order.
+- **Staff:** treats aliases as a contract with evals and canaries, gives chargeback and incentive design, and decides build vs buy and self-host vs API from utilization numbers.
+
+## Common wrong answers
+
+- "Rate limit at 100 requests per minute per team." Requests are the wrong unit. A single request can be 1,000× another. Limit tokens and dollars.
+- "Collect requests for 50 ms, then send them as a batch to the GPU." vLLM-style engines batch continuously. A window there only adds latency.
+- "Retry on a different provider whenever anything fails." Once tokens have streamed you can't retry transparently, and blind retries multiply load. Use a retry budget and deadlines.
+- "Self-hosting is always cheaper." At low utilization the GPU bill per token is several times the full-load price. Show the utilization math before choosing.
+
+## Takeaway
+
+An LLM gateway is a token-aware rate limiter, a health- and headroom-aware router and a cost ledger. Batching belongs inside the engine for generation, and in short windows only for static-batch models. Gate every alias change with evals, because the gateway can change model behaviour for every team at once.
+
+## Further reading
+
+- [Efficient Memory Management for LLM Serving with PagedAttention (vLLM paper)](https://arxiv.org/abs/2309.06180)
+- [Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI 2022)](https://www.usenix.org/conference/osdi22/presentation/yu)
+- [LiteLLM proxy documentation](https://docs.litellm.ai/docs/simple_proxy)

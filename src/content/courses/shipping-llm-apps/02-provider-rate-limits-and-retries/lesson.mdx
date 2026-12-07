@@ -1,0 +1,190 @@
+import { HldBackoffTimeline } from "@/components/widgets/HldBackoffTimeline";
+
+"Your LLM provider returns 429. Walk me through your retry policy." This is a common AI engineer question, and it also shows up as a coding exercise. The strong answer separates errors you retry from errors you must not retry, and keeps retries from multiplying.
+
+## The Monday morning 429 storm
+
+Your document summarizer runs fine all week. On Monday at 9:30, a batch of uploads lands at the same time as normal chat traffic. The provider starts returning 429s. Your workers retry immediately, the 429 rate climbs, and chat users see errors too. Meanwhile one tenant's job has failed 4,000 times in an hour on an error that retrying could never fix.
+
+## What it means
+
+Hosted LLM APIs limit how much you can send. The common dimensions are:
+
+- **RPM / RPD:** requests per minute or per day.
+- **TPM / TPD:** tokens per minute or per day. Anthropic splits this into input (ITPM) and output (OTPM) tokens.
+- **Spend or quota limits:** a monthly budget or prepaid credit.
+
+Limits are set per organization (and project or workspace) and per model. You can hit any one of them first. A token-heavy RAG app usually hits TPM long before RPM.
+
+A **retry policy** decides three things: which failures to retry, how long to wait, and when to give up. The goal is to ride out temporary overload without turning it into a retry storm.
+
+## Example
+
+A request hits the token limit. The response tells you what happened and when to come back.
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+Retry-After: 7
+x-ratelimit-limit-tokens: 2000000
+x-ratelimit-remaining-tokens: 0
+x-ratelimit-reset-tokens: 6.8s
+
+{"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded",
+           "message": "Rate limit reached for tokens per min (TPM)..."}}
+```
+
+Compare it with a quota error, which has the same status code but needs a person to act:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+
+{"error": {"type": "insufficient_quota", "code": "insufficient_quota",
+           "message": "You exceeded your current quota..."}}
+```
+
+The policy that handles both:
+
+```python
+import asyncio, random
+
+RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504, 529}
+NEVER_RETRY_CODES = {"insufficient_quota", "billing_hard_limit_reached",
+                     "enforced_spend_limit_reached"}
+
+async def call_llm(send, *, max_attempts=4, base=0.5, cap=20.0, deadline=60.0):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    for attempt in range(max_attempts):
+        try:
+            resp = await send()  # SDK client built with max_retries=0
+        except (TimeoutError, ConnectionError):
+            resp = None  # network failures are retryable
+        if resp is not None and resp.status_code < 400:
+            return resp
+        if resp is not None and (resp.status_code not in RETRYABLE_STATUS
+                                 or error_code(resp) in NEVER_RETRY_CODES):
+            raise ProviderError(resp)  # fix the request, the key or the bill
+        if attempt == max_attempts - 1:
+            break
+        delay = random.uniform(0, min(cap, base * 2 ** attempt))  # full jitter
+        retry_after = parse_retry_after(resp) if resp is not None else None
+        if retry_after is not None:
+            delay = max(delay, retry_after + random.uniform(0, 1))  # a floor, plus jitter
+        if loop.time() - start + delay > deadline:
+            break  # give up rather than blow the caller's deadline
+        await asyncio.sleep(delay)
+    raise ProviderUnavailable()  # caller falls back, queues or returns 503
+```
+
+The first error retries after about 7 seconds. The second fails at once and pages someone.
+
+## Interview answer
+
+"First I classify the error. 429 rate-limit errors, 503 and 529 overloads, timeouts and connection resets are temporary, so I retry. 400s, auth errors and quota or billing errors like `insufficient_quota` won't fix themselves, so I fail fast and alert. For retryable errors I use exponential backoff with full jitter, treat Retry-After as a minimum wait, and cap both attempts and total time against the caller's deadline. I retry in exactly one layer, so I set the SDK's own retries to zero. Then I avoid most 429s in the first place: a client-side token bucket per model sized below TPM, a concurrency cap, and separate queues so batch work can't starve interactive chat. If the provider stays down, I fall back to another model or region."
+
+## Under the hood
+
+**Which errors to retry.** Retry when time alone can fix the problem.
+
+| Response | Meaning | Retry? |
+| --- | --- | --- |
+| 429 `rate_limit_error` | Over RPM or TPM, or ramping too fast | Yes, after Retry-After |
+| 429 `insufficient_quota`, `billing_hard_limit_reached` (OpenAI) | Out of credit or over a spend cap | No |
+| 429 `rate_limit_error` with `enforced_spend_limit_reached` (Anthropic) | Monthly spend cap reached, no `retry-after` header | No |
+| 503 `server_is_overloaded` (OpenAI), 529 `overloaded_error` (Anthropic) | Provider capacity | Yes, with longer waits |
+| 500 | Internal error | Usually yes. Anthropic sends `x-should-retry: false` when it isn't |
+| 400, 401, 403, 404, 413 | Bad request, auth, permission, size | No |
+| Timeout or connection reset | Network | Yes, if the call is safe to repeat |
+
+Same status code, different action. Your code must read the error body, not just the status.
+
+**Backoff with full jitter.** Plain exponential backoff still synchronizes clients: everyone who failed at t = 0 retries at 0.5 s, 1 s, 2 s together. Full jitter spreads them out.
+
+```text
+sleep = random(0, min(cap, base × 2^attempt))
+with Retry-After: sleep = max(sleep, retry_after) + small random extra
+
+base 0.5 s, cap 20 s:
+attempt 0 → 0–0.5 s, attempt 1 → 0–1 s, attempt 2 → 0–2 s, attempt 3 → 0–4 s
+```
+
+<HldBackoffTimeline />
+
+The widget fails 30 clients together at t = 0 and replays their retries with a 200 ms base and a 3.2 s cap. Switch between fixed delay, plain exponential and the two jitter styles, and change max retries from 2 to 5. Watch the "worst retry spike" box: without jitter, the retries arrive in waves as tall as the original failure.
+
+**Retry amplification.** Retries multiply across layers. If the SDK makes up to 3 attempts, your service wraps it in 3, and a gateway in front retries 3 times, one user request can become 3 × 3 × 3 = 27 provider calls. That happens during an overload, when extra load hurts most. Retry in one layer only. OpenAI's guide says to disable SDK retries if you retry in your own code. The official Python SDKs retry 2 times by default (`max_retries=2`), so set `max_retries=0`.
+
+**Retry budgets.** Cap retries as a share of traffic, not just per request. Google's SRE book describes a client that only retries while retries are under 10% of its requests. When the provider is broadly down, the budget runs out and you fail fast instead of tripling load.
+
+**Avoid the 429 in the first place.**
+
+- **Client-side token bucket.** Before each call, estimate its tokens and take them from a per-model bucket sized at about 80–90% of your TPM. Wait or queue if the bucket is empty. For a multi-instance service, keep the bucket in Redis.
+- **Read the headers.** `x-ratelimit-remaining-tokens` (OpenAI) and `anthropic-ratelimit-*-remaining` (Anthropic) tell you how close you are.
+- **Count tokens the way the provider does.** OpenAI counts the larger of `max_tokens` and its estimate of the request toward TPM, so a huge `max_tokens` wastes limit. Anthropic's OTPM counts only tokens actually generated, and cache reads don't count toward ITPM (as of December 2026).
+- **Ramp gradually.** Both providers can 429 on a sudden jump even below your limits. OpenAI suggests growing by no more than 50% every 15 minutes once you are at 1M input TPM.
+- **Separate lanes.** Give interactive and batch traffic separate buckets or keys. Move bulk work to batch APIs, which have their own limits.
+
+**Streaming changes the rules.** You can retry a stream only before the first token reaches the user. After that, a retry would repeat text. Anthropic's SDK does not retry errors that arrive inside a stream.
+
+## Numbers to know
+
+- **Sustainable request rate** = TPM ÷ tokens per request. With 450,000 TPM and 3,000 tokens per request, you get 150 requests per minute, whatever your RPM limit says.
+- **SDK defaults:** the official OpenAI and Anthropic Python SDKs retry 2 times (3 attempts) unless you change `max_retries`.
+- **Amplification:** attempts multiply across layers. 3 layers × 3 attempts = 27 calls.
+- **Retry budget:** about 10% of requests (Google SRE). Per request, 3–5 attempts is typical.
+- **Backoff:** base 0.5–1 s, cap 20–60 s for LLM calls, and always below the caller's deadline.
+- **Ramp:** at most +50% every 15 minutes once above 1M input TPM (OpenAI guidance).
+- **Effective input throughput with caching (Anthropic):** a 2M ITPM limit at an 80% cache-hit rate serves about 10M total input tokens per minute.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| SDK built-in retries | Zero code, handles common cases | Hidden policy, multiplies with your own retries, no shared budget | Scripts and prototypes |
+| Own retry wrapper, SDK retries off | One policy, error classification, deadline-aware | Code to write and test | Any production service |
+| Client-side token bucket | Prevents most 429s, smooths bursts | Needs token estimates, shared state across instances | Steady high volume near limits |
+| Queue with workers | Absorbs spikes, natural backpressure | Adds latency, not for chat | Ingestion, batch summarization, evals |
+| Fallback model or provider | Survives a provider outage | Different quality and prompts, more evals | Strict availability SLOs |
+| Batch API | Separate, larger limits, usually cheaper | Hours of latency | Offline jobs |
+
+## Failure modes
+
+- **Retry storm.** 429s rise after the first burst instead of falling. Clients retry without jitter or in several layers. Fix: one retry layer, full jitter, a retry budget, and a circuit breaker that fails fast when the error rate is high.
+- **Retrying the unfixable.** Thousands of retries on `insufficient_quota` or a 400. You keyed retries on status code alone. Fix: classify by error type and code, alert on quota errors, and stop the job.
+- **Batch starves chat.** Interactive p95 jumps whenever a bulk job runs. Both share one rate-limit pool. Fix: separate buckets, a batch API or a separate project key, and priority for chat.
+- **Silent TPM waste.** You hit TPM at low traffic. `max_tokens` is set to the model maximum and OpenAI counts it. Fix: set `max_tokens` near the real output size.
+- **Duplicate side effects.** A retried call ran a tool or charged a user twice. The first attempt succeeded but the response was lost. Fix: idempotency keys on anything with side effects (see [lesson 5](/courses/shipping-llm-apps/api-design-drill-llm-endpoints)).
+- **Retries past the deadline.** The user gave up at 30 s, but you're still retrying at 90 s. Fix: pass the request deadline down and stop retrying when it can't be met.
+
+## Likely follow-ups
+
+**What is the difference between Retry-After and your own backoff?**
+Retry-After is the server telling you the earliest time it expects to accept you. Treat it as a floor and add jitter so all clients don't return in the same second. Use your exponential backoff when the header is missing or smaller.
+
+**How do you rate-limit across 20 instances of your service?**
+Keep one token bucket per model and key in Redis, updated with an atomic Lua script or an `INCRBY` with an expiry per window. Each instance reserves estimated tokens before calling and reconciles with actual usage afterwards. A single gateway in front of the provider is the other common answer (see [LLM gateway, routing and fallbacks](/courses/shipping-llm-apps/llm-gateway-routing-and-fallbacks)).
+
+**The provider is down for 10 minutes. What does the user see?**
+The circuit breaker opens after the error rate crosses a threshold, so requests stop waiting on retries. Chat falls back to a secondary model if you have one, or returns a fast 503 with a clear message. Queued jobs wait and resume when a probe succeeds.
+
+**When would you not retry a timeout?**
+When the call has side effects and isn't idempotent, such as a tool that sends an email. A timeout doesn't tell you whether it ran. Retry only with an idempotency key, or check status first.
+
+## Common wrong answers
+
+- **"Retry every 429 with exponential backoff."** Quota and spend-cap errors are also 429s and will never succeed. Read the error type.
+- **"Exponential backoff is enough."** Without jitter, clients that failed together retry together. Full jitter breaks up the waves.
+- **"Keep the SDK retries on and add my own."** That multiplies attempts. Retry in exactly one layer.
+- **"Wait exactly Retry-After, then retry."** It is a minimum. Add jitter, and give up if it exceeds your deadline.
+
+## Takeaway
+
+Classify errors first, back off with full jitter and Retry-After as a floor, and retry in one layer under a budget. The best 429 is the one your own token bucket prevented.
+
+## Further reading
+
+- [OpenAI API docs: Rate limits](https://developers.openai.com/api/docs/guides/rate-limits)
+- [Anthropic API docs: Rate limits](https://platform.claude.com/docs/en/api/rate-limits)
+- [AWS Architecture Blog: Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)

@@ -1,0 +1,183 @@
+## Forty tools and the wrong one every time
+
+Your team connected the agent to the CRM by wrapping every REST endpoint as a tool: 40 tools, named like `get_v2_contacts` and `contacts_list_all`. Accuracy on the eval set is 61%. Traces show the agent paging through `list_contacts` 300 records at a time to find one person, passing a customer's email where a UUID was expected, and retrying a 422 error it can't read. The model is fine. The tools are the problem. The interviewer asks: "How do you design tools for an agent?"
+
+## What it means
+
+An agent sees a tool only through its **name, description, input schema and outputs**. Anthropic calls this surface the **agent-computer interface (ACI)**, and argues it deserves as much design effort as a human UI. Tool design is about five things:
+
+1. **Choosing the right tools.** A few tools that match tasks, not one tool per API endpoint.
+2. **Descriptions.** Written like a docstring for a new teammate: what it does, when to use it, what each parameter means, what comes back.
+3. **Poka-yoke parameters.** "Mistake-proof" arguments, a term from lean manufacturing. Change the interface so wrong calls are hard to make: enums, absolute paths, IDs derived from the session.
+4. **Outputs and errors.** Return the high-signal fields, in token-efficient form, and errors that say what to change.
+5. **Tool count vs context.** Every definition costs tokens on every call and adds selection confusion, so keep the loaded set small.
+
+For the mechanics of how a tool call flows, see the primer, [Tool calling, agents and prompt injection](/courses/llm-fundamentals/tool-calling-and-prompt-injection).
+
+## Example
+
+Before, a thin wrapper over the API:
+
+```json
+{
+  "name": "contacts_list_all",
+  "description": "Lists contacts.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "page": {"type": "integer"},
+      "user": {"type": "string"},
+      "fmt":  {"type": "string"}
+    }
+  }
+}
+```
+
+After, a tool shaped around the task:
+
+```json
+{
+  "name": "crm_search_contacts",
+  "description": "Search CRM contacts by name, email or company. Use this to find a specific person or a short list of matches; it does not list all contacts. Returns at most `limit` matches, each with contact_id, name, email, company and last_contacted date. Use the contact_id with crm_get_contact or crm_log_activity.",
+  "strict": true,
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": {"type": "string", "description": "Name, email or company, e.g. 'Priya Shah' or 'acme.com'."},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+      "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+                          "description": "concise: id, name, email. detailed: adds company, owner, last 3 activities."}
+    },
+    "required": ["query"],
+    "additionalProperties": false
+  }
+}
+```
+
+What changed and why:
+
+- **Search, not list.** The agent asks for the person it wants instead of paging through 300 records.
+- **Namespaced name.** `crm_search_contacts` can't be confused with a `jira_search` tool from another server.
+- **Description says when not to use it,** and points at the follow-up tools.
+- **Constrained inputs.** Bounded `limit`, enum for format, `additionalProperties: false`, and strict mode so arguments must match the schema.
+- **No `user` parameter.** The caller's identity comes from the session in your code, never from model-chosen arguments.
+
+An error from this tool reads like this, not like a 422 with a stack trace:
+
+```json
+{"is_error": true, "content": "No contacts match 'Priya Sha'. Try a shorter query (first name or email domain), or crm_search_companies if you know the company."}
+```
+
+## Interview answer
+
+"I treat tools as an interface for a model and design them as carefully as an API for humans. First, fewer, task-shaped tools: search instead of list, and one `schedule_event` instead of separate list-availability and create calls, with names namespaced by service. Second, descriptions like a docstring for a new hire: purpose, when to use it and when not to, parameter formats with examples, and what it returns. Third, poka-yoke the parameters so mistakes are hard: enums, bounded ranges, strict schemas, absolute paths, and identity taken from the session, not from arguments. Fourth, outputs that are high-signal and token-efficient: names over raw UUIDs, a concise mode, pagination and truncation. Errors say what to change. Finally I watch the tool count, because definitions cost context on every call. Past ten or so tools I route or load them on demand. And I evaluate tools on realistic multi-step tasks and read the transcripts."
+
+## Under the hood
+
+**Why tool design dominates.** On its SWE-bench agent, Anthropic reported spending more time optimizing the tools than the overall prompt. One fix: the model made mistakes with relative file paths after changing directory, so they changed the tool to require absolute paths, and the model then used it flawlessly. That's poka-yoke: remove the error class instead of prompting around it.
+
+**Choosing tools.** Anthropic's Sep 2025 guidance is that "more tools don't always lead to better outcomes". Agents have limited context, so a `list_contacts` that returns everything wastes it. Better:
+
+- **Consolidate multi-step chores** into one tool: `schedule_event` finds availability and books, and `get_customer_context` gathers recent orders and tickets.
+- **Namespace** by service and resource: `asana_projects_search`, `jira_issues_search`.
+- **Separate reads from writes,** so approval gates and permissions apply cleanly. See [Human in the loop](/courses/agents-mcp/human-in-the-loop).
+
+**Descriptions.** Use OpenAI's "intern test": could a new intern use the function correctly with nothing but its description? Include:
+
+- What it does, and when not to use it.
+- Parameter formats with an example: `date (YYYY-MM-DD, in the user's timezone)`.
+- Unambiguous parameter names: `user_id`, not `user`.
+- What the output contains and which tools consume it.
+
+Descriptions are prompts that load on every call. Small wording changes can swing accuracy, so treat them as versioned code with evals.
+
+**Poka-yoke patterns.**
+
+| Mistake | Interface fix |
+| --- | --- |
+| Invented values for a closed set | `enum` in the schema |
+| Extra or misspelled fields | `additionalProperties: false`, strict mode |
+| Relative paths break after `cd` | Require absolute paths |
+| Model passes another user's ID | Derive identity and tenant from the session |
+| Huge page sizes | `maximum` on `limit`, server-side cap |
+| Double-charging on retry | Idempotency key per side-effecting call |
+| Irreversible action by mistake | `dry_run` preview, then approval |
+| Escaping code inside JSON | Formats close to what models see in normal text, such as whole-file content |
+
+**Outputs.** Return what the agent needs for its next decision:
+
+- **Meaningful identifiers.** Names and short ids beat 36-character UUIDs. Anthropic reports that resolving UUIDs to meaningful language improved precision.
+- **A `response_format` switch.** In Anthropic's example, a detailed response took 206 tokens and a concise one 72.
+- **Pagination, filtering and truncation** with sensible defaults. Claude Code caps tool responses at 25,000 tokens by default. When you truncate, say so and say how to get more.
+
+**Errors.** Return "specific and actionable improvements, rather than opaque error codes or tracebacks". Say what was wrong, what valid input looks like, and whether retrying can help. In MCP, a tool failure is returned as a result with `isError` so the model can see it. The loop side of this is in [The agent loop](/courses/agents-mcp/the-agent-loop).
+
+**Tool count vs context.** Definitions are input tokens on every model call. Anthropic's Nov 2025 example: five MCP servers with 58 tools consumed about 55K tokens before the conversation started, and it had seen 134K tokens of tool definitions internally before optimization. Large tool sets also hurt selection accuracy. Options:
+
+- **Keep the set small.** OpenAI suggests aiming for fewer than 20 functions available at the start of a turn, calling it a soft suggestion.
+- **Route first.** A classifier picks which tool group to load for this request.
+- **Load on demand.** A tool-search tool exposes deferred tools only when needed. Anthropic reported an 85% token reduction, and MCP-eval accuracy rising from 49% to 74% (Opus 4) and from 79.5% to 88.1% (Opus 4.5). It recommends this past roughly 10 tools or 10K tokens of definitions, with the 3 to 5 most-used tools always loaded.
+- **Cache the prefix.** Prompt caching cuts the price of repeated definitions but not the context they occupy. Keep the tool list in a stable order so the cache hits.
+
+**Evaluate tools.** Build realistic multi-step tasks with verifiable outcomes. Run the agent, read transcripts for wrong tool choices and bad arguments, fix descriptions and schemas, and check on a held-out set so you don't overfit. Track tool-call errors per tool, as covered in [Evaluating and monitoring agents](/courses/agents-mcp/evaluating-agents).
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| 58 tools across 5 MCP servers (Anthropic, Nov 2025) | about 55K tokens before any conversation |
+| Tool search, deferred loading | 85% fewer tokens; consider it past ~10 tools or ~10K tokens |
+| OpenAI soft guidance | fewer than 20 functions available per turn |
+| Concise vs detailed response (Anthropic example) | 72 vs 206 tokens |
+| Claude Code tool response cap | 25,000 tokens by default |
+| 40 tools × 700 tokens × 20 calls per session | 560K input tokens of definitions alone |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| One tool per API endpoint | Fast to build, complete coverage | Many tokens, confused selection, chatty multi-step calls | Never as the final design |
+| Consolidated task-shaped tools | Fewer calls, better accuracy | More server-side logic, less flexibility | Common workflows: search, schedule, summarise |
+| Generic tools such as bash or SQL | One tool covers a lot, models know the format | Wide blast radius, needs a sandbox | Coding agents and analysts in a sandbox |
+| Routing to tool subsets | Small context per request | A misroute hides the needed tool | Clear domains: billing vs engineering |
+| Deferred loading with tool search | Huge libraries at low token cost | An extra search step, possible misses | 10+ tools, many MCP servers |
+
+## Failure modes
+
+- **Wrong tool chosen.** Two overlapping tools with vague descriptions. Symptom: trajectory evals show the agent picking `search_docs` for order lookups. Fix: merge or namespace tools, and say when not to use each.
+- **Hallucinated arguments.** Free-text fields where an enum or id belongs. Fix: enums, strict schemas, validation with an actionable error.
+- **Context flooding.** One call returns 50K tokens of JSON and later steps degrade. Fix: concise mode, pagination, server-side filtering, truncation notices.
+- **Unreadable errors.** A 422 or a stack trace leads to blind retries. Fix: errors that name the bad field and a valid example.
+- **Authorization through arguments.** A `user_id` parameter lets injected text act for another user. Fix: take identity from the session, check permissions in code, keep tools least-privilege.
+- **Tool bloat after MCP.** Each new server adds dozens of tools, and accuracy and cost slide quietly. Fix: track definition tokens per request, route, or defer loading.
+
+## Likely follow-ups
+
+**How many tools is too many?**
+There's no hard number. It depends on how distinct they are and their token cost. As rough guides, OpenAI suggests fewer than 20 per turn and Anthropic suggests deferred loading past about 10 tools or 10K tokens. I'd measure selection accuracy on an eval set as I add tools.
+
+**Should tools return JSON or text?**
+Whatever is easiest for the model to use for its next step. Structured JSON for ids and fields it will pass on, short natural language for summaries. Keep it compact and drop fields the agent never uses.
+
+**How do you test a tool description change?**
+Like a prompt change: run the tool-use eval set before and after, compare tool-selection accuracy, argument errors and task success, and read failing transcripts. Version descriptions with the code.
+
+**What's the security angle in tool design?**
+Least privilege per tool, identity from the session, read and write tools separated so approvals apply to writes, and tool output treated as untrusted. Tool descriptions from third-party MCP servers can themselves carry injected instructions, as covered in [MCP security](/courses/agents-mcp/mcp-security).
+
+## Common wrong answers
+
+- **"Expose every endpoint so the agent has full power."** More tools cost context and confuse selection. Design task-shaped tools.
+- **"The model will read the API docs from the description."** A one-line description fails the intern test. Write purpose, when to use it, formats and outputs.
+- **"Return the raw API response, the model can filter it."** Every token stays in history for the rest of the run. Filter and summarise in the tool.
+- **"Prompt caching solves tool bloat."** It cuts cost, not context use or selection confusion.
+
+## Takeaway
+
+Design tools for the model as carefully as you'd design an API for people. Use few task-shaped tools, docstring-quality descriptions, mistake-proof parameters, compact outputs and actionable errors, and keep the loaded tool set small.
+
+## Further reading
+
+- [Anthropic, Writing effective tools for agents with agents (Sep 2025)](https://www.anthropic.com/engineering/writing-tools-for-agents)
+- [Anthropic, Building effective agents, Appendix 2: Prompt engineering your tools](https://www.anthropic.com/engineering/building-effective-agents)
+- [Anthropic, Introducing advanced tool use (Nov 2025)](https://www.anthropic.com/engineering/advanced-tool-use)

@@ -1,0 +1,151 @@
+## The agent that thinks before every click
+
+Your expense-research agent answers "Which of our 6 vendors raised prices this quarter, and by how much?" It works, but each answer takes 14 model calls and 40 seconds. The trace shows the same pattern every time: think, call one tool, read the result, think again. The six vendor lookups never depend on each other. Your manager asks for half the cost and latency. The interview version: "ReAct vs plan-and-execute: when would you use each, and where does reflection fit?"
+
+## What it means
+
+These are three strategies for how an agent decides what to do next. Each can run inside the [agent loop](/courses/agents-mcp/the-agent-loop).
+
+- **ReAct** (Yao et al., 2022) interleaves **reasoning and acting**. Each step, the model writes a thought, picks one action (a tool call), reads the observation, and decides again. The plan lives implicitly in the model's head and is rebuilt every step.
+- **Plan-and-execute** separates the two. A **planner** call writes the whole plan as a list of steps. An **executor** runs the steps, often with a cheaper model or with no model at all when a step is a concrete tool call. A **replanner** revises the remaining plan when a step fails or an observation breaks an assumption.
+- **Reflection** adds a critique step. The model, or a separate evaluator, reviews an output or a failed attempt and writes feedback that the next attempt uses. **Self-Refine** critiques and revises one output. **Reflexion** stores verbal lessons from failed trials in memory and retries.
+
+ReAct and plan-and-execute decide *how to act*. Reflection decides *how to improve*, and it combines with either.
+
+## Example
+
+The vendor question both ways. With six independent lookups and a final comparison:
+
+```text
+ReAct (one tool per step, 7 model calls)
+  Thought: I need vendor A's prices.      Action: get_prices("A", "Q2","Q3")
+  Observation: {...}
+  Thought: Now vendor B.                  Action: get_prices("B", "Q2","Q3")
+  ... four more rounds ...
+  Thought: I have all six. Compare.       Answer: "A +4%, D +11%; others flat"
+
+Plan-and-execute (ReWOO style, 2 model calls)
+  Planner → #E1 = get_prices("A","Q2","Q3")
+            #E2 = get_prices("B","Q2","Q3")
+            ... #E6 = get_prices("F","Q2","Q3")
+            then: compare #E1..#E6, report increases
+  Executor → runs #E1..#E6 in parallel, no model involved
+  Solver   → one call reads the plan plus all six results, writes the answer
+```
+
+Input tokens, with a 3,000-token prefix and 400 tokens added per tool step:
+
+```text
+ReAct:     7 calls × 3,000 + 400 × 7 × 6 / 2  = 21,000 + 8,400 = 29,400
+Plan-exec: planner 3,000 + solver (3,000 + 6 × 400) = 3,000 + 5,400 = 8,400
+Ratio:     29,400 / 8,400 = 3.5x
+```
+
+Latency drops further, because the six lookups run in parallel instead of in six sequential model rounds.
+
+Now suppose vendor D's API returns `404 vendor renamed to D2`. ReAct handles it naturally: the next thought reads the error and calls `get_prices("D2", ...)`. Plan-and-execute needs a replan trigger: the executor reports the failure, and the replanner rewrites step #E4. That is the core trade-off.
+
+## Interview answer
+
+"ReAct interleaves thinking and one action per step, so it adapts to every observation. That makes it robust on exploratory tasks, but it costs a model call per tool call and the history grows each step. Plan-and-execute has a planner write the steps up front, then executes them, often in parallel and with a cheaper model or no model, and only replans on failure. It is cheaper, faster and more predictable when the steps are mostly knowable, but brittle if the plan's assumptions are wrong. ReWOO reported 5x token efficiency on HotpotQA, and LLMCompiler up to 3.7x lower latency than ReAct. Reflection adds a critique-and-retry step. It helps most when the feedback comes from outside the model, like failing tests or a validator, because models are poor at correcting their own reasoning without external signals. In practice I plan, execute independent steps in parallel, replan on failure, and verify with an external check."
+
+## Under the hood
+
+**ReAct.** The paper's prompt format was literal `Thought:`, `Action:`, `Observation:` lines. With modern native tool calling, the thought is the model's reasoning or a short text before the tool call, and the action is a structured tool call. Each step costs one model call that re-reads the whole history. ReAct reduced hallucination on HotpotQA and FEVER by grounding in a Wikipedia API, and beat imitation and reinforcement-learning baselines by 34 and 10 absolute points of success rate on ALFWorld and WebShop, using one or two in-context examples.
+
+Its weaknesses follow from the structure:
+
+- **Myopia.** It optimises the next step, so it can wander or repeat itself on long tasks.
+- **Serial tool calls.** Independent lookups wait for a model round each, unless the model emits parallel tool calls.
+- **Quadratic tokens.** Every step re-sends the growing history.
+
+**Plan-and-execute.** The structure is:
+
+```text
+plan = planner(task)                         # structured list of steps, validated in code
+while plan.remaining:
+    step = plan.next()
+    result = executor(step)                  # tool call, cheap model, or sub-agent
+    if failed(result) or contradicts(plan, result):
+        plan = replanner(task, plan, done, result)   # bounded number of replans
+answer = solver(task, done)
+```
+
+Variants trade adaptivity for efficiency:
+
+- **Plan-and-Solve prompting** (Wang et al., 2023). One call: "first devise a plan, then carry it out". This is prompting, not architecture.
+- **ReWOO** (Xu et al., 2023). The planner writes tool calls with placeholders (`#E1`, `#E2`) that later steps reference. Workers fill them in without the model, and a solver writes the answer. Reported 5x token efficiency and a 4% accuracy improvement on HotpotQA.
+- **LLMCompiler** (Kim et al., 2023). The plan is a DAG of tool calls, and independent calls run in parallel. Reported up to 3.7x lower latency, 6.7x lower cost and about 9% higher accuracy than ReAct on its benchmarks.
+
+**Replanning.** Trigger it on a failed step, an observation that contradicts a plan assumption, or new information that changes the goal. The replanner gets the task, the original plan, the completed steps and their results. Cap the number of replans, or plan-and-execute degrades into an expensive ReAct.
+
+Plan-and-execute also has a security benefit: if the plan is fixed before the agent reads untrusted content, injected text in a tool result can't add new actions. See [Secure agent design](/courses/agents-mcp/secure-agent-design-patterns).
+
+**Reflection.** Two well-cited results, and one caveat:
+
+- **Self-Refine** (Madaan et al., 2023): generate, self-critique, revise. It reported about 20% absolute improvement on average across seven tasks with GPT-3.5, ChatGPT and GPT-4.
+- **Reflexion** (Shinn et al., 2023): after a failed trial, the agent writes a verbal reflection into episodic memory and retries. It reported 91% pass@1 on HumanEval against 80% for GPT-4 at the time. The failure signal came from executing tests.
+- **Caveat.** Huang et al. (2023) found that LLMs "struggle to self-correct their responses without external feedback" on reasoning tasks, and performance sometimes got worse.
+
+So the design rule is: **reflect on external signals**. Failing tests, schema validation errors, a linter, a tool error or a separate judge with a checkable rubric are external signals. "Are you sure?" is not. The workflow form of reflection is the evaluator-optimizer pattern in [Five workflow patterns](/courses/agents-mcp/workflow-patterns).
+
+## Numbers to know
+
+| Fact | Value |
+| --- | --- |
+| ReAct model calls | one per tool step, plus the final answer |
+| Vendor example, 6 lookups | ReAct 29,400 input tokens vs plan-and-execute 8,400: 3.5x |
+| ReAct vs imitation and RL (ALFWorld, WebShop) | +34 and +10 points absolute success rate |
+| ReWOO on HotpotQA | 5x token efficiency, 4% accuracy improvement |
+| LLMCompiler vs ReAct | up to 3.7x latency, 6.7x cost, about +9% accuracy |
+| Self-Refine | about +20 points absolute on average across 7 tasks |
+| Reflexion on HumanEval | 91% pass@1 vs 80% for GPT-4 |
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| ReAct | Adapts every step, simple, robust to surprises | One model call per tool, quadratic tokens, can wander | Exploratory tasks: debugging, open research |
+| Plan-and-execute with replanning | Fewer big-model calls, parallel steps, auditable plan | Brittle if the plan's assumptions are wrong; replan logic to build | Steps mostly knowable, many independent lookups |
+| ReWOO or LLMCompiler (plan as DAG) | Lowest tokens and latency | Little adaptivity mid-run | Well-defined tool-heavy queries |
+| Self-reflection without external signal | Cheap to add | Often no gain on reasoning; can make answers worse | Style and format polish only |
+| Reflection on external feedback | Real gains: tests, validators, judges | Extra calls and retries; needs a reliable signal | Code, structured output, anything checkable |
+
+## Failure modes
+
+- **ReAct wandering.** The agent explores tangents and repeats searches. Symptom: high step counts and repeated tool calls. Fix: step limits, repeat detection, or a short plan up front.
+- **Stale plans.** A plan-and-execute agent keeps running steps after step 2 proved the premise wrong. Symptom: confident answers built on failed or empty results. Fix: replan triggers on errors and contradictions, and validate each step's output.
+- **Replan thrash.** Every step triggers a replan, so cost exceeds ReAct. Fix: cap replans and log the replan rate per task type.
+- **Over-long plans.** The planner emits 25 steps for a 3-step task. Fix: validate plan length in code and give the planner examples of right-sized plans.
+- **Reflection that flips correct answers.** "Review your answer" turns right answers into wrong ones. Fix: reflect only on external signals, and measure accuracy with and without the reflection step.
+
+## Likely follow-ups
+
+**When would you pick ReAct over plan-and-execute?**
+When the next step depends on what the last one revealed and I can't sketch the plan up front, like debugging or open-ended research. When steps are mostly knowable and independent, plan-and-execute is cheaper and faster.
+
+**How do you make plan-and-execute robust?**
+Validate the plan as structured output, run independent steps in parallel, check each result, and replan with the completed steps as context when something fails. Cap the number of replans, and fall back to a human or a partial answer.
+
+**Does reflection always help?**
+No. It helps when the critique uses an outside signal such as tests, validators or a calibrated judge. Pure self-critique on reasoning often doesn't help and can hurt, so I'd A/B it against the plain version on an eval set.
+
+**Do reasoning models make these patterns obsolete?**
+They absorb some planning and self-checking into one call, so ReAct with a reasoning model often needs fewer steps. The architectural choices remain: parallel execution, a fixed plan for security, and external verification. See [Reasoning models](/courses/llm-fundamentals/reasoning-models).
+
+## Common wrong answers
+
+- **"ReAct is just chain-of-thought."** Chain-of-thought reasons without acting. ReAct grounds each reasoning step in a real observation from a tool.
+- **"Plan-and-execute never adapts."** It adapts at replan points. It just doesn't re-decide every step.
+- **"Reflection fixes hallucinations."** Self-critique without external evidence often keeps or worsens errors. Ground it in tests, sources or validators.
+- **"Plan-and-execute is always cheaper."** With frequent replans, or a planner that over-plans, it can cost more than ReAct.
+
+## Takeaway
+
+ReAct buys adaptivity with a model call per step, while plan-and-execute buys cost, latency and predictability with a plan that must be replanned when wrong. Add reflection where an external signal can tell the agent it was wrong.
+
+## Further reading
+
+- [Yao et al., ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629)
+- [Xu et al., ReWOO: Decoupling Reasoning from Observations for Efficient Augmented Language Models](https://arxiv.org/abs/2305.18323)
+- [Shinn et al., Reflexion: Language Agents with Verbal Reinforcement Learning](https://arxiv.org/abs/2303.11366)

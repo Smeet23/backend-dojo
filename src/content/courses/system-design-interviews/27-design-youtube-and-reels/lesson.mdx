@@ -1,0 +1,223 @@
+import { SdReelPipeline } from "@/components/widgets/SdReelPipeline";
+
+## The prompt
+
+"Design YouTube. Or, if you like, Instagram Reels: creators upload videos, viewers watch them on any device and network, and a feed decides what plays next."
+
+This is the canonical **media and CDN** problem. It tests four things. Can you keep video bytes off your app servers? Can you explain a transcoding pipeline and adaptive bitrate streaming? Do you see that the CDN, not your backend, serves almost every byte? Can you handle hot counters and a ranked feed without melting a database row? Interviewers rarely want the recommender model. Mention the funnel, then spend your time on upload, processing and delivery.
+
+## Requirements
+
+**Functional**
+
+1. Creators upload videos: long-form up to a few GB, short-form clips up to about 90 seconds.
+2. Uploaded videos are transcoded into several qualities and become playable within minutes (short clips within about a minute).
+3. Viewers stream on phones, TVs and browsers; quality adapts to the network.
+4. Viewers see a feed (home page or swipe feed) and engagement counts: views, likes, comments.
+
+Out of scope unless asked: search, live streaming, comments ranking, monetization.
+
+**Non-functional**
+
+| Property | Target |
+| --- | --- |
+| Scale | 250M daily active users, 30 views each per day |
+| Playback start | Under about 500 ms at p95; on swipe it should feel instant |
+| Availability of viewing | 99.99%; a feed may go stale or less personal, never blank |
+| Upload durability | Never lose an acknowledged upload |
+| Counts | Eventually consistent, seconds behind is fine |
+| Video status and visibility | Strongly consistent: a private or blocked video must never play |
+
+Say the asymmetry out loud: reads outnumber uploads by hundreds to one, so you spend work at upload time to make every read cheap.
+
+## Estimates
+
+```text
+Views per day        250M DAU × 30            = 7.5B views/day
+View starts/s        7.5B ÷ 86,400            ≈ 87,000/s average, ~400,000/s peak (4–5×)
+Bytes served/day     7.5B × 7 MB per view     ≈ 52 PB/day
+Average egress       52 PB ÷ 86,400 s         ≈ 600 GB/s ≈ 4.9 Tbps (peak 2–3× higher)
+
+Uploads/day          25M                      ≈ 290 uploads/s
+Processed storage    25M × 40 MB (all rungs)  ≈ 1 PB/day before replication
+                                              ≈ 365 PB/year, ×3 copies ≈ 1 EB/year raw capacity
+
+Segment requests     2 s segments; a 30 s clip = 15 segments per rendition
+                     87,000 starts/s × (1 manifest + several segments) ≈ millions of HTTP GETs/s
+```
+
+Two conclusions drive the whole design. Tbps of egress and millions of segment requests per second can only come from a **CDN**. And a petabyte a day of new video makes **storage tiering** and transcoding cost first-class concerns, not footnotes.
+
+## Core entities and API
+
+**Entities:** `Video` (id, creator_id, status, visibility, duration, manifest_path, created_at), `Upload` (video_id, multipart upload id, parts), `Rendition` (video_id, resolution, bitrate, codec, segment path prefix), `User`, `Like` (video_id, user_id), `Comment`, `VideoStats` (views, likes, comments, watch time).
+
+The `Video.status` field is a small state machine, and every reader filters on it:
+
+```text
+INIT ──upload complete──► UPLOADED ──worker claims──► PROCESSING ──┬──► READY
+                                                                    ├──► BLOCKED (moderation)
+                                                                    └──► FAILED  (retries exhausted)
+```
+
+```http
+POST /v1/videos/uploads
+{ "title": "...", "size_bytes": 734003200, "content_type": "video/mp4" }
+→ 201 { "video_id": "v_71f3", "part_size": 8388608, "part_urls": ["https://storage.../part1?sig=...", "..."] }
+
+POST /v1/videos/v_71f3/complete
+{ "parts": [{ "n": 1, "etag": "..." }, ...] }
+→ 202 Accepted          (processing is async; poll status or receive a notification)
+
+GET /v1/videos/v_71f3
+→ 200 { "status": "READY", "manifest_url": "https://cdn.example.com/v/v_71f3/master.m3u8", ... }
+
+GET /v1/feed?cursor=abc
+→ 200 { "items": [{ "video_id", "manifest_url", "creator", "stats" }], "next_cursor": "def" }
+
+PUT    /v1/videos/v_71f3/like     → 204   (idempotent)
+POST   /v1/events                 → 202   (batched watch events: started, 3 s, completed, watch_ms)
+```
+
+The video bytes never pass through the API. Uploads go to object storage on presigned URLs, and playback goes to the CDN.
+
+## High-level design
+
+```text
+UPLOAD
+ Client ─► API ─► Upload service ─► Metadata DB (status=INIT) ─► presigned part URLs
+ Client ══ multipart PUTs ══════════════════════════════════════► Object storage (raw)
+ Upload service ─► Kafka: video.uploaded (key = video_id)
+ Transcode orchestrator ─► split ─► worker pool (encode rungs, segment, package) ─► Object storage (processed)
+                        ─► moderation ─► Metadata DB (READY / BLOCKED / FAILED) ─► Kafka: video.ready
+
+VIEW
+ Client ─► Feed service ─► candidates ─► filter (READY, visible) ─► rank ─► hydrate (metadata, Redis counts)
+ Client ─► CDN edge ─(miss)─► origin shield ─(miss)─► Object storage   (manifests + segments)
+
+ENGAGEMENT
+ Client ─► Events API ─► Kafka ─► stats aggregator ─► batched writes to stats DB ─► Redis counts
+```
+
+1. The client asks the upload service for a session. The service mints a time-sortable ID, writes a `Video` row with status `INIT` and returns presigned URLs for 8 MB parts.
+2. The client uploads parts straight to object storage. A dropped connection retries one part, not the file. This is the large-blob pattern from [Design Dropbox](/courses/system-design-interviews/design-dropbox).
+3. On `complete`, the service sets `UPLOADED` and publishes `video.uploaded` to Kafka, keyed by video ID so one video's events stay ordered. See [queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven).
+4. The transcoding pipeline produces a bitrate ladder, cuts each rendition into 2–6 second segments, writes HLS and DASH manifests and runs moderation. It then sets `READY` or `BLOCKED`.
+5. `video.ready` fans out to independent consumers: notifications to followers, embedding computation for recommendations, search indexing.
+6. On view, the feed service returns manifest URLs. The player fetches the manifest and segments from the nearest CDN edge and picks a bitrate per segment.
+7. The player batches watch events to `/v1/events`. A stream job turns them into counts and ranking features.
+
+<SdReelPipeline />
+
+The widget above steps through one upload. Pick how processing ends (ready, blocked by moderation or a worker crash) and watch the status column and emitted events change. It shows why each step must be idempotent.
+
+## Deep dives
+
+### Transcoding: a DAG, not one ffmpeg call
+
+A naive design hands the whole file to one worker. A 2-hour 4K upload then takes hours on one machine, and a crash loses all progress.
+
+**Choice:** treat processing as a DAG run by a workflow engine or an orchestrator over a queue. See [long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows).
+
+1. **Split** the source into chunks at keyframe (GOP) boundaries, for example 10–60 seconds each.
+2. **Encode in parallel**: each (chunk, rung) pair is an independent task. A ladder of 240p, 360p, 480p, 720p and 1080p across 120 chunks is 600 tasks across hundreds of workers.
+3. **Package**: cut each rendition into segments at the same timestamps, so the player can switch rungs at any segment boundary. Write the master manifest listing every rendition.
+4. **Side branches** run in parallel: thumbnails, captions (speech-to-text), moderation classifiers, content fingerprinting.
+
+Every task writes to a deterministic path, such as `processed/v_71f3/720p/chunk_042.ts`. A retried task overwrites the same object, so retries are safe. After N failures a task goes to a dead-letter queue and the video becomes `FAILED`.
+
+Cost levers interviewers like: encode the low rungs first so a video goes live fast, then add 1080p and 4K later. Encode expensive codecs (AV1, VP9) only once a video gets traction. Netflix-style per-title encoding tunes the ladder to each video's complexity.
+
+### Adaptive bitrate streaming and segment length
+
+The player downloads a manifest, then segments one by one. It measures throughput and buffer level. If the 720p segment arrived too slowly, it asks for the next one at 480p, and climbs back when the network recovers. That is adaptive bitrate (ABR) streaming, over HLS (`.m3u8`) or MPEG-DASH (`.mpd`). Both are plain HTTP GETs of static files, which is why a CDN can cache them.
+
+| Segment length | Start-up | Requests | Adaptation |
+| --- | --- | --- | --- |
+| Under 1 s | Fastest | Many; high per-byte overhead | Very quick |
+| 2 s | Fast | Moderate | Good; the usual choice for short video |
+| 6 s | Slower first frame | Few | Sluggish; common for long-form VOD |
+
+For a swipe feed, "instant" is engineered. While video 1 plays, the client **prefetches the first one or two segments of the next one or two videos** at a modest bitrate. The feed service prepares the next page before the user reaches it. Prefetch is capped and backs off on metered networks, because bytes for skipped videos are pure cost.
+
+### CDN, hot videos and the long tail
+
+Popularity is a power law. A small set of videos takes most views and lives at every edge. The long tail is requested rarely and misses the edge.
+
+- **Origin shield**: a mid-tier cache between edges and object storage. Thousands of edge misses for a viral video become one origin fetch per segment. This is request collapsing at scale. See [caching at scale](/courses/system-design-interviews/caching-at-scale).
+- **Push vs pull**: pull-through caching is the default. For a predictable spike (a big premiere), pre-warm edges by pushing the first segments.
+- **Long tail**: serve from origin through the shield. Lifecycle rules move old renditions to cheaper storage classes. Keep the raw original in cold storage so you can re-encode with a better codec later.
+- **Signed URLs or cookies** on the CDN stop hot-linking and enforce private visibility. A short expiry caps how long a leaked URL works.
+
+### Counts and the feed
+
+**Hot counters.** `UPDATE stats SET likes = likes + 1` per like serializes on one row. A viral video with 100,000 likes a minute builds lock queues and replica lag for everyone on that shard. Instead:
+
+1. Insert the relationship row `(video_id, user_id)`. The primary key makes a double like impossible and supports unlike.
+2. Publish `video.liked` to Kafka.
+3. A stats aggregator sums per video in memory and flushes every 1–5 seconds: fifty thousand likes become one `UPDATE ... + 50000`. Readers get counts from Redis.
+
+Kafka is at-least-once, so store the last applied offset in the same transaction as the counter, or run a periodic recount from the likes table. Views are counted at milestones (start, 3 seconds, completion), not continuously.
+
+**The feed** is a funnel. Candidate sources run in parallel: recent uploads from followed creators, nearest neighbours of the user's embedding in a vector index, and per-region trending lists in Redis sorted sets. Filters drop non-`READY`, already-watched and blocked items, leaving about 1,000 candidates. A ranking model scores them on predicted watch, completion, like and skip, and a diversity pass returns the top 20. Celebrity posts are pulled at read time, not fanned out, exactly as in [Design a news feed](/courses/system-design-interviews/design-news-feed).
+
+## Interview answer
+
+"Video is read-heavy and byte-heavy: 7.5 billion views a day is about 50 PB, nearly 5 Tbps on average, so the CDN serves the bytes and my backend only decides what to play. Uploads go straight to object storage as resumable multipart uploads on presigned URLs. A video row tracks status from INIT to READY, and only READY plays. Completion publishes to Kafka. A transcoding DAG splits the file at keyframes, encodes each chunk and rung in parallel, segments every rendition at the same timestamps and writes HLS and DASH manifests. Every task is idempotent and retryable. Players use adaptive bitrate over the CDN, with an origin shield to collapse misses for viral videos. Engagement goes through Kafka into batched counters in Redis, never a per-like row update. The feed is candidates, filters, then ranking, with a cached fallback if ranking is slow."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Upload through app servers | Simple auth and validation | App fleet carries GBs; no resume | Never at this scale |
+| Presigned multipart to object storage | Resumable; app servers carry only JSON | Completion and cleanup logic | Default |
+| Transcode whole file on one worker | Simple | Hours per long video; crash loses work | Short clips only |
+| Chunked parallel transcoding DAG | Minutes per video; retry per chunk | Orchestration; stitching | Long-form, large volume |
+| Full ladder up front | Best quality immediately | Wasted compute on unwatched videos | Premium or popular creators |
+| Low rungs first, high rungs on traction | Fast go-live; big cost savings | Early viewers get lower quality | Default for user uploads |
+| Short segments (about 2 s) | Fast start, quick adaptation | More requests and manifest churn | Short-form swipe feeds |
+| Long segments (about 6 s) | Fewer requests; better compression | Slower start | Long-form VOD |
+| Per-event counter updates | Exact, simple | Hot rows, lock queues | Low-traffic objects |
+| Batched counters via a stream | Absorbs viral spikes | Seconds of lag; reconciliation | Default |
+
+## Failure modes
+
+- **Stuck in PROCESSING.** A worker died and nothing retried. Alert on videos older than N minutes in `PROCESSING`, and make the orchestrator retry the specific tasks that failed.
+- **Viral video melts the origin.** Edge misses stampede object storage. Add an origin shield with request collapsing and pre-warm for scheduled premieres. Watch the origin request rate per video.
+- **Blocked video still plays.** Manifests were cached at the CDN before moderation flipped the status. Purge CDN paths on `BLOCKED`, sign URLs with a short expiry, and authorize playback against the strongly consistent status.
+- **Double-counted likes.** The aggregator crashed after flushing but before committing its Kafka offset. Store the applied offset with the counter, or reconcile from the likes table nightly.
+- **Rebuffering spikes in one region.** A CDN point of presence is degraded. Use multi-CDN with steering based on client playback metrics, and watch rebuffer ratio by ISP and region.
+- **Orphaned multipart uploads.** Clients abandon uploads halfway, leaving parts that cost money. Add a lifecycle rule to abort incomplete multipart uploads after a day.
+
+## Likely follow-ups
+
+**How does this scale 10×?** Egress grows to around 50 Tbps, so add CDN capacity and ISP-embedded caches (Netflix's Open Connect model), and use multi-CDN. Transcoding scales horizontally, but cost scales too, so lean harder on low-rungs-first and codec choice by popularity. Metadata shards by video ID, and storage tiering matters more each year.
+
+**How do you show a creator "processing 60%"?** The orchestrator knows tasks done out of tasks total. Write progress to the video row or a cache, and push it to the creator over a WebSocket or SSE, or let the client poll. See [real-time delivery](/courses/system-design-interviews/real-time-delivery).
+
+**How do you resume playback where the user left off?** The client sends its position every few seconds in batched events. A key-value store keyed by `(user_id, video_id)` keeps the latest position with last-write-wins. Loss of a few seconds is acceptable, so no strong consistency is needed.
+
+**How do you stop people downloading paid or private videos?** Signed CDN URLs with a short expiry stop casual sharing. Real protection needs DRM (Widevine, FairPlay, PlayReady), which encrypts segments and lets licensed players fetch keys from a license server.
+
+## What changes by level
+
+- **Mid-level:** presigned upload, a queue into transcoding workers, a CDN, a status field, and a correct estimate showing why the CDN is mandatory.
+- **Senior:** a chunked transcoding DAG with idempotent tasks, ABR and segment-length trade-offs, origin shield, hot-counter batching and a cost story (low rungs first, storage tiering).
+- **Staff:** multi-CDN steering from playback telemetry, ISP-embedded caches, codec economics by popularity, regional data residency and how moderation latency trades against time-to-live.
+
+## Common wrong answers
+
+- **"Stream the upload through our API servers to S3."** The API fleet then carries terabytes and cannot resume. Hand out presigned multipart URLs.
+- **"Store one MP4 per video and let the player download it."** No adaptation means rebuffering on weak networks and wasted bytes on strong ones. Use a bitrate ladder cut into segments.
+- **"Serve videos from our own servers behind a load balancer."** The estimate says Tbps. The CDN serves bytes; you serve decisions.
+- **"Increment the like count in the videos table."** That creates a hot row. Insert the like, stream it and batch the count.
+
+## Takeaway
+
+Make reads cheap by spending at upload: transcode a segmented bitrate ladder through an idempotent pipeline, and let the CDN serve every byte. Keep counters and the feed asynchronous so viral spikes hit caches and streams, not database rows.
+
+## Further reading
+
+- [Hello Interview: Design YouTube](https://www.hellointerview.com/learn/system-design/problem-breakdowns/youtube)
+- [RFC 8216: HTTP Live Streaming](https://www.rfc-editor.org/rfc/rfc8216)
+- [ByteByteGo: System Design Interview, "Design YouTube"](https://bytebytego.com/courses/system-design-interview)

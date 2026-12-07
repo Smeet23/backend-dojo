@@ -1,0 +1,222 @@
+## The prompt
+
+"Design Ticketmaster. Users browse and search events, pick seats on a seat map and buy tickets. Some on-sales are huge: millions of fans for one stadium."
+
+This is the canonical **contention** problem. Thousands of people want the same seat at the same second, and selling it twice is the one unforgivable bug. The problem tests whether you can hold a seat for a checkout without holding a database lock for minutes, and pay through an external provider without double-charging. It also tests whether you can survive a traffic spike far larger than your inventory. For scale, Ticketmaster's own statement on the 2022 Taylor Swift presale reported 3.5 billion total system requests, four times its previous peak, and more than 2 million tickets sold that day.
+
+## Requirements
+
+**Functional**
+
+1. Users view event pages with venue, date and a seat map showing availability.
+2. Users search events by keyword, artist, city and date.
+3. Users select seats and get a **temporary hold** (for example 10 minutes) to complete checkout.
+4. Users pay; on success the seats are booked and tickets issued.
+
+Out of scope unless asked: resale marketplace, dynamic pricing, venue management, ticket scanning.
+
+**Non-functional**
+
+| Property | Target |
+| --- | --- |
+| Correctness of booking | Strong consistency: a seat is sold at most once; a payment never books without a seat or vice versa |
+| Browse and search | High availability; eventual consistency is fine; p95 under 300 ms |
+| Normal load | 10M daily users, read:write around 100:1 or more |
+| On-sale spike | 10M users arriving for a 60,000-seat stadium within minutes |
+| Fairness | Roughly first-come-first-served; bots must not win |
+
+Name the split: **availability for browsing, consistency for booking.** That one sentence shapes every store you pick (see [CAP, PACELC and consistency](/courses/system-design-interviews/cap-pacelc-and-consistency)).
+
+## Estimates
+
+```text
+Browse traffic      10M DAU × 20 page views         = 200M/day ≈ 2,300 req/s avg
+Bookings            1M tickets/day                  ≈ 12/s avg   (writes are tiny)
+
+Seat inventory      100k upcoming events × 10k seats = 1B seat rows
+                    × ~100 bytes                     ≈ 100 GB   (fits a sharded SQL cluster)
+
+Hot on-sale         10M fans arrive in 10 minutes    ≈ 16,700 arrivals/s
+                    each refreshing the seat map every 2 s → 5M req/s at peak
+                    60,000 seats ÷ 10M fans          ≈ 1 seat per 166 fans
+
+Admission rate      checkout capacity, e.g. 2,000 users/min admitted
+                    60,000 seats ÷ 4 tickets per order = 15,000 orders
+                    15,000 ÷ 2,000 per min           ≈ 8 minutes to sell out
+```
+
+The conclusion: normal traffic is easy. The on-sale is the design. You cannot let 5 million requests per second reach the booking database for 60,000 rows, so most of the crowd must wait **outside** the system.
+
+## Core entities and API
+
+**Entities:** `Event` (id, venue_id, performer, starts_at), `Venue` (seat layout), `Seat` (event_id, seat_id, section, price, status: AVAILABLE / HELD / BOOKED, hold_id, held_until, version), `Hold` (id, user_id, event_id, seat_ids, expires_at), `Booking` (id, hold_id, user_id, payment_id, status).
+
+```http
+GET /v1/events/e_42
+→ 200 { "event": {...}, "venue": {...}, "sections": [...] }        (cacheable at the CDN)
+
+GET /v1/events/e_42/availability
+→ 200 { "available": ["A-12", "A-13", ...], "as_of": "..." }       (cached 1–2 s)
+
+GET /v1/search?q=coldplay&city=mumbai&from=2027-01-01
+
+POST /v1/events/e_42/holds
+Authorization: Bearer <user token>
+X-Queue-Token: <signed admission token>
+{ "seat_ids": ["A-12", "A-13"] }
+→ 201 { "hold_id": "h_9", "expires_at": "2026-12-07T10:10:00Z" }
+→ 409 { "error": "seats_unavailable", "seat_ids": ["A-13"] }
+
+POST /v1/bookings
+Idempotency-Key: h_9
+{ "hold_id": "h_9", "payment_method": "pm_..." }
+→ 202 { "booking_id": "b_3", "status": "PENDING_PAYMENT" }
+```
+
+The user comes from the token, never from the body. The hold ID doubles as the payment idempotency key, so a retried checkout cannot charge twice (see [idempotent APIs](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency)).
+
+## High-level design
+
+```text
+                    ┌──────── CDN (event pages, static seat maps) ───────┐
+Client ─► Waiting room ─► API gateway (auth, admission token, rate limit) ─┤
+                                       │                 │                 │
+                                  Event service     Search service     Booking service
+                                       │                 │                 │
+                                  Postgres ──CDC──► Elasticsearch           ├─► Postgres (seats, holds, bookings)
+                                  (events, venues)                          │    sharded by event_id
+                                                                            ├─► Payment provider (Stripe, Razorpay)
+                                                                            │    ◄── webhook
+                                                                            └─► Kafka: booking events ─► tickets, email
+```
+
+1. Event pages and venue maps are mostly static. Serve them from the CDN; the event service is the origin.
+2. Search goes to Elasticsearch, fed from Postgres by change data capture. A few seconds of lag is fine.
+3. For a hot event, a **waiting room** sits in front of the gateway. Users get a queue position and are admitted at a controlled rate with a signed, short-lived token.
+4. The seat map shows availability from a cache refreshed every 1–2 seconds. It is a hint, not a promise.
+5. Selecting seats calls **create hold**. The booking service does an atomic conditional update in Postgres. It either holds every requested seat or none.
+6. Checkout creates a payment with the provider using the hold ID as the idempotency key. The provider's webhook confirms success.
+7. On success, a conditional update moves the seats from `HELD` (by this hold) to `BOOKED`. A booking event triggers ticket issue and email.
+
+## Deep dives
+
+### Holding a seat without holding a lock
+
+The tempting answer is `SELECT ... FOR UPDATE` when the user picks seats, then commit after payment. That holds a row lock for the whole checkout, possibly minutes, across a human and an external payment call. Connections pile up, and a crashed client leaves locks behind.
+
+**Option A: status plus expiry in the database (choice).** Holding is one short transaction:
+
+```sql
+UPDATE seats
+SET status = 'HELD', hold_id = 'h_9', held_until = now() + interval '10 minutes'
+WHERE event_id = 'e_42'
+  AND seat_id IN ('A-12', 'A-13')
+  AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until < now()));
+-- rows updated must equal 2, otherwise ROLLBACK and return 409
+```
+
+The row lock lasts milliseconds. Expiry is **lazy**: an expired hold simply counts as available in the `WHERE` clause, so no cron job is needed for correctness. A background sweeper only resets expired rows for display. All seats of an event live on one shard (shard by `event_id`), so a multi-seat hold is a single-shard transaction with no two-phase commit. See [contention and distributed transactions](/courses/system-design-interviews/contention-and-distributed-transactions).
+
+**Option B: a Redis lock per seat with a TTL.** `SET seat:e_42:A-12 h_9 NX EX 600` per seat. It is fast and expires on its own, but you now have two sources of truth. A multi-seat hold needs a Lua script to be atomic, and a Redis failover can lose holds. If you use it, the final booking write must still be conditional in the database.
+
+**Option C: optimistic concurrency.** Read the version and update `WHERE version = :v`. That works, but under heavy contention most attempts fail and retry. The status-and-expiry update is already a compare-and-set on the condition that matters.
+
+### Payment without double-selling or double-charging
+
+Payment is the step outside your transaction. Order it so every failure lands in a safe state:
+
+1. Create the payment with the provider using `Idempotency-Key: h_9`. A retried request returns the same payment, not a new charge.
+2. Do **not** mark the seats booked on the client's redirect. Wait for the provider's webhook (or poll its API).
+3. On success, commit conditionally:
+
+```sql
+UPDATE seats SET status = 'BOOKED'
+WHERE hold_id = 'h_9' AND status = 'HELD';
+-- also insert the booking row in the same transaction
+```
+
+4. If zero rows change, the hold expired and someone else took a seat. Refund automatically and tell the user. This is rare, because the hold lasts longer than a normal checkout.
+
+If you split booking and payment into services, this sequence is a saga with a compensating refund. Publish the booking event through an outbox so "booked" and "ticket issued" never diverge. See [sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes).
+
+### The virtual waiting room
+
+Without it, 10 million fans hit the hold endpoint for 60,000 seats. Nearly every request fails with 409, the database burns CPU on doomed updates, and the fastest bots win.
+
+**Design:**
+
+- Before the on-sale, users land on a static waiting page served from the CDN. At the start time, everyone already waiting is assigned a **random** position, so refreshing early buys nothing. Later arrivals queue first-in-first-out behind them.
+- Positions live in a Redis sorted set per event (score = position). An admission controller pops N users per second. N is set from checkout capacity and remaining inventory.
+- An admitted user gets a **signed token** (event ID, user ID, expiry of a few minutes). The gateway rejects hold requests without a valid token, so the booking service sees only admitted traffic.
+- Users see their position over SSE or a slow poll (see [real-time delivery](/courses/system-design-interviews/real-time-delivery)). When inventory hits zero, close the queue and tell everyone at once.
+
+Managed products exist (Cloudflare Waiting Room, Queue-it). In an interview, describe the mechanism, then mention you might buy it.
+
+**Bots.** Use verified-fan presale codes, per-account and per-IP [rate limits](/courses/system-design-interviews/rate-limiting), a cap on tickets per account, and CAPTCHA at admission. The queue token is bound to the user, so it cannot be shared.
+
+### Seat map reads at spike scale
+
+Five million seat-map requests per second must never touch the seats table.
+
+- **Cache availability per event** in Redis or at the edge with a 1–2 second TTL, rebuilt by one worker per event (request coalescing, see [caching at scale](/courses/system-design-interviews/caching-at-scale)).
+- **Or push deltas.** The booking service publishes seat changes to Kafka, and a fan-out service pushes them to connected clients over SSE. That is better UX but costs connection infrastructure.
+- Accept staleness openly. A user may click a seat that just went. The hold returns 409 with the conflicting seats, and the UI greys them out. The database is the only authority.
+- For general-admission sections, skip seat rows: keep a per-section counter and decrement it conditionally (`WHERE remaining >= :n`).
+
+## Interview answer
+
+"Browsing wants availability, booking wants strict consistency, and the on-sale spike is the real design problem. Event pages come from the CDN, and search comes from Elasticsearch fed by CDC. Seats live in Postgres, sharded by event, with a status, a hold ID and a hold expiry. Holding seats is one short conditional update: it succeeds only if every seat is available or its hold has expired, otherwise it returns 409. So there are no long locks, and expiry needs no cron job. Payment uses the hold ID as the idempotency key. Seats become booked only on the provider's webhook, through a conditional update, with an automatic refund if the hold was lost. For hot events, a waiting room randomizes early arrivals, admits users at checkout capacity with signed tokens, and keeps millions of requests off the database. Seat maps come from a one-second cache and are only a hint."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| `SELECT FOR UPDATE` held through checkout | Simple to explain | Locks held for minutes; connection exhaustion; orphaned locks | Never for human-paced flows |
+| Status + `held_until` conditional update | One source of truth; short locks; lazy expiry | Expired rows need a sweeper for display | Default |
+| Redis lock per seat with TTL | Very fast; auto-expiry | Two sources of truth; failover can drop holds | Extra front-line guard, DB still decides |
+| Optimistic version checks | No locks | Retry storms under contention | Low contention edits |
+| Cached seat map (1–2 s TTL) | Cheap at any scale | Users click seats already gone | Default for spikes |
+| Pushed seat updates over SSE | Fresh map, fewer wasted clicks | Connection fan-out infrastructure | Premium UX, moderate scale |
+| Virtual waiting room | Protects the database; fairer; blunts bots | Users wait; more components | Any high-demand on-sale |
+
+## Failure modes
+
+- **Double-sold seat.** The application checked availability and then wrote in two steps. Make the check part of the `UPDATE ... WHERE`, and verify the updated row count.
+- **Paid but no seat.** The hold expired during a slow payment, and another user took a seat. The conditional booking update returns zero rows, so refund automatically. Alert on the rate.
+- **Seats stuck HELD forever.** A cron-based release job died. With lazy expiry in the `WHERE` clause, correctness does not depend on the job, only the display does.
+- **Hot shard during on-sale.** One event's shard takes every write. Admission control caps the write rate. Keep each hold transaction tiny, and pre-provision for known on-sales.
+- **Queue bypass.** Bots call the hold API directly. The gateway requires a valid, user-bound admission token for hot events and rate-limits by account and IP.
+- **Webhook lost.** The provider charged the user, but your endpoint was down. Providers retry webhooks; also run a reconciliation job that polls payments for holds stuck in `PENDING_PAYMENT`.
+
+## Likely follow-ups
+
+**How does this scale 10×?** Normal traffic scales with more CDN and search replicas. A 10× on-sale crowd is absorbed by the waiting room, because the admission rate is set by inventory and checkout capacity, not crowd size. The waiting room itself must scale: serve it from the CDN and keep queue state in sharded Redis. More concurrent on-sales spread across event shards.
+
+**Why not just use Redis for everything?** Redis is fast, but bookings are money and legal records. You need durable, transactional writes and an audit trail. Use Redis for caches, queues and optional front-line locks. Keep Postgres as the source of truth.
+
+**How long should a hold last?** It should be long enough for a normal checkout including payment authentication, often 5–10 minutes, and short enough not to starve the crowd. Show a countdown. Extend once on an active payment, never indefinitely.
+
+**How do you make the queue fair?** Randomize everyone who arrived before the start time, then use FIFO. Bind tokens to verified accounts and cap tickets per account. Fairness is mostly about bots, so identity checks matter more than queue data structures.
+
+## What changes by level
+
+- **Mid-level:** clear seat states, a hold with expiry, a conditional update that prevents double-selling, caching for event pages and Elasticsearch for search.
+- **Senior:** why long locks fail, lazy expiry, payment ordering with idempotency keys and webhook confirmation, refund on lost holds, and a waiting room with admission tokens sized from capacity.
+- **Staff:** the fairness and bot strategy, capacity planning for known on-sales, build-vs-buy for the waiting room, reconciliation with payment providers and per-event isolation so one on-sale cannot hurt the rest of the catalog.
+
+## Common wrong answers
+
+- **"Use a distributed transaction across the seat service and the payment provider."** The provider does not take part in your 2PC. Use a hold, an idempotent payment and a compensating refund.
+- **"Lock the seat rows until the user pays."** Minutes-long locks exhaust connections and leak on crashes. Use a status, a hold expiry and a short conditional update.
+- **"Scale the database to handle the spike."** 5 million requests per second for 60,000 seats is waste. Queue users outside the system and admit them at checkout capacity.
+- **"Show the exact real-time seat map from the primary."** That turns the hottest read into database load. Serve a cached map and let the hold be the authoritative check.
+
+## Takeaway
+
+Ticketmaster is contention plus a spike: hold seats with one short conditional update and a lazy expiry, confirm payment with idempotency and a refund path, and keep the crowd in a waiting room. The database should only ever see traffic that has a real chance of buying.
+
+## Further reading
+
+- [Hello Interview: Design Ticketmaster](https://www.hellointerview.com/learn/system-design/problem-breakdowns/ticketmaster)
+- [Cloudflare: Introducing Cloudflare Waiting Room](https://blog.cloudflare.com/cloudflare-waiting-room/)
+- [Ticketmaster: Taylor Swift | The Eras Tour onsale explained](https://business.ticketmaster.com/press-release/taylor-swift-the-eras-tour-onsale-explained/)

@@ -1,0 +1,137 @@
+A system design round is graded on how you drive 45 minutes, not on the final diagram. One fixed sequence, used in every problem, frees your attention for the hard parts.
+
+## Forty-five minutes and a blank whiteboard
+
+The interviewer says "Design a URL shortener" and goes quiet. One candidate starts drawing Kafka and Redis in the first minute. Another spends 15 minutes on requirements and never reaches the database. Both fail for the same reason: they had no plan for the time. The candidate who passes runs the same five steps every time and tells the interviewer where they are.
+
+## What it means
+
+The **delivery framework** is a fixed order of work for a design round. This course uses Hello Interview's version, the most widely taught one in 2025–2026:
+
+1. **Requirements** (about 5 minutes). The top three functional requirements, phrased as "Users should be able to…". Then three to five non-functional requirements with numbers: scale, latency, availability vs consistency, durability.
+2. **Core entities** (about 2 minutes). The nouns the system stores and moves: User, Link, Click.
+3. **API** (about 5 minutes). One endpoint per functional requirement. REST by default. The user comes from the auth token, never the request body.
+4. **Data flow** (optional, about 5 minutes). Only for pipeline-shaped problems such as a web crawler or ad-click aggregator.
+5. **High-level design** (10–15 minutes). Boxes and arrows that satisfy each endpoint, built one endpoint at a time.
+6. **Deep dives** (about 10 minutes). Make the design meet the non-functional requirements, fix bottlenecks and answer probes.
+
+Back-of-the-envelope estimation is not a fixed step. Do it when a number changes a decision, such as whether data fits on one machine. See [Back-of-the-envelope estimation](/courses/system-design-interviews/back-of-the-envelope).
+
+## Example
+
+The prompt is "Design a URL shortener". Here is how the 45 minutes go, with what you say and write.
+
+```text
+00–02  Intro, restate the problem.
+02–07  Requirements
+       Functional:
+         1. Users can create a short URL from a long URL (optional custom alias, expiry).
+         2. Users who open a short URL are redirected to the original.
+       Out of scope: analytics dashboards, accounts management.
+       Non-functional:
+         - 100M DAU, ~1B redirects/day, ~10M new links/day (read:write ≈ 100:1)
+         - Redirect latency p99 < 100 ms
+         - Short codes are unique (no two links share a code)
+         - Redirects favour availability; a link may take a second to work everywhere
+07–09  Core entities: User, Link(code, long_url, owner_id, expires_at)
+09–14  API
+         POST /links        { long_url, alias?, expires_at? } -> 201 { code, short_url }
+         GET  /{code}       -> 302 Location: long_url
+14–28  High-level design, endpoint by endpoint
+         POST: client -> API service -> code generator -> links DB
+         GET:  client -> API service -> links DB -> 302
+28–40  Deep dives (picked from the non-functional list)
+         a) Unique codes at 10M/day: counter + base62 vs hash + collision check
+         b) 1B reads/day at p99 < 100 ms: Redis cache in front of the DB, CDN for hot codes
+         c) Scaling the DB: shard by code
+40–45  Interviewer questions, wrap-up.
+```
+
+Notice what is not there in minute 3: Redis, Kafka, sharding. The cache appears in the deep dive, tied to the latency requirement that justifies it. The full problem is in [Design a URL shortener](/courses/system-design-interviews/design-url-shortener).
+
+## Interview answer
+
+"I run every design in the same order. First, about five minutes of requirements: the top three user-facing features and three to five non-functional requirements with numbers, like DAU, p99 latency and whether we favour consistency or availability. Then two minutes on core entities and five on the API, one endpoint per feature, with the user taken from the auth token. Then I build a simple high-level design endpoint by endpoint, which proves the system works. I spend the last ten to fifteen minutes on deep dives, each tied to a non-functional requirement: scaling reads, contention, consistency. I only estimate when the number changes a decision. I say which step I'm on, so the interviewer can redirect me."
+
+## Under the hood
+
+**Why this order works.** Each step produces the input for the next:
+
+```text
+functional requirements  -> entities and API endpoints
+API endpoints            -> high-level design (one path per endpoint)
+non-functional reqs      -> list of deep dives
+estimates (if needed)    -> which deep dives are real (does it fit one box?)
+```
+
+If you skip requirements, every later choice is a guess. If you skip the simple design and jump to scale, you cannot show that the system even works.
+
+**What interviewers score.** Rubrics converge on four themes: problem navigation, solution design, technical excellence, and communication and collaboration. A strong requirements phase earns navigation points. A working simple design earns solution points. Deep dives with concrete keys, numbers and failure handling earn technical points.
+
+**How level changes the grade.** Hello Interview grades on breadth, depth and proactiveness. Breadth matters less as level rises, while depth and proactiveness matter more.
+
+| Level | What they expect | Who drives |
+| --- | --- | --- |
+| Mid (E4, SDE-2) | Clean requirements, API, schema and a working high-level design. Can explain any box, such as what an API gateway does. Academic depth is fine. | Candidate leads the first half, interviewer steers the deep dives |
+| Senior (E5) | Basics done fast. Goes deep in about two areas with specifics, such as why this partition key and sort key. Finds the uniquely hard part, flags limits in their own design, offers alternatives. | Candidate leads most deep dives |
+| Staff (E6+) | Expert depth across several areas, novel insight, can teach the interviewer a system such as Temporal. Anticipates problems before they are raised. | Candidate runs the round as a peer |
+
+**Leaving room for probes.** At every level, pause after each phase: "That's the API. Anything you want changed before I design?" Interviewers carry a list of probes. A candidate who never pauses runs out the clock without hearing them.
+
+## Numbers to know
+
+- **Time budget for 45 minutes:** requirements 5, entities 2, API 5, high-level design 10–15, deep dives about 10, plus a few minutes of intro and questions.
+- **Functional requirements:** about 3. More than that and you cannot finish any of them.
+- **Non-functional requirements:** 3–5, each with a number ("p99 under 200 ms", not "fast").
+- **Deep dives:** 2–3 in a 45-minute round. Seniors are expected to pick them.
+- **Estimation:** under 2–3 minutes, and only when the result changes a design choice.
+- **Endpoints:** usually 2–4, one per functional requirement.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Full upfront estimation | Grounds scale decisions early | Burns 5+ minutes on numbers that may not matter | Storage or throughput clearly decides the design (video, logs) |
+| Estimate on demand | Saves time, math tied to a decision | You must remember to do it | Default for most prompts |
+| Data-flow step | Makes pipelines clear | Wasted on request/response systems | Crawlers, ETL, ad-click aggregation |
+| Simple design first, then scale | Proves correctness, gives a base to iterate on | Looks "basic" for a minute | Always |
+| Jump to the scaled design | Looks impressive at first | Unjustified boxes, no proof it works, hard to defend | Never |
+
+## Failure modes
+
+- **Requirements sprawl.** You list ten features and spend 12 minutes. Symptom: at minute 30 you are still drawing the first flow. Fix: three features, say "out of scope" out loud for the rest.
+- **Vague non-functional requirements.** "Highly available and scalable" gives no deep dives to choose. Fix: put a number on each one and pick consistency or availability per feature.
+- **Premature components.** Kafka, Redis and sharding appear before one request works. The interviewer asks "why is this here?" and you have no number to point to. Fix: mention them verbally during the high-level design, add them in deep dives.
+- **Silent thinking.** Two minutes of quiet looks like being stuck. Fix: narrate options and the one you are leaning toward.
+- **No checkpoints.** You miss the interviewer's hint and go deep on the wrong area. Fix: pause after each phase and ask.
+
+## Likely follow-ups
+
+**Why not estimate capacity first, like the books say?**
+Estimation is useful only when it changes a decision. If the data clearly fits one Postgres primary, the math wastes three minutes. I estimate when the answer decides something, such as storage beyond one node or QPS beyond one database.
+
+**How do you pick deep dives?**
+Each deep dive comes from a non-functional requirement or the hardest part of the problem. For a URL shortener that is unique code generation and fast redirects. For Ticketmaster it is seat contention. I name two or three and ask which the interviewer prefers.
+
+**What is different about a senior answer?**
+The basics go faster, and the deep dives are concrete: real keys, indexes, numbers and failure handling. A senior also points out the weak spot in their own design before being asked, and offers an alternative with its trade-off.
+
+**What if the interviewer interrupts and takes you off-plan?**
+Follow them. The framework is for when nobody steers. Answer the probe, then say where you were and continue.
+
+## Common wrong answers
+
+- **"I'll start with the architecture and add requirements as we go."** The design then has nothing to be checked against. Requirements come first, even in two minutes.
+- **"The system should be scalable, reliable and fast."** These are adjectives, not requirements. State numbers: DAU, QPS, p99 latency, durability, availability target.
+- **"I'll use microservices, Kafka and Cassandra."** Naming tools earns nothing. Say what problem each one solves and what it costs.
+- **"Senior candidates should cover more components."** Breadth is negatively correlated with level. Seniors go deeper on fewer areas and drive the conversation.
+
+## Takeaway
+
+Requirements, entities, API, a working high-level design, then deep dives tied to the non-functional requirements. Say where you are, and let depth, not breadth, show your level.
+
+## Further reading
+
+- [Hello Interview, Delivery framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery)
+- [Hello Interview, What is expected at each level](https://www.hellointerview.com/blog/the-system-design-interview-what-is-expected-at-each-level)
+- [ByteByteGo, A framework for system design interviews](https://bytebytego.com/courses/system-design-interview/a-framework-for-system-design-interviews)

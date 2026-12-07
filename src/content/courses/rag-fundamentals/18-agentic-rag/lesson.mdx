@@ -92,6 +92,54 @@ LLM calls ≈ 1 (route) + R × g + (R − 1) + 1 (generate) + 1 (check)
 - Tool-call correctness against a reference trajectory, where you have one.
 - Whether the agent stopped correctly: answered when evidence was enough, abstained when it was not.
 
+### CRAG mechanics that interviewers probe
+
+- **Why two thresholds.** One cutoff gives only "trust" or "replace". Scores near a single boundary are where a grader is least reliable, and where a question is often half covered. The middle band keeps partial evidence and tops it up. Widening the band sends more queries to the fallback; narrowing it commits to one source more often.
+- **Which documents survive.** A Correct verdict does not mean "use everything". Only documents above LOWER go forward. With scores 0.8, 0.4 and 0.2, the verdict is Correct because of 0.8, the first two are refined, and 0.2 is dropped. The 0.4 document often carries the supporting detail.
+- **Grade one chunk per call.** Grading the whole set at once loses the per-document scores you need for the verdict and the filter. Batch the calls for concurrency. Prompted graders are generous by default, so tell them to be conservative with high scores and ask for a short reason you can read when a verdict looks wrong.
+- **Refinement risk.** Sentence strips are judged out of context. "It iteratively updates parameters" can be dropped because "it" is unresolved. Use two-sentence strips and a filter prompt that keeps sentences that rely on the previous one.
+- **Rewrite for search, grade against the user.** The rewritten keyword query is used only for the web search. Grading, refinement and generation all judge against the original question. The rewrite is also the place to strip private details before a query leaves your system.
+- **One path for two verdicts.** Incorrect and Ambiguous both run rewrite → search → refine. Refine reads the verdict and uses web results only (Incorrect) or the good internal documents plus web results (Ambiguous).
+- **No loops.** CRAG makes one decision per query, so cost is predictable. That is its main operational difference from Self-RAG.
+- **Tuning the thresholds.** The paper does not publish its values, so 0.7 and 0.3 are starting points. Label 50–100 real questions as fully covered, half covered or not covered. Sweep UPPER and LOWER and check verdict accuracy per bucket. Covered questions landing in Ambiguous means UPPER is too high or the grader too harsh; uncovered questions landing in Correct means the grader is too generous.
+
+### Self-RAG as a graph of graders
+
+Prompted Self-RAG implementations run each reflection as a separate grader call and wire them into two loops:
+
+```text
+decide_retrieval ─ no ─▶ answer directly
+      │ yes
+retrieve ─▶ IsRel per doc ─ none relevant ─▶ "not found"
+      │ at least one relevant
+generate ─▶ IsSup ─ partial/none ─▶ revise ─▶ IsSup     (revise loop, MAX_RETRIES)
+      │ fully supported
+    IsUse ─ not useful ─▶ rewrite query ─▶ retrieve       (retrieval loop, MAX_REWRITES)
+      │ useful
+     done          budgets spent ─▶ "not found"
+```
+
+- **Partial support is the common hallucination.** Context says "24 paid leaves per year" and "leave types include sick and casual". The answer "the 24 include sick and casual leave" uses real facts joined by an invented link. A keyword check passes it; IsSup with three levels catches it.
+- **Revise by deletion.** The reviser gets the question, the current answer and the same context, and removes unsupported claims. Editing by deletion is easier for a model than "write a better answer".
+- **Revision can hollow out the answer.** "The documents do not mention a free trial" is fully supported but doesn't answer "how long is the trial?" That's why IsUse exists, and why a not-useful answer triggers a new retrieval rather than another revision.
+- **Make the retry loop progress.** Give the rewriter the previous query and the failed answer, or it repeats itself. Reset the revise counter on each rewrite, or later rounds get no revisions. Rewrite only the retrieval query; graders always judge against the original question.
+- **Route on at least one relevant document.** An off-by-one like "more than one relevant" silently drops every question that a single chunk answers.
+- **Exhausted budgets end honestly.** After several failed revisions the last answer is by definition ungrounded. Return "not found", or show it clearly labeled as unverified.
+- **Cost profile.** With four retrieved chunks, an answerable question costs about eight model calls: decide, four IsRel calls, generate, IsSup and IsUse. An unanswerable one can reach about 30 with two rewrites and several revisions. The expensive queries are the ones with no answer, so stop early when a rewrite retrieves the same chunks as the last round.
+- **Model per role.** Retrieve decision, IsRel, IsUse and the rewrite are short classifications, so use a small model. IsSup compares claims against long context and is the check that catches hallucinations, so give it a stronger model. A weak IsRel is tolerable because the loop can recover; a weak IsSup defeats the design.
+- **Bias the retrieve decision toward retrieving.** The direct-answer path skips every grader, so a wrong "no retrieval" ships an unchecked answer.
+
+| | CRAG | Self-RAG (prompted) |
+| --- | --- | --- |
+| Skips retrieval when not needed | No | Yes |
+| Judges documents | 0–1 score, three verdicts | Relevant or irrelevant |
+| When retrieval fails | Rewrite and web search | Rewrite and retry, or "not found" |
+| Cleans context | Strip-level refinement | No |
+| Checks the answer | No | IsSup and IsUse |
+| Loops and cost | None; predictable | Two loops; variable |
+
+A common production blend uses Self-RAG's retrieve decision and answer checks, CRAG's graded retrieval and refinement, and a web fallback only where policy allows it.
+
 ## Numbers to know
 
 | Fact | Value |
@@ -122,6 +170,8 @@ LLM calls ≈ 1 (route) + R × g + (R − 1) + 1 (generate) + 1 (check)
 - **Grader too strict or too loose.** Strict graders trigger fallbacks on good retrievals; loose ones pass noise. Symptom: high fallback rate, or low faithfulness. Fix: calibrate the thresholds on a labeled set.
 - **Unsafe fallback.** Web search sends a confidential query outside the company and pulls untrusted text, which can carry prompt injection. Fix: internal-only fallbacks for private data, and treat retrieved text as data.
 - **Router misroutes.** Hard questions go to the one-shot path. Symptom: errors cluster in one query type. Fix: evaluate the router per query type and bias toward the safer path.
+- **Grader agrees with plausible fiction.** A support grader that uses its own knowledge passes typical-sounding facts, such as a "14-day free trial" that no document mentions. Fix: tell it only the context counts, and test it on answers salted with unsupported claims.
+- **Counters that never reset.** The revise counter carries over across rewrite rounds, so later rounds skip revision entirely. Fix: reset it whenever the retrieval query is rewritten.
 
 ## Likely follow-ups
 

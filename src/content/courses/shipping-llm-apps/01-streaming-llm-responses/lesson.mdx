@@ -1,0 +1,195 @@
+Streaming is the first backend question in almost every LLM product interview. A strong answer covers four things: the transport, the latency it improves, what happens when the client goes away, and how a stream survives a dropped connection.
+
+## The chat that works on localhost
+
+Your support assistant streams answers word by word on your laptop. In staging, behind nginx and a load balancer, users stare at a blank bubble for nine seconds and then get the whole answer at once. Long answers sometimes cut off at the one-minute mark. Your provider bill also shows output tokens for replies that users closed halfway through.
+
+## What it means
+
+**Streaming** sends each generated token (or small group of tokens) to the client as soon as the model produces it, instead of waiting for the full reply. Total generation time barely changes. What changes is **time to first token (TTFT)**: how long the user waits before seeing anything.
+
+For text chat the default transport is **Server-Sent Events (SSE)**. SSE is a normal HTTP response with `Content-Type: text/event-stream` that stays open while the server writes `data:` lines. It is one direction, server to client, which matches token streaming exactly. OpenAI and Anthropic both stream their own APIs this way.
+
+**WebSockets** give a full-duplex channel over one upgraded connection. You need them when the client keeps sending while the server talks: voice with barge-in, live audio, collaborative editing.
+
+## Example
+
+The client posts a message and reads the response as a stream. This is the wire trace.
+
+```http
+POST /v1/conversations/c_42/messages HTTP/1.1
+Content-Type: application/json
+Accept: text/event-stream
+Authorization: Bearer <token>
+
+{"content": "How do I export last month's report?"}
+
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no
+
+id: 1
+event: delta
+data: {"text": "Open "}
+
+id: 2
+event: delta
+data: {"text": "Reports, "}
+
+: keep-alive
+
+id: 3
+event: delta
+data: {"text": "then choose Export."}
+
+event: done
+data: {"message_id": "m_9", "finish_reason": "stop", "usage": {"input_tokens": 812, "output_tokens": 164}}
+```
+
+The server side in FastAPI, proxying an OpenAI-style stream:
+
+```python
+import json
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+
+app = FastAPI()
+client = AsyncOpenAI(max_retries=0)  # retries live in our own policy (next lesson)
+
+def sse(event: str, data: dict, id: int | None = None) -> str:
+    head = f"id: {id}\n" if id is not None else ""
+    return f"{head}event: {event}\ndata: {json.dumps(data)}\n\n"
+
+@app.post("/v1/conversations/{cid}/messages")
+async def send_message(cid: str, body: dict, request: Request):
+    async def events():
+        upstream = await client.chat.completions.create(
+            model="gpt-4.1-mini",
+            messages=[{"role": "user", "content": body["content"]}],
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        seq, text = 0, []
+        try:
+            async for chunk in upstream:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    piece = chunk.choices[0].delta.content
+                    text.append(piece)
+                    seq += 1
+                    yield sse("delta", {"text": piece}, id=seq)
+            yield sse("done", {"finish_reason": "stop"})
+        finally:
+            await upstream.close()  # client gone or done: stop paying for tokens
+            await save_message(cid, "".join(text))  # partial text is still history
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+```
+
+When the browser disconnects, Starlette cancels the generator. The `finally` block closes the upstream HTTP connection, so generation stops, and the partial reply is saved. A production version also marks that message `incomplete`, sends heartbeats, and runs the save in a task that cancellation can't kill.
+
+## Interview answer
+
+"For token streaming I default to SSE: it's plain HTTP, one direction, works through proxies and HTTP/2, and it's what the provider APIs use. The client POSTs with fetch and reads the body as a stream, because the browser's EventSource only does GET without custom headers. I'd use WebSockets only for duplex cases like voice with interruptions. Streaming doesn't make generation faster. It cuts perceived latency to TTFT, so I track TTFT and inter-token latency separately. In production I turn off proxy buffering, send heartbeats under the idle timeout, and on client disconnect I close the upstream stream so the model stops and we stop paying. If reconnects matter, I decouple generation from the connection: a worker writes numbered events to Redis, and the client resumes with Last-Event-ID."
+
+## Under the hood
+
+**SSE format.** Each event is a block of `field: value` lines ended by a blank line. The fields are `data`, `event`, `id` and `retry`. A line starting with `:` is a comment, which makes a free heartbeat. The browser's `EventSource` reconnects automatically and sends the last `id` it saw in a `Last-Event-ID` header. It only supports GET and can't set an `Authorization` header, so chat UIs usually call `fetch()` with POST and parse the stream themselves.
+
+**Latency decomposition.**
+
+```text
+TTFT        = network + queueing + auth/retrieval + prefill of the prompt
+ITL (TPOT)  = time per decode step for one output token
+total time  ≈ TTFT + output_tokens × ITL
+
+Example: TTFT 0.6 s, 400 output tokens at 25 ms each
+total ≈ 0.6 + 400 × 0.025 = 10.6 s
+non-streaming user waits 10.6 s; streaming user sees text at 0.6 s
+```
+
+Prefill is compute-bound and grows with prompt length, so long RAG contexts raise TTFT. Decode is memory-bandwidth bound and sets ITL. See [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency).
+
+**What sits between you and the browser.**
+
+- **Reverse proxies buffer by default.** nginx collects upstream bytes before forwarding. Set `proxy_buffering off` for the route, or send `X-Accel-Buffering: no` from the app.
+- **Compression middleware buffers too.** Gzip waits for enough bytes to compress. Exclude `text/event-stream` from it.
+- **Idle timeouts kill quiet streams.** nginx `proxy_read_timeout` and the AWS ALB idle timeout both default to 60 seconds. A reasoning model can think silently for longer than that. Send a `: keep-alive` comment every 15 seconds or so.
+
+**Cancellation.** The browser closing the tab closes the TCP connection to your server, not to the provider. Your server must notice (the ASGI server sends `http.disconnect`, and Starlette cancels the response task) and then close its own upstream request. Self-hosted engines such as vLLM abort the request and free its KV cache blocks. With hosted APIs, closing the stream stops generation, and you pay for the tokens produced so far. Check your provider's billing docs for the exact rule.
+
+**Resumable streams.** A stream tied to one connection dies when a phone switches networks or you deploy. The fix decouples the two:
+
+1. The POST creates the message and starts generation in a background task or worker.
+2. The worker appends each event with a sequence number to a buffer, for example a Redis Stream keyed by `message_id`, with a TTL.
+3. The SSE handler reads from the buffer, not from the provider. Each event carries `id: <seq>`.
+4. On reconnect, the client sends `Last-Event-ID: 42` (or `?after=42`). The handler replays events after 42, then tails live ones.
+5. When generation ends, the final message goes to Postgres and the buffer expires.
+
+OpenAI's Responses API exposes the same idea. With `background` and `stream` both true, you resume with `GET /v1/responses/{id}?stream=true&starting_after=<sequence_number>` (as of December 2026, check the docs).
+
+**Errors mid-stream.** Once you've sent `200 OK`, you can't change the status code. Send an `event: error` with a problem-details body, then close. Providers do the same: Anthropic documents that a stream can fail after a 200, and its SDK does not retry errors that arrive inside a stream.
+
+## Numbers to know
+
+- **Total time** ≈ TTFT + output tokens × ITL. At 50 tokens/s, a 500-token answer takes 10 s after the first token.
+- **TTFT target for chat:** set a p95 SLO near 1 s. Retrieval, guardrails and long prompts all eat into it before the model starts.
+- **Reading speed:** adults read roughly 200–300 words per minute, about 4–5 words per second. Most models decode faster than that, so TTFT matters more than raw tokens/s for chat.
+- **Idle timeouts:** 60 s defaults on nginx `proxy_read_timeout` and the AWS ALB. Heartbeat every ~15 s.
+- **Browser connections:** 6 per origin over HTTP/1.1, shared across tabs. Several open SSE streams can starve other requests. HTTP/2 multiplexes streams over one connection.
+- **Resume buffer:** keep events for minutes to an hour, not forever. A 1,000-token reply is only a few KB of events.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| SSE via `fetch` POST | Plain HTTP, normal auth headers, works with HTTP/2 and most proxies | You parse the stream and handle reconnects yourself | Default for chat UIs |
+| `EventSource` (GET) | Built-in reconnect with `Last-Event-ID` | GET only, no custom headers, cookie or query-string auth | Resuming or watching a stream you already started |
+| WebSocket | Full duplex, low overhead per frame | Stateful sticky connections, own auth and reconnect logic, harder to load-balance | Voice, barge-in, live collaboration |
+| No streaming (JSON response) | Simplest, easy to cache and retry | User waits the full generation time | Backend-to-backend calls, structured output, batch jobs |
+| Resumable (buffered) stream | Survives refresh, network switch and deploys | Redis or similar, generation runs even if no one is watching | Long answers, mobile clients, agent runs |
+
+## Failure modes
+
+- **Tokens arrive all at once in production.** A proxy or gzip middleware is buffering. Test with `curl -N` from outside the cluster. Fix with `proxy_buffering off`, `X-Accel-Buffering: no`, and excluding `text/event-stream` from compression.
+- **Long answers cut off at about 60 s.** An idle timeout fired during a silent stretch, such as model thinking or a slow tool call. Add heartbeats and raise the timeout on the streaming route.
+- **Paying for abandoned replies.** Output tokens keep growing after users close tabs. Your handler ignores disconnects. Close the upstream stream on cancellation and track "tokens generated after disconnect" as a metric.
+- **Partial replies vanish from history.** You only save the message after a clean finish. Save in a `finally` path, mark it `incomplete`, and store usage.
+- **Duplicate replies on reconnect.** The client re-POSTs on a dropped connection and generation starts twice. Reconnect by reading the existing stream (`GET` with `Last-Event-ID`), and make the POST idempotent (see [lesson 5](/courses/shipping-llm-apps/api-design-drill-llm-endpoints)).
+- **Worker pool exhaustion.** Each stream holds a connection for tens of seconds. Synchronous workers run out fast. Use an async server, and size for concurrent streams, not requests per second.
+
+## Likely follow-ups
+
+**Why not WebSockets for chat?**
+Token streaming is server-to-client only, and the user's next message can be a normal POST. SSE keeps HTTP semantics, so auth, logging, rate limiting and load balancers work unchanged. WebSockets add sticky stateful connections and their own reconnect protocol, which is worth it only for duplex traffic like voice.
+
+**How do you measure streaming latency?**
+Record TTFT at your server (request received to first byte written) and at the client, plus inter-token latency and total time, as p50 and p95. Split TTFT into queueing, retrieval and provider time with tracing spans. A rise in TTFT with flat ITL usually means longer prompts or queueing, not a slower model.
+
+**The user presses Stop. What happens end to end?**
+The client aborts the fetch, so the connection closes. The server's stream task is cancelled, it closes the upstream request, and the provider stops generating. The partial text is saved as an `incomplete` message so the next turn has the right history.
+
+**How would you stream structured output or tool calls?**
+Send typed events, not raw text: `delta` for text, `tool_call` with arguments once they are complete JSON, `status` for progress, `done` with usage. Clients render what they understand and ignore the rest. Parse JSON only when the provider signals the block is finished.
+
+## Common wrong answers
+
+- **"Streaming makes the model faster."** Total generation time is about the same. Streaming cuts perceived latency to TTFT.
+- **"Use WebSockets because they're real-time."** SSE is just as real-time for one-way streams and is simpler to operate. Pick WebSockets for duplex needs.
+- **"When the user closes the tab, generation stops."** Only if your server notices the disconnect and closes the upstream call. Otherwise the model keeps generating and you keep paying.
+- **"If the stream fails, return a 500."** The 200 status is already sent. Errors mid-stream must be an in-band error event.
+
+## Takeaway
+
+Stream with SSE, measure TTFT and inter-token latency separately, disable buffering on every hop, and treat disconnects as cancellation. For reliability, decouple generation from the connection with a numbered event buffer.
+
+## Further reading
+
+- [WHATWG HTML Standard: Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [OpenAI API docs: Background mode](https://developers.openai.com/api/docs/guides/background)
+- [Real-time backends (backend course)](/courses/backend/real-time)

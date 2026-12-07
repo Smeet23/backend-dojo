@@ -1,0 +1,159 @@
+import { EvJudgeBiasCorrector } from "@/components/widgets/EvJudgeBiasCorrector";
+
+## The judge says 76%. Is that the real number?
+
+A leasing assistant must only state facts backed by tool output. Your LLM judge for "every claim is substantiated" runs on 2,000 production conversations and passes 76% of them. The VP wants to put "76% grounded" in the quarterly review. The interviewer asks: "How much do you trust that number, and what would you report instead?"
+
+## What it means
+
+A judge is a classifier, and it makes two kinds of mistakes. A **false fail** flags a good trace. A **false pass** lets a real failure through. With pass as the positive class:
+
+- **TPR** (true positive rate) is the share of human-pass traces the judge also passes.
+- **TNR** (true negative rate) is the share of human-fail traces the judge also fails.
+
+**Calibrating the judge** means three things. First, push TPR and TNR up on the dev set. Second, measure them once on an untouched test set. Third, use those rates to correct the judge's raw pass rate on unlabeled traffic, with a confidence interval. The raw rate is biased by the judge's own errors. The correction removes the bias, and the interval says how much uncertainty is left.
+
+## Example
+
+The substantiation judge on the leasing assistant:
+
+1. **Test set:** 100 labeled traces, 50 pass and 50 fail. The judge passes 44 of the 50 human passes and fails 41 of the 50 human fails. **TPR = 0.88, TNR = 0.82.**
+2. **Production:** the judge passes 1,520 of 2,000 conversations. **p_obs = 0.76.**
+3. **Correct:** θ̂ = (0.76 + 0.82 − 1) ÷ (0.88 + 0.82 − 1) = 0.58 ÷ 0.70 ≈ **0.829**.
+4. **Check:** 0.88 × 0.829 + 0.18 × 0.171 ≈ 0.729 + 0.031 = 0.760. That matches p_obs.
+5. **Bootstrap 95% interval:** roughly **0.73 to 0.96**.
+
+So the report is "about 83% of conversations are fully grounded (95% CI 73–96%)", not "76%". The judge is slightly harsh. It fails 12% of good conversations, and good conversations are the majority. The interval is over 20 points wide because the test set has only 100 labels. That is the honest headline: you need more labels before you can see small changes.
+
+## Interview answer
+
+"I treat the judge's pass rate as a biased measurement. I report TPR and TNR on a held-out, human-labeled test set, with pass as positive. I don't use accuracy, because with 90% passing traces an always-pass judge scores 90% and catches nothing. I iterate on dev by reading the disagreements. Low TPR means read the false fails, and low TNR means read the false passes. I fix definitions before adding examples, and I aim for 80–90% on each rate. Then I correct the production rate with θ = (p_obs + TNR − 1) / (TPR + TNR − 1) and bootstrap the test set for a confidence interval. I pin the judge model, watch for position, verbosity and self-preference bias, and re-label a sample regularly to catch drift."
+
+## Under the hood
+
+**Refining on dev.** Each round, read every disagreement on train and dev, never test:
+
+1. **Improve the definition first.** On the leasing judge, false fails were replies with words like "luxury", which the judge treated as factual claims. One line saying marketing language isn't a factual claim fixed a whole class of errors.
+2. **Swap few-shot examples**, always from train. Prefer boundary cases. If a dev trace shows a missing pattern, move a similar trace into train first.
+3. **Re-measure on the same dev set.**
+
+Few-shot gains saturate. Going from five examples per class to one hurt alignment, while going from five to eight changed almost nothing. After that, only a better specification helps. Changes also trade off. A coding agent that iterated on false fails raised dev TPR from 76% to 84%, and dev TNR fell. Check both numbers after every change.
+
+**Why the raw rate is biased.** Let θ be the true pass rate:
+
+```text
+p_obs = TPR × θ + (1 − TNR) × (1 − θ)
+        real passes kept   failures waved through
+```
+
+A lenient judge (low TNR) inflates p_obs. A harsh one (low TPR) deflates it. Solving for θ gives the **Rogan-Gladen estimator** from epidemiology:
+
+```text
+θ̂ = (p_obs + TNR − 1) ÷ (TPR + TNR − 1),   clipped to [0, 1]
+```
+
+It is valid only when TPR + TNR − 1 is well above 0. At TPR = TNR = 0.5 the judge is a coin and the formula divides by zero. The test set can be balanced (50/50) even if failures are rare in production, because TPR and TNR are rates within each true class and don't depend on prevalence.
+
+The calculator below takes test-set TPR and TNR and the judge's observed pass rate, and shows the corrected rate. It also splits the judge's passes into real passes and failures it waved through.
+
+<EvJudgeBiasCorrector />
+
+**Confidence interval by bootstrap.**
+
+```python
+import numpy as np
+
+def correct(p_obs, tpr, tnr):
+    d = tpr + tnr - 1
+    if d <= 0:
+        raise ValueError("judge no better than chance")
+    return float(np.clip((p_obs + tnr - 1) / d, 0, 1))
+
+def estimate(test_human, test_judge, new_judge, B=10_000, seed=0):
+    h, j = np.asarray(test_human, bool), np.asarray(test_judge, bool)
+    p_obs = float(np.mean(new_judge))
+    rates = lambda h, j: (j[h].mean(), (~j[~h]).mean())
+    theta = correct(p_obs, *rates(h, j))
+    rng, n, boots = np.random.default_rng(seed), len(h), []
+    for _ in range(B):
+        i = rng.integers(0, n, n)              # resample test pairs with replacement
+        hh, jj = h[i], j[i]
+        if hh.all() or not hh.any():
+            continue
+        tpr, tnr = rates(hh, jj)
+        if tpr + tnr - 1 > 0:
+            boots.append(correct(p_obs, tpr, tnr))
+    return theta, *np.percentile(boots, [2.5, 97.5])
+```
+
+The open-source **judgy** package (`pip install judgy`) does the same in one function, `estimate_success_rate(test_labels, test_preds, unlabeled_preds)`. More labels shrink the interval: with TPR 0.90 and TNR 0.85, roughly ±14 points at 50 labels, ±9 at 100 and ±5 at 400. Only the correction removes bias, though.
+
+**Which rate matters more for the interval.** With D = TPR + TNR − 1, an error in TPR moves θ̂ by about θ ÷ D times that error. An error in TNR moves it by about (1 − θ) ÷ D times. For a pipeline that mostly passes (θ = 0.8), TPR noise counts four times as much. So for a mostly-passing pipeline, improving TPR narrows the interval most.
+
+**Known judge biases** (Zheng et al., MT-Bench):
+
+- **Position bias.** In pairwise comparisons the judge favors one slot. Run both orders and count a win only if it holds both ways.
+- **Verbosity bias.** The judge prefers longer answers. Put length-neutral wording in the rubric, and test with padded answers.
+- **Self-preference.** The judge rates its own model family higher. Use a different family where possible.
+
+**Spending more compute on judging.** Majority voting helps only if errors are independent. At single-call accuracy p = 0.75, three votes reach 84.4% and five reach 89.6%. Five samples of the same model and prompt share blind spots, though. If a judge is below 50% on some slice, voting locks the mistake in. Diverse panels (different models, criteria or roles) cancel errors better. Decomposing one vague criterion into several narrow checks also helps. Haize Labs reported 38% better human alignment for a voice agent's call-success judge this way. More votes fix noise, not a vague rubric.
+
+## Numbers to know
+
+- **Targets:** TPR and TNR each at least 80%, ideally 85–90%. At 50–60% the judge is a coin flip, so don't report it. 100% on both suggests leakage.
+- **Labels:** about 100 test labels (50 pass, 50 fail) is the usual sweet spot. Labels needed to build a judge run 100–200.
+- **Correction:** θ̂ = (p_obs + TNR − 1) ÷ (TPR + TNR − 1). Example: TPR 0.88, TNR 0.82, p_obs 0.76 gives θ̂ ≈ 0.83.
+- **Interval width at 100 labels:** about ±9 points for a good judge, wider and lopsided near 100%.
+- **Majority vote at p = 0.75:** 3 votes give 84.4%, 5 votes give 89.6%, assuming independent errors.
+- **Re-validation cadence:** label a small sample weekly, and always after any judge model or prompt change.
+- **Bootstrap:** B = 10,000 resamples is cheap.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Report raw judge pass rate | Simple | Biased by judge errors in an unknown direction | Never as the headline number |
+| Corrected rate plus bootstrap CI | Unbiased, honest uncertainty | Needs a held-out labeled test set | Any number shown to stakeholders |
+| Single strong judge call | Lowest latency and cost | Noise and the model's blind spots | Clear criteria, good TPR and TNR |
+| Majority vote or diverse panel | Cancels independent noise | 3–5× cost; correlated errors remain | Offline or async evaluation of high-stakes criteria |
+| Distilled small judge (3–8B) | Fast and cheap at scale | Training effort; must re-validate | Guardrails in the request path |
+
+## Failure modes
+
+- **Accuracy hides a blind judge.** With 84 passes and 16 fails, an always-pass judge scores 84% accuracy and TNR 0. Report both rates.
+- **Dev numbers reported as final.** You tuned against dev, so its rates are optimistic. Report test rates and run test once.
+- **Evaluator drift.** The provider updates the judge model, or you swap in a newer one, and TPR and TNR move with no app change. Pin versions and re-measure.
+- **Correction on a weak judge.** With TPR + TNR − 1 near 0, tiny changes in p_obs swing θ̂ wildly. Improve the judge before correcting.
+- **Over-trusting the dashboard.** The eval stays green while users complain, and stakeholders stop trusting evals. Show judge quality and the interval next to every score.
+- **Auto-tuning unreviewed.** An optimizer or vendor auto-align feature silently deletes a rule from the prompt. Review every diff.
+
+## Likely follow-ups
+
+**Why not use Cohen's kappa between judge and human?**
+Kappa measures agreement between peers. Once human labels are ground truth, the judge is a classifier, and TPR and TNR map to the two costs you care about. They are also exactly the inputs the bias correction needs.
+
+**The judge is lenient. Which traces do you read?**
+Lenient means low TNR, so read the false passes: human fail, judge pass. Look for the violation type the definition doesn't name, add it to the fail definition, and add a train example of it.
+
+**How do you keep the judge trustworthy after launch?**
+Pin the model version. Label 20–50 fresh production traces regularly and recompute TPR and TNR. Add new failure types to all three splits. Re-run the full validation after any judge model or prompt change.
+
+**When does more judge compute pay off?**
+Spend it when a wrong verdict is expensive and nobody is waiting, as in offline evals and async scoring of production samples. In the request path, distill a strong judge into a small, fast model instead.
+
+## Common wrong answers
+
+- **"Our judge agrees with humans 90% of the time, so the numbers are right."** Agreement can hide TNR near zero, and even a good judge's raw rate is biased. Correct it.
+- **"We use temperature 0, so the judge is deterministic and reliable."** Repeatable isn't correct, and outputs can still vary between runs. Measure error rates.
+- **"Five votes from the same judge removes its errors."** Only independent errors cancel. Shared blind spots survive voting.
+- **"More labels remove the bias."** Labels narrow the interval. Only the correction removes bias.
+
+## Takeaway
+
+A judge's pass rate is a biased measurement. Measure TPR and TNR on held-out labels, correct with (p_obs + TNR − 1) / (TPR + TNR − 1), and report the interval, not the raw number.
+
+## Further reading
+
+- [judgy: bias-corrected success rates for LLM judges](https://github.com/ai-evals-course/judgy)
+- [Zheng et al., Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685)
+- [Shankar et al., Who Validates the Validators?](https://arxiv.org/abs/2404.12272)

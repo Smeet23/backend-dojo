@@ -2,7 +2,9 @@ import type { Course, Lecture } from "@/lib/types";
 
 export const course: Course = {
   id: "system-design",
-  title: "System Design",
+  track: "system-design",
+  archived: true,
+  title: "System Design (video course)",
   summary: "How large systems are built: the core building blocks, then real designs like Redis, Google Docs, Uber and Instagram Reels.",
   author: "Mayank Joshi",
   playlistUrl: "https://www.youtube.com/playlist?list=PLtUBJBQF5VJgSzegWtlFiNTWehra8eSHU",

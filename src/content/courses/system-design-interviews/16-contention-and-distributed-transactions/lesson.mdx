@@ -1,0 +1,148 @@
+import { HldIsolationAnomalyLab } from "@/components/widgets/HldIsolationAnomalyLab";
+import { HldTwoPhaseCommitSim } from "@/components/widgets/HldTwoPhaseCommitSim";
+
+Contention is Hello Interview's first pattern for a reason: ticket sales, flash sales, seat maps, wallets and inventory all come down to "two requests want the same row at the same time". Interviewers want to hear the anomaly you are guarding against, the locking strategy that stops it, and why you would not reach for two-phase commit across services.
+
+## 5,000 fans, one seat
+
+A concert goes on sale at 10:00. Within two seconds 5,000 people click seat A-14. The booking service reads `status = 'available'`, charges the card, then writes `status = 'sold'`. Twelve people get a confirmation email for A-14. Seat data and payments live in different services. The interviewer asks: "How do you guarantee one seat, one buyer, and would you use a distributed transaction for seat plus payment?"
+
+## What it means
+
+**Contention** is many transactions competing for the same data. **Concurrency control** lets them overlap while keeping the result equivalent to some serial order, which is called **serializability**. Weaker settings let specific **anomalies** through:
+
+| Anomaly | What happens | Example |
+| --- | --- | --- |
+| Dirty read | Read another transaction's uncommitted change, which then rolls back | Approve a payment against a balance that never committed |
+| Non-repeatable read | A row changes between two reads in one transaction | A report's totals do not add up |
+| Phantom | The set of rows matching a query changes | "Any bookings Friday?" says no, then one appears |
+| Lost update | Two read-modify-writes overwrite each other | Two buyers both see 1 seat left and both write 0 |
+| Write skew | Two transactions read the same facts and write different rows, breaking an invariant | Two doctors both go off call because each saw two on call |
+
+There are two families of fixes. **Pessimistic** control locks before touching data, so others wait. **Optimistic** control does the work without locks and checks at write time that nothing changed, so losers retry.
+
+When one business action spans several databases, there is no single `BEGIN ... COMMIT`. A **distributed transaction** tries to make it all-or-nothing anyway. The classic protocol is **two-phase commit (2PC)**. Its blocking problem is why cross-service flows usually use sagas instead.
+
+## Example
+
+The seat sale, done three ways:
+
+```sql
+-- Broken: check in code, then write. Twelve buyers all read 'available'.
+SELECT status FROM seats WHERE id = 'A-14';
+UPDATE seats SET status = 'sold', buyer = 'u_7' WHERE id = 'A-14';
+
+-- Atomic conditional update: the database arbitrates in one statement.
+UPDATE seats SET status = 'held', buyer = 'u_7', hold_until = now() + interval '10 minutes'
+WHERE id = 'A-14' AND (status = 'available' OR (status = 'held' AND hold_until < now()));
+-- 1 row → you hold the seat. 0 rows → someone else does.
+
+-- Optimistic: carry a version from the read.
+UPDATE seats SET status = 'held', buyer = 'u_7', version = version + 1
+WHERE id = 'A-14' AND version = 41;
+```
+
+The fix for seat plus payment is to avoid one transaction across both services. Hold the seat locally with a 10-minute expiry, charge with an idempotency key, then confirm the seat. If payment fails or the hold expires, the seat returns to the pool. That is a short saga with a reservation, covered in [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes) and [Design Ticketmaster](/courses/system-design-interviews/design-ticketmaster).
+
+## Interview answer
+
+"First I name the anomaly. Selling one seat twice is a lost update, a check-then-act race. Inside one database, the cheapest fix is an atomic conditional update, `UPDATE ... WHERE status = 'available'`, and checking that one row changed. If the logic needs several reads, I use `SELECT ... FOR UPDATE` when contention is high, or a version column when it is low, so losers retry instead of waiting. For invariants across rows, like 'at least one doctor on call', I use serializable isolation with retries, because snapshot isolation allows write skew. Across services I wouldn't use two-phase commit. It holds locks across network round trips, needs every participant up, and blocks if the coordinator dies after prepare. I'd hold the seat with a short expiry, charge with an idempotency key, and confirm or release, which is a saga. 2PC belongs inside one distributed database like Spanner or CockroachDB, where the coordinator is replicated."
+
+## Under the hood
+
+**Isolation levels are minimums, and databases differ.**
+
+| Level | Dirty read | Non-repeatable | Phantom | Notes |
+| --- | --- | --- | --- | --- |
+| Read uncommitted | Possible | Possible | Possible | Postgres treats it as read committed |
+| Read committed | Prevented | Possible | Possible | Default in Postgres, Oracle, SQL Server |
+| Repeatable read | Prevented | Prevented | Possible per the standard | Default in MySQL InnoDB; snapshot isolation in Postgres |
+| Serializable | Prevented | Prevented | Prevented | Postgres uses SSI and aborts conflicts; retry required |
+
+**MVCC** (Postgres, InnoDB, Oracle) keeps old row versions, so readers see a snapshot and do not block writers. Read committed takes a snapshot per statement, and repeatable read takes one per transaction. Writers still conflict: under snapshot isolation, the second writer to the same row aborts ("first committer wins"), which stops lost updates. Write skew survives, because the two transactions write different rows.
+
+<HldIsolationAnomalyLab />
+
+The widget lets you pick one of four anomalies (dirty read, non-repeatable read, phantom, write skew) and one of four isolation levels, then step through two interleaved transactions. Replay write skew under repeatable read and then under serializable to see which level stops it.
+
+**Pessimistic locking.** `SELECT ... FOR UPDATE` takes an exclusive row lock until commit. `FOR UPDATE NOWAIT` fails instead of waiting. `FOR UPDATE SKIP LOCKED` lets workers claim different rows, which turns a table into a job queue. Databases implement this as **strict two-phase locking (2PL)**: a transaction acquires locks as it goes (growing phase) and releases them only at commit or abort, which guarantees serializability for the rows it locks. Range or next-key locks stop phantoms. The costs are blocking and **deadlocks**: T1 locks A then wants B while T2 locks B then wants A. The database detects the cycle and aborts one, so always lock rows in a consistent order, such as by primary key.
+
+**Optimistic locking.** Read the version, then `UPDATE ... WHERE id = ? AND version = n`. Zero rows updated means someone else won: reload and retry or show a conflict. It holds no locks across user think time, so it suits edit forms and HTTP APIs (`ETag` with `If-Match`, `412 Precondition Failed`). On a hot row it becomes a retry storm. See [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency).
+
+**Hot-row throughput.** A row lock serialises its writers, so one row sustains at most 1 ÷ lock-hold-time transactions per second. Shrink the hold time (no network calls inside the transaction), split the counter into N slot rows, or queue requests per item and process them in order.
+
+**Two-phase commit.**
+
+```text
+Phase 1  coordinator → PREPARE → each participant
+         participant: do the work, take locks, fsync a prepare record, vote YES or NO
+Phase 2  all YES → coordinator fsyncs COMMIT (the decision point) → COMMIT to all
+         any NO or timeout → ABORT to all
+         participants apply, release locks, ACK
+```
+
+A YES vote is a durable promise. The participant is now **in doubt**: it cannot commit or abort on its own. If the coordinator crashes after collecting votes and before sending the decision, participants **block** with locks held until it recovers, and every transaction touching those rows queues behind them. Other costs: two round trips plus several fsyncs, locks held across the network, availability equal to the product of every participant's availability, and every participant must speak XA or `PREPARE TRANSACTION`. Most brokers and third-party APIs do not. Three-phase commit adds a pre-commit round to avoid blocking, but it is unsafe under network partitions, so it stays mostly in textbooks. Spanner and CockroachDB make 2PC practical by replicating coordinator and participant state with Paxos or Raft, so a crashed coordinator is replaced by one that knows the decision.
+
+<HldTwoPhaseCommitSim />
+
+The widget steps through 2PC in four scenarios: everyone votes YES, inventory votes NO, the coordinator crashes after the votes, and the coordinator crashes mid-commit. Yellow participants are prepared: holding locks and unable to decide alone. Run the crash-after-votes case to see the blocking problem.
+
+## Numbers to know
+
+- **Hot-row ceiling:** 1 ÷ hold time. A 40 ms lock gives at most 25 writes/s on that row, so 5,000 buyers queued on one row need 5,000 × 0.04 = 200 seconds.
+- **2PC availability:** the product of all participants. Five participants at 99.9% each give 0.999⁵ ≈ 99.5%.
+- **2PC cost:** at least 2 round trips and several forced disk writes per transaction, with locks held throughout.
+- **Defaults:** Postgres and Oracle run read committed. MySQL InnoDB runs repeatable read. Postgres's `max_prepared_transactions` is 0 by default, so 2PC is off unless enabled.
+- **Deadlock detection:** Postgres checks for cycles after `deadlock_timeout`, 1 second by default.
+- **Seat holds:** 5–10 minute reservation windows are typical, long enough to pay and short enough to recycle abandoned seats.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Atomic conditional update | One statement, no locks held in app code | Logic must fit in SQL | Counters, status transitions, seat claims |
+| Pessimistic (`FOR UPDATE`) | No wasted work, fair queueing | Blocking, deadlocks, poor hot-row throughput | High contention, short critical sections |
+| Optimistic (version column) | No locks, works across user think time | Retry storms under contention | Low contention, edit forms, HTTP APIs |
+| Serializable isolation | Stops write skew and phantoms | Aborts by design; needs retry loops | Multi-row invariants: bookings, ledgers |
+| 2PC | True cross-database atomicity and isolation | Blocking, latency, all participants must be up and speak XA | Inside one distributed SQL database |
+| Saga with reservations | Services stay independent and available | Intermediate states visible; compensations to write | Cross-service business flows |
+
+## Failure modes
+
+- **Silent lost update.** Inventory goes negative or a seat sells twice, with no errors logged. Cause: read-modify-write in application code. Fix: atomic update, row lock or version check, plus a constraint (`CHECK (stock >= 0)`, a unique index on seat and event) as the last line of defence.
+- **Deadlock spikes.** Errors like "deadlock detected" appear under load. Cause: transactions lock the same rows in different orders. Fix: lock in primary-key order and keep transactions short.
+- **Lock held across a network call.** p99 latency and connection-pool exhaustion climb together. Cause: calling the payment API inside a transaction holding `FOR UPDATE`. Fix: hold a reservation with an expiry instead, commit, then call out.
+- **Optimistic retry storm.** CPU climbs while success rate falls on one popular item. Fix: switch hot keys to pessimistic locking or a per-item queue.
+- **In-doubt 2PC transactions.** Rows stay locked after a coordinator crash, and prepared transactions show up in `pg_prepared_xacts`. Fix: recover the coordinator or resolve manually; avoid 2PC across services.
+- **Write skew under snapshot isolation.** An invariant across rows breaks without any write conflict. Fix: serializable isolation, or lock the rows that the decision depends on.
+
+## Likely follow-ups
+
+**Pessimistic or optimistic for this seat map?**
+At on-sale time a popular seat is a hot row, so optimistic locking would make most attempts fail and retry. I'd use an atomic conditional update or a short `FOR UPDATE`. For a normal day's low traffic, optimistic is fine. For extreme events, a virtual waiting room in front limits how many buyers reach the database.
+
+**What is write skew, and which isolation level prevents it?**
+Two transactions read the same facts, each decides correctly on its own, and each writes a different row, so together they break an invariant. Snapshot isolation allows it because there is no write-write conflict. Serializable prevents it: Postgres SSI detects the read-write dependency and aborts one transaction.
+
+**Why not 2PC across the booking and payment services?**
+The payment provider cannot take part in a prepare phase. Locks would be held across a slow external call, and a coordinator crash would freeze seat rows. A reservation with expiry, an idempotent charge and a confirm-or-release step gives the same business outcome without blocking.
+
+**How does this scale 10×?**
+Partition seats by event so each event's rows sit on one shard and single-shard transactions stay local. Put a queue or waiting room in front of hot events. Keep transactions short and move side effects to after commit through an outbox.
+
+## Common wrong answers
+
+- **"Use serializable everywhere."** It aborts transactions by design and costs throughput. Name the anomaly and use the cheapest fix that stops it.
+- **"Repeatable read prevents all anomalies."** Snapshot-based repeatable read still allows write skew.
+- **"Use a distributed transaction across microservices."** 2PC blocks on coordinator failure and needs every participant to support it. Use a saga, or redraw the service boundary so the data lives together.
+- **"Check availability, then update."** That is the race itself. Make the check part of the write.
+
+## Takeaway
+
+Name the anomaly, then pick the cheapest fix: an atomic update, a lock or a version check inside one database. Use sagas with reservations, not 2PC, across services.
+
+## Further reading
+
+- [PostgreSQL documentation: Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
+- [Berenson et al., A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157)
+- [Hello Interview: Dealing with contention](https://www.hellointerview.com/learn/system-design/patterns/dealing-with-contention)

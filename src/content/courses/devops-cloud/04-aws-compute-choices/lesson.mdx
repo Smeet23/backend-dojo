@@ -1,0 +1,119 @@
+## "Where would you run this on AWS?"
+
+You have a containerized FastAPI RAG service. It streams answers from a hosted LLM over SSE, and some answers from a reasoning model take 40–90 seconds. There is also a nightly job that re-embeds changed documents, and a plan to self-host a small open model next quarter. The interviewer asks: "Which AWS compute would you put each piece on, and why?" The weak answer names one service. The strong answer splits the workload and argues from limits.
+
+## What it means
+
+AWS offers a ladder of compute, from most control to least operations work:
+
+- **EC2:** virtual machines. You choose the instance type, including GPU instances, and you patch the OS, scale and deploy.
+- **EKS:** managed Kubernetes. AWS runs the control plane; you run workloads on EC2 node groups, EKS Auto Mode or Fargate. Worth it when the company already standardizes on Kubernetes or needs GPU scheduling across many models.
+- **ECS:** AWS's own container orchestrator. Simpler than Kubernetes. Tasks run on **Fargate** (serverless, no instances to manage) or on EC2 instances you provide (needed for GPUs).
+- **ECS Express Mode** (launched November 2025): give it an image and two IAM roles, and it creates a Fargate service, an Application Load Balancer, autoscaling and a URL. No charge beyond the underlying resources.
+- **App Runner:** closed to new customers since April 30, 2026. Existing customers can keep using it, but AWS plans no new features and points to ECS Express Mode instead. Many tutorials still recommend it, so say this in the interview.
+- **Lambda:** functions billed per invocation and duration. As of late 2026 it comes in several forms: classic **Event Functions**, **Web Functions** for HTTP servers (launched October 2026), and **Lambda Managed Instances** that run on EC2 capacity you choose.
+
+The decision rests on four questions. How long does one request run? Does it need a GPU? How spiky is the traffic? How much platform work can the team absorb?
+
+## Example
+
+The RAG product from the scenario, placed piece by piece:
+
+| Workload | Shape | Choice | Why |
+| --- | --- | --- | --- |
+| Chat API (SSE streaming) | Long-lived, I/O-bound, steady traffic | ECS on Fargate behind an ALB (Express Mode to start) | Many concurrent streams per task, no time limit, no servers to patch |
+| Upload webhook and S3 event handler | Short, spiky, event-driven | Lambda Event Function | Scales to zero, pay per call, native S3 and SQS triggers |
+| Nightly re-embedding of 2M chunks | Batch, hours long | Fargate tasks pulling from SQS, or AWS Batch | Longer than Lambda allows, needs to be checkpointed |
+| Self-hosted 8B model with vLLM | GPU, minutes to load weights | EC2 GPU instances via EKS node group or ECS on EC2 | Fargate has no GPUs; needs model cache and long startup |
+
+Why not Lambda for the chat API? A worked number. At 50 requests per second with an average stream of 20 seconds:
+
+```text
+concurrency = arrival rate × duration = 50 × 20 = 1,000 concurrent executions
+```
+
+That is the whole default regional concurrency quota of 1,000, used by one endpoint. Each Event Function execution handles one request at a time, so you pay for 20 seconds of memory per request while it mostly waits on the provider. One Fargate task with an async server can hold hundreds of those streams.
+
+## Interview answer
+
+"I split by workload shape. The streaming chat API goes on ECS Fargate behind an ALB. Streams are long and I/O-bound, an async server holds hundreds per task, and there's no time limit or servers to patch. If the team wants the App Runner experience, ECS Express Mode sets up the same stack in one call, since App Runner is closed to new customers. Event-driven glue, like S3 upload notifications and queue consumers, goes on Lambda, because it scales to zero and the triggers are native. Classic Lambda is a poor fit for long streaming LLM calls. Each execution serves one request, so 50 RPS of 20-second streams needs 1,000 concurrent executions, the default regional quota. You also pay for the time spent waiting on the model, and Python needs an adapter to stream. Long batch jobs run as Fargate tasks or AWS Batch. Self-hosted models need GPUs, which Fargate doesn't offer, so they go on EC2 GPU instances via EKS or ECS on EC2. I'd pick EKS only if the company already runs Kubernetes."
+
+## Under the hood
+
+**Lambda limits that matter for LLM calls** (Lambda quotas page, checked December 2026):
+
+- **Timeout:** 30 minutes for on-demand Event Functions since November 19, 2026. It was 15 minutes from 2018 until then, so many interviewers still say 15. Work longer than that should be split into steps or moved to durable functions or containers.
+- **Memory:** 128 MB to 10,240 MB. CPU scales with memory, with about one vCPU at 1,769 MB.
+- **Payload:** 6 MB request and 6 MB buffered response for synchronous calls. A streamed response can reach 200 MB. After the first 6 MB it streams at up to 2 MBps, which is irrelevant for text tokens.
+- **Streaming support:** native on Node.js managed runtimes. Python needs the Lambda Web Adapter or a custom runtime. Invoke it through a function URL, `InvokeWithResponseStream`, or an API Gateway REST API, which has supported response streaming since November 2025.
+- **Billing on disconnect:** a streaming function keeps running and billing when the client disconnects, so cancel the upstream LLM call yourself.
+- **Concurrency:** 1,000 concurrent executions per Region by default, raisable to tens of thousands. Each environment serves one request at a time.
+- **Package:** 250 MB unzipped for zip deployments, 10 GB for container images. Cold starts grow with package size and heavy imports such as torch.
+
+**Lambda Web Functions** run a normal HTTP server (Node.js or Python) with many concurrent requests per environment and billing for active CPU rather than wall time. That fixes the "paying to wait" problem for I/O-bound APIs. They are new (October 2026), capped at 2 vCPU and 2 GB per environment, and have a request timeout of up to 900 seconds. Treat them as an option to evaluate, not the default answer.
+
+**GPUs.** Fargate does not support GPUs: the `gpu` task parameter is invalid there. GPU work goes on EC2 instances (G-series such as `g5` and `g6` for single-GPU inference, P-series for large models) used directly, through ECS on EC2, or through EKS node groups. Since November 2026, Lambda Managed Instances can also run Event Functions on G-series GPU instances. Self-hosting details are in [Self-hosting LLMs on GPUs](/courses/devops-cloud/self-hosting-llms-on-gpus), and whether to self-host at all is in [Managed APIs vs self-hosting](/courses/shipping-llm-apps/managed-apis-vs-self-hosting).
+
+**Fargate sizes.** A task can range from 0.25 vCPU with 512 MiB up to 16 vCPU with 120 GB, and up to 32 vCPU with 244 GB on Linux. Image pull time counts toward start-up, so large images start slowly. ECS supports Seekable OCI (SOCI) lazy loading on Fargate, which helps images above about 250 MB compressed.
+
+**The load balancer in front.** An ALB closes connections that stay silent longer than its idle timeout, 60 seconds by default (configurable up to 4,000 seconds). Token streams usually keep the connection busy, but a reasoning model can sit silent for a minute before the first token. Raise the idle timeout or send SSE comment heartbeats. See [Streaming LLM responses](/courses/shipping-llm-apps/streaming-llm-responses).
+
+## Numbers to know
+
+- **Lambda Event Function timeout:** 30 minutes (since 2026-11-19; was 15).
+- **Lambda memory:** up to 10,240 MB. **Default concurrency:** 1,000 per Region.
+- **Lambda payloads:** 6 MB buffered, 200 MB streamed.
+- **Concurrency estimate:** RPS × average duration. 50 RPS × 20 s = 1,000.
+- **Fargate:** up to 16 vCPU / 120 GB commonly, 32 vCPU / 244 GB at the top. No GPUs.
+- **ALB idle timeout:** 60 s default, up to 4,000 s.
+- **App Runner:** closed to new customers since 2026-04-30. Successor: ECS Express Mode (2025-11).
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| EC2 | Full control, any instance type including GPUs, cheapest at steady load with Savings Plans | You patch, scale and deploy | Self-hosted models, special hardware |
+| ECS on Fargate | No servers, per-task billing, good with long connections | No GPUs, slower start than Lambda, pay for idle tasks | Streaming LLM APIs, workers, most services |
+| ECS Express Mode | One call creates service, ALB and autoscaling | Less control until you edit the underlying resources | Small teams starting out, App Runner migrations |
+| EKS | Portable, GPU scheduling, rich ecosystem (KServe, KEDA, Argo) | Cluster upgrades, a per-cluster fee, needs Kubernetes skills | Company already on Kubernetes, many models or GPU pools |
+| Lambda Event Functions | Scale to zero, native event triggers, no idle cost | One request per environment, cold starts, 30-minute cap | Event glue, short spiky tasks, queue consumers |
+| Lambda Web Functions | HTTP server model, multi-concurrency, active-CPU billing | New, 2 vCPU and 2 GB caps, limited track record | Spiky low-to-medium traffic web APIs, to evaluate |
+
+## Failure modes
+
+- **Throttled Lambda at peak.** 429 `TooManyRequestsException` once long-running invocations fill the concurrency quota, which also starves other functions in the account. Fix: reserved concurrency per function, a quota increase, or move streaming traffic to containers.
+- **Streams cut at exactly 60 seconds.** The ALB idle timeout closes a silent connection during a long model "think". Fix: heartbeats, or a higher idle timeout on the ALB and any proxy in front.
+- **Timeouts at 29 seconds.** A buffered API Gateway REST integration in front of a slow LLM call hits the default 29-second integration timeout. Fix: stream the response, raise the timeout where allowed, or return 202 and process asynchronously. See [Long-running LLM jobs](/courses/shipping-llm-apps/long-running-llm-jobs).
+- **Fargate task never becomes healthy.** A large image plus slow app start exceeds the load balancer's health check grace period, so ECS replaces the task in a loop. Fix: shrink the image, use SOCI, lengthen the grace period.
+- **Paying for GPUs at idle.** A GPU instance runs 24/7 for traffic that comes in bursts. Fix: managed API instead, scheduled scaling, or batch the work.
+
+## Likely follow-ups
+
+**Lambda just went to 30 minutes. Doesn't that fix it for LLM calls?**
+It removes the timeout objection for most single calls, but not the cost and concurrency shape. Each Event Function execution still holds one request, so long I/O-bound streams burn concurrency and billed duration while waiting. For a steady streaming API, containers with an async server stay cheaper and simpler.
+
+**Why ECS instead of EKS?**
+ECS has no control plane to upgrade, fewer moving parts, and deep integration with ALB, IAM and CloudWatch. EKS wins when the organization already runs Kubernetes, needs portability, or wants GPU tooling such as KServe and KEDA. For a small team shipping one LLM API, ECS is less operational load.
+
+**When would you still use Lambda in an LLM system?**
+For event-driven pieces: S3 upload notifications that enqueue ingestion, SQS consumers that chunk and embed a document within the time limit, webhooks, and scheduled jobs. These are short, spiky and benefit from scaling to zero.
+
+**What happened to App Runner?**
+AWS closed it to new customers on April 30, 2026. Existing services keep running and AWS maintains security and availability, but no new features are planned. The recommended path is ECS Express Mode, which builds a Fargate service with an ALB and autoscaling from one call.
+
+## Common wrong answers
+
+- **"Lambda can't run more than 15 minutes."** True until November 2026. Event Functions now allow 30 minutes. Citing the old limit as the main reason dates your answer. Lead with concurrency, cost and streaming support instead.
+- **"Run the vLLM server on Fargate."** Fargate has no GPUs. Use EC2 GPU instances through ECS on EC2 or EKS.
+- **"Use App Runner, it's the simplest."** New accounts can't use it anymore. Name ECS Express Mode.
+- **"EKS by default, because it's what serious companies use."** Kubernetes is a cost in upgrades and skills. Pick it for a reason, such as an existing platform or GPU scheduling across many models.
+
+## Takeaway
+
+Place each workload by duration, GPU need and traffic shape: Fargate for streaming APIs, Lambda for short event glue, EC2-backed ECS or EKS for GPUs. Check the limits, because Lambda's timeout and App Runner's status both changed in 2026.
+
+## Further reading
+
+- [AWS docs: Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)
+- [AWS docs: App Runner availability change](https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html)
+- [AWS docs: Response streaming for Lambda functions](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html)

@@ -1,0 +1,154 @@
+import { HldBackoffTimeline } from "@/components/widgets/HldBackoffTimeline";
+
+Every design has a box that calls another box, and every interviewer eventually asks "what happens when that call is slow?". This lesson gives you the toolkit and the order to apply it: timeouts, retries with backoff and jitter, retry budgets, circuit breakers, bulkheads, load shedding and graceful degradation.
+
+## The recommendations outage that took down checkout
+
+The recommendations service starts answering in 30 seconds instead of 50 ms. The product page service calls it with the default 30-second timeout from a shared pool of 200 threads. Within seconds every thread is waiting on recommendations, and pricing and checkout calls cannot get a thread. Clients retry, traffic triples, and the outage outlasts the original slowdown by half an hour.
+
+## What it means
+
+Resilience patterns stop one failing dependency from spreading:
+
+- **Timeout:** bound how long one call may take.
+- **Retry with exponential backoff and jitter:** try a transient failure again, waiting longer each time, with randomness so clients do not retry in sync.
+- **Retry budget:** cap retries as a fraction of normal traffic, so retries cannot multiply load during an outage.
+- **Circuit breaker:** after failures cross a threshold, stop calling the dependency for a while and fail fast.
+- **Bulkhead:** give each dependency its own bounded pool of threads, connections or permits, so one cannot use up all of them.
+- **Load shedding:** when the service itself is at capacity, reject extra work quickly instead of queueing it.
+- **Graceful degradation:** serve a cheaper or partial answer, such as cached or default data, instead of an error.
+
+## Example
+
+The product page, rebuilt with these patterns:
+
+```text
+product page
+  ├── pricing          timeout 300 ms, bulkhead 24, breaker, retry ×1    critical
+  ├── inventory        timeout 300 ms, bulkhead 24, breaker, retry ×1    critical
+  └── recommendations  timeout 150 ms, bulkhead 8,  breaker, no retry    optional
+                       fallback: cached "popular items"
+```
+
+Replay the outage. Recommendations hangs. Each call now gives up after 150 ms, and at most 8 are in flight, so 192 threads stay free for pricing and inventory. After enough failures in its window, the breaker opens. Recommendation calls then fail in microseconds and the page renders with popular items. Thirty seconds later, the breaker lets a few trial calls through. When they succeed, it closes again. Checkout never notices.
+
+<HldBackoffTimeline />
+
+The widget fails 30 clients at the same moment and plots when their retries land, with a 200 ms base and a 3,200 ms cap. Switch between fixed delay, plain exponential backoff, full jitter and equal jitter, and change the maximum retries. Plain exponential backoff still sends synchronized waves; full jitter flattens them.
+
+## Interview answer
+
+"Every remote call gets a timeout set from the dependency's p99 latency, within the caller's overall deadline. I retry only transient errors (connection resets, 502, 503, 504, and 429 after Retry-After), with exponential backoff and full jitter, two or three attempts at most, and only for idempotent operations. I retry at one layer, not every layer, and I cap retries with a budget of about 10 to 20% of traffic. Each dependency sits behind its own bulkhead, sized with Little's Law, so a slow one can only hold its own permits. A circuit breaker per dependency trips on failure rate or slow-call rate over a sliding window and fails fast to a fallback. Optional features degrade to cached or default data. At the front door the service sheds low-priority work with a fast 503 and Retry-After before it starts queueing."
+
+## Under the hood
+
+**Timeouts.** A missing timeout is an unbounded resource leak. Pick it from the downstream's latency distribution: if 0.1% false timeouts are acceptable, use about its p99.9. The total of all attempts must fit the caller's deadline. Pass the remaining budget down the chain (gRPC deadlines do this natively) so downstream services skip work nobody is waiting for. Application-level error handling is covered in [Error handling](/courses/backend/error-handling).
+
+**Which errors to retry.**
+
+| Retry | Do not retry |
+|---|---|
+| Connection reset or refused, DNS timeout | 400, 401, 403, 404, 422 |
+| 502, 503, 504 | 500 more than once (often a bug) |
+| 429 after `Retry-After` | Business errors, such as card declined |
+| Deadlock or serialization failure (retry the whole transaction) | Non-idempotent calls without an idempotency key |
+
+A timeout is ambiguous: the work may have happened. Retry it only if the operation is idempotent (see [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency)).
+
+**Backoff with jitter.**
+
+```text
+exponential:  delay(n) = min(cap, base × 2^n)
+full jitter:  delay(n) = random(0, min(cap, base × 2^n))
+equal jitter: d = min(cap, base × 2^n); delay = d/2 + random(0, d/2)
+```
+
+Backoff controls how often each client retries. Jitter stops clients that failed together from retrying together. Honor `Retry-After` as a minimum when the server sends it.
+
+**Retry amplification.** If each of 4 layers makes up to 3 attempts, one user action can become 3 × 3 × 3 × 3 = 81 calls at the bottom. Retry at one layer, usually the one nearest the failure. Have a service that gave up return an error that tells callers not to retry. Check libraries, SDKs, load balancers and meshes, which often retry by default.
+
+**Retry budgets.** Instead of "3 retries per request", allow retries up to a ratio of first attempts. The Google SRE book describes a per-client budget of 10% retries alongside a per-request cap of 3 attempts. Envoy's cluster retry budget defaults to 20% of active requests with a floor of 3 concurrent retries. Healthy systems retry the few failures. A dead dependency drains the budget at once, so offered load stays near 1.1–1.2× instead of 3×.
+
+**Circuit breaker state machine.**
+
+```text
+CLOSED     ── failure or slow-call rate ≥ threshold ──▶ OPEN
+OPEN       ── wait duration elapsed ─────────────────▶ HALF-OPEN
+HALF-OPEN  ── trial calls succeed ────────────────────▶ CLOSED
+HALF-OPEN  ── trial calls fail ───────────────────────▶ OPEN
+```
+
+Trip on a rate over a sliding window, with a minimum number of calls, not on consecutive failures. Count timeouts, 5xx and slow calls; ignore 4xx and business errors, or a burst of 404s opens the breaker. Use one breaker per dependency, or per host when instances fail independently. Meshes call per-host ejection **outlier detection**.
+
+**Bulkheads.** A slow dependency is worse than a dead one, because it holds resources hostage. A thread-pool bulkhead gives each dependency its own pool and lets the caller walk away from a hung call. A semaphore bulkhead counts in-flight calls; it is cheap and async-friendly but needs a timeout on every call, or permits leak. Size with Little's Law: in-flight = rate × latency.
+
+**Stacking order** (outermost first):
+
+```text
+fallback → retry → circuit breaker → bulkhead → timeout → remote call
+```
+
+Each retry attempt passes through the breaker and bulkhead again. An open breaker's rejection must be non-retryable, or retries keep hitting a closed door.
+
+**Load shedding and degradation.** Use a concurrency limit, not only a rate limit, because in-flight work is what runs out. Keep queues short with a maximum wait, and drop requests whose deadline has passed. Shed by priority: background first, then optional features, checkout and login last. Shed at the edge where it is cheapest. Degrade before you drop: stale cache, fewer results, no personalization. For LLM features the ladder is turn off the reranker, cut top-K, switch to a smaller model, then queue as batch. Quota-style limiting is covered in [Rate limiting](/courses/system-design-interviews/rate-limiting), and provider 429s in [Provider rate limits and retries](/courses/shipping-llm-apps/provider-rate-limits-and-retries).
+
+## Numbers to know
+
+- **Attempts:** 2–4 total for user-facing calls; minutes to hours with long backoff for queue consumers, then a dead-letter queue.
+- **Amplification:** attempts per layer raised to the number of layers. 3 attempts at 4 layers = 81.
+- **Retry budgets:** about 10% per client (Google SRE book); Envoy defaults to 20% of active requests, minimum 3 concurrent retries.
+- **Resilience4j breaker defaults:** 50% failure-rate threshold, 100-call window, 100 minimum calls, 60 s open wait, 10 half-open trial calls, slow call at 60 s. Tune the slow-call threshold down for real services.
+- **Bulkhead sizing:** 400 calls/s × 40 ms p99 = 16 in flight; add 25–50% headroom, so about 20–24.
+- **Serial availability:** 10 required services at 99.9% each gives 0.999^10 ≈ 99.0%, ten times the downtime.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Retry with backoff + jitter | Hides brief blips cheaply | Adds latency and load; unsafe without idempotency | Transient errors on idempotent calls |
+| Retry budget | Bounds load during outages | Some recoverable requests fail | Any service with many callers |
+| Circuit breaker | Fails fast, lets the dependency recover | Tuning; can open on noise | Dependencies with sustained outages |
+| Thread-pool bulkhead | Strong isolation, caller can walk away | Threads and hand-off overhead | Blocking clients, flaky third-party APIs |
+| Semaphore bulkhead | Nearly free, async-friendly | Needs a timeout to drain | Async runtimes, Go, Node |
+| Load shedding | Keeps goodput under overload | Some users see 503 | Spiky traffic, before autoscaling catches up |
+| Graceful degradation | Users still get value | Stale or partial data; more code paths | Optional features with a cheap fallback |
+
+## Failure modes
+
+- **Retry storm.** Symptom: traffic to the dependency jumps to 3× during an incident and the outage outlasts its cause. Fix: retry budgets, jitter, retry at one layer, honor `Retry-After`.
+- **Metastable failure.** Symptom: the trigger is gone but the system stays saturated by queues and retries. Fix: shed load and drain queues, then restore traffic gradually.
+- **Thread exhaustion from one slow dependency.** Symptom: healthy endpoints time out; thread dumps show threads blocked on one client. Fix: timeouts plus per-dependency bulkheads.
+- **Breaker never trips or flaps.** Cause: counting 404s as failures, a too-small minimum, or a too-short open wait. Fix: record only health-related errors and tune the window from real traffic.
+- **Fallback fails too.** Cause: the fallback calls another remote service. Fix: make fallbacks local, cached or static.
+- **Hidden retries.** Symptom: one request shows 9 attempts in traces. Cause: SDK, mesh and app each retrying. Fix: disable all but one layer.
+
+## Likely follow-ups
+
+**Why add jitter if you already back off exponentially?**
+Clients that failed at the same instant still retry at the same instants: 100 ms, 300 ms, 700 ms. Each wave is the whole fleet at once. Jitter spreads them across the interval, so the recovering dependency sees a smooth trickle.
+
+**Retry or circuit breaker?**
+Both, for different failures. Retries absorb brief blips. A breaker assumes the failure is sustained and stops calling. Put the retry outside the breaker, and do not retry when the breaker rejects.
+
+**How do you size a bulkhead?**
+Little's Law with p99 latency and peak rate, plus headroom. Then check the downstream's total capacity: if a database allows 50 connections and you run 10 instances, each instance gets about 5. Watch rejections in normal traffic to see if a pool is too small.
+
+**What do you degrade first in an LLM feature under load?**
+The reranker, then retrieval top-K, then route to a smaller model, then queue non-interactive work as batch. Never fail silently: tell the user the answer may be less complete.
+
+## Common wrong answers
+
+- **"Retry everything three times."** Retrying 400s wastes load, and retrying non-idempotent POSTs double-charges. Classify errors and require idempotency.
+- **"Add retries at every layer for safety."** Retries multiply. Pick one layer and add a budget.
+- **"A bigger thread pool fixes it."** A hung dependency fills any pool. Bound waiting with timeouts and per-dependency bulkheads.
+- **"Queue requests so none are dropped."** Unbounded queues turn overload into unbounded latency and wasted work. Shed early with a fast 503.
+
+## Takeaway
+
+Bound every call with a timeout, retry only transient failures on idempotent operations with jittered backoff and a budget, isolate dependencies with bulkheads and breakers, and shed or degrade before you queue.
+
+## Further reading
+
+- [AWS Builders' Library, Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
+- [Google SRE book, Handling Overload](https://sre.google/sre-book/handling-overload/)
+- [Resilience4j, CircuitBreaker](https://resilience4j.readme.io/docs/circuitbreaker)

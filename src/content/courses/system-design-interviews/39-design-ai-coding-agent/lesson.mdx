@@ -1,0 +1,237 @@
+## The prompt
+
+"Design an AI coding agent, like Claude Code or Codex. A developer describes a task, and the agent reads the repo, edits code, runs tests and either works alongside them in the terminal or runs in the background and opens a pull request."
+
+Exponent lists this problem as "Design Claude Code". It combines an agent loop, untrusted code execution and long-running jobs. The interviewer tests whether you can:
+
+- get the right parts of a large repo into a limited context window,
+- run model-chosen shell commands safely,
+- keep multi-hour background tasks alive through failures,
+- and measure whether the agent's changes are actually correct.
+
+How a single coding agent works on one machine is covered in [how coding agents work](/courses/agents-mcp/how-coding-agents-work). This lesson designs the service around it at scale. Use the [GenAI design framework](/courses/system-design-interviews/genai-design-framework).
+
+## Requirements
+
+**Functional**
+
+1. **Interactive mode:** a CLI runs the agent loop on the developer's machine; tools execute locally and model calls go through our backend.
+2. **Background mode:** a developer or an issue label starts a task; the agent works in a cloud sandbox and opens a pull request.
+3. Users watch progress live, steer with messages, approve a plan and cancel.
+4. Admins set permissions: allowed commands, network domains, which repos the agent may push to.
+
+**Non-functional**
+
+- **Scale:** 100,000 daily active developers, 5 tasks each, so 500,000 tasks a day; 20% (100,000) run in the background.
+- **Task size:** about 20 model turns and 20 minutes for a typical background task; some run for hours.
+- **Latency:** interactive turns start streaming within 2 s; background tasks provision a sandbox in seconds.
+- **Safety:** model-chosen commands never touch production or other tenants; no secrets leave the sandbox; nothing merges without human review.
+- **Durability:** a lost sandbox or worker must not lose more than one step of work.
+- **Quality:** measured by tests passing and PRs merged, not by how the diff reads.
+
+## Estimates
+
+```text
+Tokens per task (each turn re-sends the growing history)
+  turn t input = 15,000 fixed prefix + 3,000 × (t − 1)
+  20 turns: 300,000 + 3,000 × 190 = 870,000 input tokens
+  output: 20 × 500 = 10,000 tokens
+
+Cost per task (illustrative $3/M input, $15/M output, cache reads 0.1×)
+  no caching: 870k × $3/M + 10k × $15/M = $2.61 + $0.15 ≈ $2.76
+  with caching, only new tokens are uncached:
+    uncached = 15,000 + 19 × 3,000 = 72,000 × $3/M     = $0.216
+    cached   = 870,000 − 72,000 = 798,000 × $0.30/M    = $0.239
+    output                                             = $0.150
+    ≈ $0.61 per task (ignoring the cache-write premium)
+  500,000 tasks/day × $0.61 ≈ $305,000/day
+
+Provider rate limit
+  500,000 × 20 = 10M model calls/day ≈ 116 calls/s average
+  peak (working hours, ≈ 3×) ≈ 350 calls/s ≈ 21,000 calls/min
+  avg input per call = 870k ÷ 20 ≈ 43,500 tokens
+  total input ≈ 21,000 × 43,500 ≈ 900M tokens/min
+  uncached only ≈ 21,000 × 3,600 ≈ 76M tokens/min
+  → needs provisioned throughput, multiple regions and a high cache-hit rate
+
+Sandboxes (background mode)
+  100,000 tasks/day × 1,200 s ÷ 86,400 ≈ 1,400 concurrent on average
+  peak ≈ 3× ≈ 4,200 concurrent sandboxes
+  at 2 vCPU and 4 GB each ≈ 8,400 vCPU and 17 TB RAM at peak
+```
+
+The re-sent history is the dominant cost, which is why prompt caching and compaction are design requirements, not optimisations. Caching also matters for quota: on some providers cache reads don't count toward input-token limits (check yours). See [cutting LLM cost](/courses/shipping-llm-apps/cutting-llm-cost).
+
+## Core entities and API
+
+- **Task:** id, user, repo, base branch, instruction, mode, status (`queued`, `provisioning`, `planning`, `awaiting_approval`, `running`, `pr_open`, `failed`, `cancelled`), budgets.
+- **Step:** task id, sequence number, model call or tool call, arguments, result summary, tokens, duration.
+- **Checkpoint:** task id, step number, git commit SHA in the sandbox, compacted conversation state.
+- **Sandbox:** id, task id, image, resource limits, network policy, node.
+- **Installation:** repo, scoped Git credentials (via a GitHub App), org policy.
+
+```http
+POST /v1/tasks
+{"repo": "acme/payments", "base": "main", "mode": "background",
+ "instruction": "Fix the flaky test in tests/test_refunds.py and explain the cause"}
+→ 202 {"task_id": "t_301", "status": "queued"}
+
+GET /v1/tasks/t_301/events
+Accept: text/event-stream
+Last-Event-ID: 57
+→ event: tool_call     data: {"seq": 58, "tool": "bash", "cmd": "pytest tests/test_refunds.py -x"}
+→ event: tool_result   data: {"seq": 59, "exit": 1, "summary": "1 failed: test_partial_refund"}
+→ event: diff          data: {"seq": 60, "files": ["src/refunds.py"], "added": 4, "removed": 1}
+
+POST /v1/tasks/t_301/messages   {"content": "Don't change the public API"}
+POST /v1/tasks/t_301/approve    {"plan_version": 2}
+POST /v1/tasks/t_301/cancel
+```
+
+In interactive mode, the CLI owns the loop and calls `POST /v1/agent/turns` for each model call. The backend adds auth, quotas, routing, caching and tracing.
+
+## High-level design
+
+```text
+ CLI (interactive) ──► model gateway (auth, quotas, routing, caching, tracing) ──► LLM providers
+                                 ▲
+ web / issue label ──► task API ─┤
+                         │       │
+                         ▼       │
+                   task queue ──► orchestrator workers (durable workflow per task)
+                                       │   ▲ checkpoints, steps
+                                       │   └── task store (Postgres) + event log
+                                       ▼
+                     sandbox manager ──► microVM pool on sandbox nodes
+                                         (repo clone, tools, test runner,
+                                          egress proxy with domain allowlist)
+                                       │
+                                       ▼
+                     Git service (scoped token: push to agent branch, open PR)
+     traces, diffs, test results ─► eval store ─► offline suites and dashboards
+```
+
+1. A task arrives from the web UI, an API call or an issue label, and is queued.
+2. An orchestrator worker picks it up as a durable workflow and asks the sandbox manager for a microVM with the repo's image.
+3. The sandbox clones the repo at the base commit with a read token and loads the instruction file (`AGENTS.md` or similar).
+4. The worker runs the agent loop. Model calls go through the gateway. Tool calls (read, grep, edit, bash) run inside the sandbox.
+5. After each step, the worker records it; at intervals it commits work in the sandbox and saves a checkpoint.
+6. Events stream to the UI. Optionally the agent stops after planning and waits for approval.
+7. When tests pass, the Git service pushes to an agent branch with a scoped token and opens a PR. A human reviews and merges.
+8. The sandbox is destroyed. Traces and outcomes go to the eval store.
+
+## Deep dives
+
+### Repo context
+
+A 50,000-file monorepo does not fit in any context window. Three ways to find the relevant code:
+
+| Approach | Wins | Costs |
+| --- | --- | --- |
+| Agentic search (grep, glob, read in the loop) | Always current, no index to maintain, exact matches | More turns and tokens on large repos |
+| Embedding index of code chunks | Finds code by meaning in one call | Index goes stale on every commit; chunking code is lossy |
+| Repo map (symbols and signatures via a parser) | Cheap overview of structure | Shows signatures only; needs a parser per language |
+
+**Choice:** agentic search as the default, with a compact repo map in the prompt for orientation. Claude Code, for example, searches with grep and glob tools instead of a pre-built embedding index. Add an embedding index only for very large repos where the evals show search turns dominate.
+
+Context management keeps long tasks within the window: the instruction file holds durable rules, tool outputs are truncated (show the failing test, not 10,000 lines of logs), older turns are compacted into a summary, and subagents explore and return only conclusions. See [context engineering](/courses/agents-mcp/context-engineering).
+
+### Sandboxed execution and permissions
+
+The agent runs shell commands chosen by a model that reads untrusted content: issues, READMEs, dependency code. Treat every command as potentially hostile.
+
+- **Isolation:** one microVM per task (Firecracker or similar), or gVisor containers. Plain containers share the host kernel, which is a weak boundary for multi-tenant untrusted code. Destroy the VM after the task.
+- **Network:** egress denied by default; an egress proxy allows package registries and the Git host. This breaks the exfiltration leg of the [lethal trifecta](/courses/agents-mcp/prompt-injection-and-lethal-trifecta).
+- **Credentials:** no production secrets in the sandbox. The Git token is short-lived and scoped to read the repo and push to `agent/*` branches only. Branch protection means only humans merge.
+- **Permissions in interactive mode:** read-only tools run freely; edits and shell commands follow the user's permission mode, with an OS sandbox (Seatbelt on macOS, bubblewrap on Linux) confining writes and network.
+- **Resource limits:** CPU, memory, disk and wall-clock caps per sandbox, so a fork bomb or infinite loop only kills its own task.
+
+### Long-running tasks
+
+A background task can run for hours, and sandbox nodes, workers and provider calls all fail in that time. Model it as a durable workflow, not a request. See [durable execution](/courses/agents-mcp/durable-execution) and [long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows).
+
+- **State machine:** `queued → provisioning → planning → (awaiting_approval) → running → pr_open`, with `failed` and `cancelled` from any state.
+- **Checkpoints:** every few steps, commit the working tree in the sandbox and push it to a hidden ref, and save the compacted conversation. If the sandbox dies, a new one checks out the ref and the loop resumes from the last step.
+- **Budgets:** max turns, tokens, cost and wall-clock per task. On a limit, stop, push what exists and report, instead of looping.
+- **Model call failures:** retries with backoff and a fallback model through the gateway; a 429 pauses the workflow rather than failing it.
+- **Scheduling:** per-org concurrency limits, so one company's 2,000-issue backlog can't take every sandbox.
+
+### Evaluation plan and guardrails
+
+**Offline evaluation.** Public benchmarks such as SWE-bench Verified (500 human-validated GitHub issues, scored by running tests) are useful for model comparison, but they cover Python only and may be inflated by training-data overlap. Build an internal suite as well:
+
+- Take 200–500 past merged PRs from your own repos. Reset to the parent commit, give the agent the linked issue, and grade with the PR's tests held out (hidden tests).
+- Run in the same sandbox image as production, 3 trials per task. Report resolved rate, pass^k, cost and turns per resolved task, and how often the agent edits tests to make them pass.
+- Gate every change to the system prompt, tools, model or compaction policy on this suite. See [evaluating agents](/courses/agents-mcp/evaluating-agents).
+
+**Online evaluation.** PR merge rate, review comments and revisions per PR, CI pass rate on agent PRs, revert rate within 7 days, time to PR and cost per merged PR. Merged-and-not-reverted is the closest online signal to "correct".
+
+**Guardrails.**
+
+- **Prompt injection from repo content:** sandbox with egress allowlist, no secrets and human review before merge. Detection classifiers are an extra layer only.
+- **Secrets in diffs:** run a secret scanner on every diff before push.
+- **Hallucinated packages:** check new dependencies against the registry and an org allowlist, because attackers register names models tend to invent.
+- **Test tampering:** flag diffs that delete or weaken tests, and require a human to approve them.
+- **Destructive commands:** a denylist (force-push, recursive deletes outside the workspace) on top of the sandbox.
+
+## Interview answer
+
+"A typical task is about 20 turns, and because each turn re-sends the history, it's about 870,000 input tokens: $2.76 uncached, about 60 cents with prompt caching. So caching and compaction are requirements. At 500,000 tasks a day the peak is about 21,000 model calls a minute, which needs provisioned throughput. Interactive mode runs the loop in the CLI with an OS sandbox and permission modes. Background tasks run as durable workflows: one microVM per task with egress denied except registries and Git, no secrets, and a short-lived token that can only push to an agent branch. The worker checkpoints commits and compacted state, so a lost sandbox resumes from the last step, under turn, cost and time budgets. Repo context comes from agentic search plus a repo map and an instruction file. Quality is gated on an internal suite of past PRs with hidden tests and pass^k, and online I watch merge rate and 7-day reverts. A human always merges."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Local CLI loop | Uses the developer's environment; no sandbox fleet | Safety depends on local sandbox and permissions | Interactive pairing |
+| Cloud background tasks | Parallel work, runs without a laptop | Sandbox fleet, environment setup per repo | Well-scoped issues, backlogs |
+| microVM per task | Strong isolation, clean state | Image build and boot overhead | Multi-tenant untrusted code |
+| Shared containers | Cheap, fast start | Shared kernel; weaker isolation | Single-tenant internal use |
+| Agentic search | Always fresh, exact | More turns on huge repos | Default |
+| Embedding index | One-shot semantic lookup | Staleness, index cost | Huge repos where evals show it helps |
+| Plan approval before edits | Catches wrong direction early | Human wait time | Large or risky tasks |
+
+## Failure modes
+
+- **Restart from scratch.** Spot sandbox nodes are reclaimed and long tasks restart from step 0, doubling cost. Fix: checkpoints to a hidden Git ref plus saved state, and resume on a new sandbox.
+- **Context overflow mid-task.** A test log of 200,000 tokens blows the window. Fix: truncate tool output with head and tail plus a pointer to the full file, and compact earlier turns.
+- **Agent "fixes" tests.** CI goes green because assertions were deleted. Fix: flag test changes, hidden-test evals and reviewer prompts.
+- **Exfiltration attempt.** An issue tells the agent to post environment variables to a URL. The egress proxy blocks it and logs it. Fix: keep egress denied by default and alert on blocked domains.
+- **Environment setup failures.** The agent burns 15 turns failing to install dependencies. Fix: prebuilt per-repo images and a setup script in the instruction file; track setup failures separately.
+- **Noisy neighbour.** One org queues thousands of tasks and others wait. Fix: per-org concurrency caps and fair scheduling.
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+Orchestrators and the task store scale horizontally; shard tasks by org. Sandboxes grow to about 40,000 at peak, so you need a warm pool, fast image caching and several regions. Model throughput grows to about 9 billion input tokens a minute before caching, so cache-hit rate, smaller models for subagents and search, and capacity across providers decide whether it is affordable.
+
+**How do you stop an injected issue from leaking secrets?**
+Break the trifecta: the sandbox holds no secrets, egress is allowlisted and nothing merges without review. Even if the model follows the injected instruction, it has nothing valuable to read and nowhere to send it.
+
+**How do you pick which model to use?**
+Route by step. The main loop uses the strongest coding model; subagents for search and summarisation, and compaction, use cheaper ones. Each routing change runs the internal suite, because cheap models can raise turns per task and cost more overall.
+
+**Interactive or background: which do you build first?**
+Interactive, because it reuses the developer's environment and keeps a human in every turn, so the risk is lower. Background mode needs the sandbox fleet, environment setup and durable workflows, and pays off once the eval suite shows tasks finish without help.
+
+## What changes by level
+
+- **Mid-level:** describes the agent loop with file and shell tools, runs it in a container and opens a PR.
+- **Senior:** does the re-sent-context token math, chooses microVMs and egress allowlists, scopes credentials, checkpoints long tasks, and evaluates on hidden tests with pass^k.
+- **Staff:** plans capacity for tokens and sandboxes together, designs multi-tenant fairness and environment images, defines online quality signals like 7-day reverts, and sets the rollout policy for agent changes.
+
+## Common wrong answers
+
+- **"Run commands in a Docker container, that's a sandbox."** A shared kernel is a weak boundary for untrusted, multi-tenant code, and the network is still open. Use microVMs or gVisor and deny egress.
+- **"Embed the whole repo and retrieve chunks."** The index goes stale on every commit, and code needs exact search. Start with agentic search.
+- **"Give the agent the developer's GitHub token."** That lets an injected prompt push anywhere. Use a short-lived, branch-scoped token and human merges.
+- **"Measure quality by asking an LLM to review the diff."** Diffs can read well and be wrong. Grade on hidden tests and merged-not-reverted PRs.
+
+## Takeaway
+
+A coding agent service is an agent loop plus a sandbox fleet plus a durable workflow engine. Budget the re-sent context, isolate every command, checkpoint long tasks, and grade on tests and merges, with a human always merging.
+
+## Further reading
+
+- [SWE-bench Verified](https://openai.com/index/introducing-swe-bench-verified/)
+- [Firecracker microVMs](https://firecracker-microvm.github.io/)
+- [Claude Code docs: Sandboxing](https://code.claude.com/docs/en/sandboxing)

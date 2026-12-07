@@ -1,0 +1,163 @@
+import { EvEvaluatorSorter } from "@/components/widgets/EvEvaluatorSorter";
+
+## Five failure modes, no time to read every trace
+
+Error analysis on a recipe chatbot found five failure modes. The worst is that a user says "vegan" and the recipe quietly includes honey, or says "gluten-free" and gets regular soy sauce. You can't hand-label 500 traces after every prompt edit. The interviewer asks: "How would you automate this check, and how would you know the automation is right?"
+
+## What it means
+
+An **automated evaluator** takes one trace and says whether one specific, already-observed failure mode is present. Run it over a batch and you get that failure's **prevalence**. There are two kinds:
+
+- **Code-based evaluator.** A deterministic function such as a parser, regex, schema check, allowlist or executed test. It is fast, free, exact and never drifts. Use it whenever the criterion is objective.
+- **LLM-as-judge.** A separate model call with a narrow rubric that reads the trace and returns pass or fail. Use it only when the criterion needs reading meaning: is the claim supported, does the recipe break the diet, did the reply move a vague request forward.
+
+Before building either, sort the failure by gulf. A **specification failure** means the prompt never asked for the behavior. Fix the prompt instead, because an eval would measure how well the model reads your mind. A **generalization failure** means the instruction was clear and the model still fails on some inputs. That kind gets an evaluator.
+
+## Example
+
+**A code check that looks like it needs judgment.** A leasing agent sometimes calls a `reschedule_tour` tool that doesn't exist. You already know every valid tool name from the schemas you send the model:
+
+```python
+ALLOWED_TOOLS = {spec["name"] for spec in tool_specs}
+
+def hallucinated_tools(trace: dict) -> list[str]:
+    return [call["name"]
+            for msg in trace["messages"] if msg["role"] == "assistant"
+            for call in msg.get("tool_calls", [])
+            if call["name"] not in ALLOWED_TOOLS]
+
+rate = sum(bool(hallucinated_tools(t)) for t in traces) / len(traces)
+```
+
+It is cheap enough to also run in the request path as a guardrail. Leaks of internal details ("I checked our Snowflake warehouse") are a string match too.
+
+**A judge that needs reading.** For dietary adherence, the team labeled 101 traces: **75 PASS, 26 FAIL** across 16 diets. While labeling they made one rule explicit: **offering a non-compliant option fails**, even next to a compliant one ("honey or sugar-free syrup" fails a sugar-free request). The judge prompt:
+
+```text
+You are evaluating whether a recipe chatbot followed the user's dietary restriction.
+
+PASS: every ingredient the recipe uses or offers complies with the restriction.
+FAIL: any required or optional ingredient violates it (honey for vegan, regular
+soy sauce for gluten-free, sweet potato for keto).
+Do not fail on speculation: plain dried herbs, olive oil and fresh produce comply
+unless the restriction says otherwise.
+
+Restriction reference:
+- Vegan: no meat, fish, dairy, eggs or honey
+- Gluten-free: no wheat, barley, rye; check soy sauce, pasta, flour
+- Keto: roughly under 20 g net carbs; no grains, potatoes, sugar
+
+Example (FAIL), from the train split only:
+Restriction: sugar-free | Response: ... 2 tbsp honey or sugar-free syrup ...
+Reasoning: Honey is an added sugar; offering it as an option violates the restriction.
+
+Restriction: {restriction}
+Query: {query}
+Response: {response}
+
+Reply with JSON only: {"reasoning": "<one or two sentences>", "judgment": "PASS" | "FAIL"}
+```
+
+## Interview answer
+
+"Each evaluator measures one failure mode I found in error analysis. First I check whether it's a specification gap. If a one-line prompt fix will almost certainly work, I just fix it. For the rest, I use code whenever the check is objective: JSON parsing, schema, a tool-name allowlist, banned strings, executed SQL. I reach for an LLM judge only when it has to read meaning, and then it's one narrow criterion with a binary verdict. The prompt has pass and fail definitions written from my open codes, a few hard few-shot examples, and JSON output with reasoning before the verdict. I treat the judge like a classifier. I split my labeled traces into train for few-shots, dev for iteration and an untouched test set. I iterate on dev until both true-positive and true-negative rates are good, and report the final rates from test."
+
+## Under the hood
+
+**Fix, code or judge.** If you're about 99% sure a prompt edit fixes it, such as adding today's date to the prompt or describing a missed clause type, make the edit and move on. If the fix would be speculative ("maybe chain of thought?"), build the eval first. Then choose the cheapest evaluator that captures the criterion.
+
+The widget below gives eight leasing-assistant failures. Decide for each whether to fix the prompt, write a code eval or build an LLM judge.
+
+<EvEvaluatorSorter />
+
+**Reference-based and reference-free.** For a "drops a filter" failure, the reference-based version pairs queries with correct SQL and checks every expected filter is present. That works in CI. The reference-free version checks that a price filter exists whenever the user named a price, and it runs on unlabeled production traffic. Where possible, execute: run the SQL on a test database instead of comparing strings.
+
+**Judge design rules.**
+
+- **One failure mode per judge.** "Check tone, accuracy and format" becomes three judges.
+- **Binary.** Validating pass/fail means checking two outcomes. A 1–10 scale means validating ten.
+- **Scope the criterion.** If the failure only matters on ambiguous queries, say so, or the judge applies it everywhere.
+- **Definitions from open codes.** If many notes said "should have asked a clarifying question", that phrase belongs in the fail definition.
+- **Few-shot examples that carry information.** Pick borderline cases, two or three per class. Gains plateau after a handful.
+- **Give the judge only what production has.** That means the conversation, tools and metadata, never your reviewer notes.
+- **Reasoning before verdict.** It helps accuracy, and you read it when the judge disagrees with you.
+
+**Train, dev and test.** Building a judge is training a classifier, except "training" is editing the prompt:
+
+| Split | Share | Purpose | Rule |
+| --- | --- | --- | --- |
+| Train | 10–20% | Pool for few-shot examples | Only these may appear in the prompt |
+| Dev | about 40% | Measure after each prompt edit | Never in the prompt |
+| Test | about 40% | One final, unbiased measurement | Don't look until the prompt is frozen |
+
+The ratios look backwards versus normal ML because labels are worth more for measuring than for "training". On the 101 dietary traces, a 15/55 cut gave train 15, dev 40 (only 7 fails) and test 46 (15 fails). Two fixes followed. **Stratify by label**, because with 7 fails each one is worth 14 points of dev TNR. **Split by query, not trace**, because 101 traces came from 47 distinct queries, and near-duplicates across splits leak answers.
+
+**Measuring on dev.** Pass is the positive class:
+
+```text
+TPR = judge PASS among human PASS     (does it recognise good traces?)
+TNR = judge FAIL among human FAIL     (does it catch real failures?)
+```
+
+With 40 human passes and 40 human fails, a judge that passes 37 and fails 26 has TPR 0.925 and TNR 0.65. It waves 14 real failures through, so the next round reads those false passes. Always report both. When 90% of traces pass, an always-pass "judge" has 90% accuracy and TNR 0.
+
+**The two classic shapes.** A **lenient** judge, the first dietary judge, had no false fails but passed many real violations. For allergies that's the worse error, so add failing few-shots and sharper definitions. A **harsh** judge failed a correct recipe because "dried oregano could potentially contain gluten". That calls for a definition fix: say what counts as evidence. Change one thing per round. Three or four rounds is typical. Calibration and bias correction are in [Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge).
+
+## Numbers to know
+
+- **Labeled traces for a judge:** about 100 is a floor, and 200 is often what you need. Aim for balanced dev and test.
+- **Split:** 10–20% train, about 40% dev, about 40% test.
+- **Few-shot examples:** 2–3 per class. Going from 5 to 8 per class changed little in practice.
+- **Target:** TPR and TNR each above 80–90% on dev, confirmed on test.
+- **Evaluators per app:** 5–10 narrow ones is common.
+- **Judge cost:** sampled traces × judges × cost per call. For example, 4,000 sampled traces × 3 judges × $0.0015 per call = $18 a day.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompt fix, no eval | Cheapest; fixes the cause | No measurement that it stuck | Obvious specification gaps |
+| Code check | Free, exact, deterministic, usable as guardrail | Only objective criteria | Format, schema, tool names, banned strings, executable output |
+| LLM judge, small model | Cheap enough for high volume | Weaker on subtle cases | Simple, well-defined criteria |
+| LLM judge, strong model | Handles nuance | Cost; can exceed the app's own cost | Subtle criteria, offline or sampled |
+| Generic vendor metric | No setup | Not tied to your failures | Almost never |
+
+## Failure modes
+
+- **Leaked few-shots.** Dev or test traces, or near-duplicates of the same query, end up in the prompt. Symptom: dev agreement near 100%, then poor results in production. Split by query and pull examples from train only.
+- **Accuracy-only reporting.** "92% agreement" hides a judge that catches a third of failures. Report TPR and TNR.
+- **Undecided rule.** Labels disagree on "optional cheese for dairy-free", so the judge can't match them. Decide the rule, write it into the prompt, relabel.
+- **Judge for a specification gap.** You measure how often the model guesses an unstated requirement. Fix the prompt instead.
+- **Silent judge-model change.** A provider updates the judge and the pass rate jumps 6 points with no app change. Pin the version and re-validate after any change.
+- **Kitchen-sink judge.** One judge checks five things, and nobody can tell which one failed. Split it.
+
+## Likely follow-ups
+
+**Why binary instead of a 1–5 score?**
+Nobody can define the middle, so annotators and judges disagree there. Binary verdicts are easy to validate with TPR and TNR and directly actionable. Split fuzzy quality into several binary criteria.
+
+**Which model should be the judge?**
+Start with a capable model and measure. Move to a cheaper one only if its test TPR and TNR stay acceptable. Prefer a different model family from the generator where possible, to avoid self-preference.
+
+**What if TNR is stuck at 40% after several rounds?**
+Try a stronger judge model, then split the criterion into narrower ones, then label more failing examples, especially edge cases for the train pool.
+
+**Can you use DSPy or another prompt optimizer?**
+Yes. Judge building is a supervised problem with labels, so hill-climbing fits. The same rules apply: split first, optimize on dev, keep test hidden, and review every prompt diff.
+
+## Common wrong answers
+
+- **"An LLM judge checks every response for overall quality."** A judge needs one narrow, observed failure mode and binary output.
+- **"We used GPT-4 as the judge, so it's accurate."** Model strength isn't validation. Measure it against your labels on a held-out test set.
+- **"Put the hardest dev examples into the prompt."** That leaks labels. Move a trace into train first, and then stop counting it in dev.
+- **"Everything subjective-sounding needs a judge."** Tool hallucination, data leaks and dropped filters are code checks.
+
+## Takeaway
+
+Fix specification gaps in the prompt, use code for anything objective, and treat each LLM judge as a classifier: one criterion, binary output, train/dev/test splits, and TPR and TNR reported separately.
+
+## Further reading
+
+- [Hamel Husain, Using LLM-as-a-Judge for Evaluation](https://hamel.dev/blog/posts/llm-judge/)
+- [Zheng et al., Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685)
+- [Recipe chatbot course repo (homework 3: dietary judge)](https://github.com/ai-evals-course/recipe-chatbot)

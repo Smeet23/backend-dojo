@@ -1,0 +1,164 @@
+import { HldQuorumLab } from "@/components/widgets/HldQuorumLab";
+
+## "Your primary just died"
+
+It is 2 a.m. The Postgres primary behind your orders service loses its disk. A replica is promoted in about a minute, but support tickets start arriving. Some customers' last orders are gone, and others say their new comment vanished when they refreshed. The interviewer asks how your replication setup allowed both, what availability you can promise, and what you would change.
+
+## What it means
+
+**Replication** keeps copies of the same data on several nodes. It buys read scale, survival of node loss, fast recovery and lower latency for distant users. It does not add write capacity; that is sharding.
+
+There are three topologies:
+
+- **Single-leader (leader-follower):** one primary takes all writes and streams its change log to followers that serve reads. The default for Postgres, MySQL, MongoDB replica sets and Redis.
+- **Multi-leader:** several nodes accept writes, usually one per region, and replicate to each other. Concurrent writes can conflict.
+- **Leaderless:** clients or a coordinator write to N replicas and read from several. Quorums decide success. This is the Dynamo style: Cassandra, Riak, ScyllaDB.
+
+**High availability (HA)** means no single failure takes the service down, and recovery is fast enough to meet a target expressed in **nines**.
+
+## Example
+
+The 2 a.m. incident, explained:
+
+```text
+replication   asynchronous, primary acks after its own commit
+lag at crash  about 800 ms of WAL not yet on any replica
+failover      detect 30 s + promote + repoint clients ≈ 60 s   → RTO ≈ 1 min
+data loss     orders acknowledged in the last ~800 ms           → RPO ≈ 1 s
+"vanished"    user writes to primary, next read hits a lagging replica
+```
+
+**Fixes:** make one standby synchronous or semi-synchronous, in another availability zone, so every acknowledged write exists on two machines (RPO 0). Route a user's reads to the primary for a few seconds after they write (read-your-writes). Fence the old primary so it cannot accept writes if it comes back.
+
+**Availability math for the service:**
+
+```text
+series (need all):        LB 99.99% × app tier × DB 99.95%
+parallel (need any one):  app tier = 1 − (1 − 0.99)² = 99.99%  (two independent 99% servers)
+total ≈ 0.9999 × 0.9999 × 0.9995 ≈ 99.93%  → about 30 min of downtime per 30-day month
+```
+
+## Interview answer
+
+"I use single-leader replication by default. Writes go to the primary, followers replay the WAL and serve reads, and one standby in another zone is synchronous so failover loses nothing. Other replicas are async. Replicas add read capacity, not write capacity. Lag causes stale reads, so I route a user's reads to the primary right after they write, and pin sessions to one replica for monotonic reads. Failover is detect, elect the most up-to-date replica through a quorum-based coordinator, repoint clients, and fence the old leader to prevent split brain. For multi-region writes I would pick multi-leader or leaderless only when I can resolve conflicts. With quorums, R + W > N gives overlap, for example N = 3, W = 2, R = 2. For availability I multiply in series, multiply failure probabilities in parallel, remove shared fate, and automate recovery above three nines."
+
+## Under the hood
+
+**How followers stay current.** A new replica restores a snapshot, then replays the change stream from that log position. Physical WAL shipping sends exact page changes, so versions must match. Logical (row-based) replication sends row changes and works across versions and into CDC pipelines. Statement-based replication breaks on `NOW()` and `RAND()`.
+
+**When to acknowledge.**
+
+| Mode | Ack after | Write latency | Loss on primary crash |
+| --- | --- | --- | --- |
+| Synchronous / majority quorum | All replicas, or a majority | Highest, slowest replica you wait for | None |
+| Semi-synchronous | One replica has received it | One round trip to the nearest replica | None, if that replica is promoted |
+| Asynchronous | Primary's own commit | Lowest | Up to the replication lag |
+
+Waiting for *all* replicas stalls writes when one is down, so real systems wait for one standby or a majority. Raft-based stores (etcd, CockroachDB, Spanner) commit on a majority: 5 nodes survive 2 failures.
+
+**Replication lag anomalies.**
+
+- **Read-your-writes violated:** you post, refresh, and it is gone. Fix: read from the primary for about 10 s after a write, or wait until a replica has applied your write's log position.
+- **Non-monotonic reads:** like counts go 140, 80, 120 as reads hit different replicas. Fix: pin a user to one replica.
+- **Very stale replica:** a lagging replica keeps serving. Fix: lag-aware routing that drops replicas over a threshold.
+
+Correctness checks, such as stock, balances and uniqueness, run on the primary with a conditional write: `UPDATE stock SET qty = qty - 1 WHERE sku = 'X' AND qty > 0`.
+
+**Multi-leader.** Each region accepts writes locally and replicates asynchronously to the others. Conflicts happen when two regions change the same row concurrently. Resolve them with last-writer-wins (simple, silently drops a write), CRDTs (counters and sets that merge), application merge logic, or by **avoiding** them: give each user a home region that owns their writes. Use it for multi-region writes, offline clients and collaborative editing.
+
+**Leaderless quorums.** For each key, N replicas. A write succeeds after W acknowledgements, and a read waits for R responses and returns the newest version.
+
+```text
+R + W > N   → every read set overlaps every write set
+N=3, W=2, R=2   balanced, tolerates 1 down for reads and writes
+N=3, W=3, R=1   fast reads, any one replica down blocks writes
+N=3, W=1, R=1   fastest, stale reads possible
+writes survive N − W failures, reads survive N − R
+```
+
+R + W > N is not linearizability. Concurrent writes, partially applied failed writes and sloppy quorums still allow anomalies. Repair mechanisms keep replicas converging: **read repair** fixes stale replicas seen during reads, **hinted handoff** lets another node hold writes for a down replica, and **anti-entropy** compares Merkle trees in the background.
+
+The widget lets you pick N = 3 or 5, W and R, take replicas down, then write and read. It always plays the worst case the quorum allows: writes reach only W replicas, and reads hit the stalest R. Find the settings where a read can never be stale.
+
+<HldQuorumLab />
+
+**Failover.** Three steps: **detect** (missed heartbeats for a few seconds, which trades false alarms during GC pauses against outage length), **elect** (the replica with the highest log position, chosen by a quorum through Patroni with etcd, Sentinel or Raft), and **reconfigure** (floating IP, DNS, proxy or service discovery). Two dangers: async writes that never shipped are lost, and **split brain**, where a partitioned old leader keeps accepting writes. Prevent split brain with majority quorums and **fencing**: revoke the old leader's access, or have storage reject writes with a stale leader epoch. See [Leader election and distributed locks](/courses/system-design-interviews/leader-election-and-distributed-locks).
+
+**Availability math.**
+
+```text
+downtime     = (1 − availability) × period
+series       A_total = A1 × A2 × … × An          (each dependency lowers it)
+parallel     A_total = 1 − (1 − A1) × (1 − A2)    (only if failures are independent)
+```
+
+Parallel math assumes independent failures. Two replicas on one rack, one power feed or one bad deploy fail together. Spread across availability zones and roll out changes gradually.
+
+**RTO and RPO.** RTO is how long you can be down: detection plus failover plus warm-up. RPO is how much data you can lose: zero with synchronous replication, about the lag with async. From cheapest to most expensive: backup and restore (hours), pilot light, warm standby, active-active (near zero).
+
+## Numbers to know
+
+| Availability | Per year | Per 30-day month |
+| --- | --- | --- |
+| 99% | 3.65 days | 7.2 hours |
+| 99.9% | 8.77 hours | 43.2 min |
+| 99.95% | 4.38 hours | 21.6 min |
+| 99.99% | 52.6 min | 4.32 min |
+| 99.999% | 5.26 min | 26 s |
+
+- **Above three nines, recovery must be automatic.** Four nines is about 4 minutes a month, less than the time to page a human.
+- **Two independent 99% replicas in parallel ≈ 99.99%.** Three components in series at 99.9% ≈ 99.7%.
+- **Majority quorum:** 2f + 1 nodes tolerate f failures. 3 tolerate 1, 5 tolerate 2.
+- **Cross-AZ round trip:** about 1–2 ms, cheap enough for synchronous replication. Cross-region: tens to hundreds of ms, so replication is usually async.
+- **Managed failover:** Amazon RDS Multi-AZ failover typically takes 60–120 seconds (as of 2026, check the docs).
+- **N+1 capacity:** with three zones, size so two can carry peak, about 67% per zone.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Single-leader, async | Fast writes, simple, no conflicts | Stale reads, loses the lag on failover | Most web apps, with a sync standby added for important data |
+| Single-leader + sync standby | RPO 0 within a region | Write latency of one extra round trip | Orders, payments, anything you cannot lose |
+| Multi-leader | Local writes in every region, survives region loss | Write conflicts to resolve | Multi-region writes, offline-first clients |
+| Leaderless quorums | No failover step, tunable consistency, high write availability | Anomalies under concurrency, repair machinery | High-volume key-value data, Dynamo-style workloads |
+| Consensus (Raft, Paxos) | Linearizable, automatic safe failover | Majority round trip per write, cross-region is slow | Metadata, locks, ledgers, coordination |
+| Multi-region active-passive | Survives region loss, simpler than active-active | Async RPO, idle capacity, DNS-speed failover | Regulatory or business need for region failure tolerance |
+
+## Failure modes
+
+- **Lost acknowledged writes after failover.** Async replication plus a crash. Symptom: gaps in order ids or events that clients saw succeed. Fix: a sync or semi-sync standby, or a majority-commit store.
+- **Split brain.** Two primaries accept writes after a network partition, and data diverges. Fix: quorum-based election and fencing tokens. Never let a node promote itself on a timeout alone.
+- **Replica lag spiral.** A big batch update or heavy read load makes replicas fall minutes behind, and lag-aware routing sends everything to the primary, which then overloads. Fix: chunk large writes, cap replica read load, size the primary for the fallback.
+- **Correlated failures.** "Redundant" nodes share a rack, AZ, config push or certificate. Symptom: both copies fail at once. Fix: spread across zones, stagger deploys, monitor certificate expiry.
+- **Untested failover.** The runbook or automation fails on the day. Fix: regular failover drills and restore tests. A backup you have never restored is not a backup.
+
+## Likely follow-ups
+
+**How do you guarantee a user sees their own write?**
+After a write, route that user's reads to the primary for a short window, or record the write's log position in the session and read only from replicas that have applied it. Everyone else can keep reading replicas.
+
+**When would you choose leaderless over single-leader?**
+When write availability matters more than strict consistency, writes are high-volume key-value operations, and you can tolerate or resolve concurrent versions. Examples: carts, activity data, time series. For relational data with transactions and constraints, single-leader with a sync standby is simpler.
+
+**How do you get four nines?**
+Remove every single point of failure across at least two, ideally three, zones. Make failover automatic and tested, deploy gradually with fast rollback, and degrade gracefully when optional dependencies fail. The dependency chain must also be at four nines, since series availability multiplies.
+
+**Multi-region: what changes?**
+Replication across regions is usually async, so a regional failover has a non-zero RPO. Choose active-passive (simpler, DNS or global LB failover) or active-active with home regions per user, or with conflict resolution. Pick based on RPO, RTO and the cost the business accepts.
+
+## Common wrong answers
+
+- **"Add read replicas to handle more writes."** Every replica applies every write. Replicas scale reads; sharding scales writes.
+- **"Synchronous replication to all replicas is the safe choice."** One slow or dead replica stalls every write. Use one sync standby or a majority quorum.
+- **"R + W > N makes the store strongly consistent."** It gives overlap, not linearizability. Concurrency, sloppy quorums and partial failures still produce anomalies.
+- **"Two 99.9% servers give 99.9999%."** Only if failures are independent. Shared racks, deploys and dependencies make real numbers far lower.
+
+## Takeaway
+
+Choose the topology by where writes happen and what you can lose: single-leader with a sync standby by default, quorums or multi-leader only when you can handle conflicts. Then prove the nines with series and parallel math and automated, tested failover.
+
+## Further reading
+
+- [Kleppmann, Designing Data-Intensive Applications, chapter 5: Replication](https://dataintensive.net/)
+- [DeCandia et al., Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)
+- [PostgreSQL documentation: High availability, load balancing, and replication](https://www.postgresql.org/docs/current/high-availability.html)

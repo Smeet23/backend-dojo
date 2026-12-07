@@ -1,0 +1,198 @@
+## The prompt
+
+"Design a notification system. Other teams call it to send push, SMS, email and in-app messages. It must handle OTPs that need to arrive in seconds and marketing campaigns to tens of millions of users."
+
+This problem tests three things. Can you isolate urgent traffic from bulk traffic? Can you make an at-least-once pipeline that does not spam users with duplicates? And can you deal with third-party providers you do not control? It is a platform problem: your callers are other services, not end users.
+
+## Requirements
+
+**Functional**
+
+- Internal services send a notification to one user, a list of users, or a segment.
+- Channels: iOS push (APNs), Android push (FCM), SMS, email and an in-app inbox.
+- Templates with parameters and per-language variants.
+- User preferences: opt out per channel and category, quiet hours, frequency caps.
+- Scheduled campaigns, and delivery status per message (sent, delivered, failed, opened).
+
+**Non-functional**
+
+- 500M registered users, about 2B notifications per day.
+- Transactional messages (OTP, payment alert): p99 under 5 s from API call to provider hand-off.
+- Campaigns: 50M recipients drained within 10 minutes, without slowing transactional traffic.
+- At-least-once delivery, with deduplication so users rarely see a duplicate.
+- 99.99% availability for the ingest API. Losing an accepted OTP is worse than sending it twice.
+
+## Estimates
+
+```text
+Average rate      2B / 86,400 s            ≈ 23k notifications/s
+Peak (3–4x)                                ≈ 80–100k/s
+Campaign burst    50M users × 1.5 channels / 600 s = 125k sends/s
+                  -> the campaign, not daily volume, sizes the workers
+
+Notification log  2B/day × 500 B           ≈ 1 TB/day
+                  keep 30 days hot         ≈ 30 TB (wide-column store)
+Device tokens     500M users × 2 devices × 200 B ≈ 200 GB
+Preferences       500M × 200 B             ≈ 100 GB  -> cache the hot set
+
+Provider limits are the real ceiling: SMS and email vendors throttle
+per account, so worker count alone does not set throughput.
+```
+
+## Core entities and API
+
+- **Notification**: id, user_id, template_id, params, category (transactional or marketing), priority, idempotency_key, created_at.
+- **Delivery**: notification_id, channel, target (device token, phone, email), status, attempts, provider_message_id.
+- **Template**: id, channel, locale, body with placeholders.
+- **Preference**: user_id, channel, category, enabled, quiet hours, timezone.
+- **Device**: user_id, platform, push token, last_seen.
+
+```http
+POST /v1/notifications
+Idempotency-Key: order-981-shipped
+{ "user_id": "u_42", "template_id": "order_shipped",
+  "params": { "order": "981" }, "category": "transactional" }
+-> 202 Accepted  { "notification_id": "n_7f3" }
+
+POST /v1/campaigns
+{ "segment_id": "lapsed_30d", "template_id": "diwali_sale",
+  "send_at": "2026-10-20T10:00:00+05:30" }
+-> 202 Accepted  { "campaign_id": "c_19" }
+
+PUT  /v1/users/u_42/preferences   { "sms": { "marketing": false } }
+POST /v1/devices                  { "platform": "ios", "token": "..." }
+GET  /v1/users/me/inbox?cursor=...
+```
+
+The API returns 202, not 200. Delivery is asynchronous, and the caller polls or subscribes for status.
+
+## High-level design
+
+```text
+callers ─► Notification API ─► Kafka: notify.transactional
+                 │                     notify.marketing
+                 │                          │
+campaign ─► Segment expander ─(batches)─────┘
+scheduler                                   ▼
+                                  Router workers
+                    (prefs, dedup, caps, quiet hours, render)
+                                            │
+          ┌──────────────┬──────────────┬───┴──────────┬────────────┐
+          ▼              ▼              ▼              ▼            ▼
+     push-ios q     push-android q    sms q         email q     in-app q
+          │              │              │              │            │
+     APNs workers    FCM workers   SMS workers    email workers  inbox store
+          │              │              │              │        + WebSocket
+          └──────── provider callbacks / receipts ─────┘
+                              ▼
+                   Delivery status store ─► analytics
+```
+
+1. A caller sends a request with an idempotency key. The API authenticates the caller, validates the template, writes the notification and returns 202.
+2. The API publishes to a Kafka topic per priority. Transactional and marketing traffic never share a topic.
+3. Router workers load the user's preferences and devices, drop opted-out channels, apply frequency caps and quiet hours, and render the template.
+4. The router writes one delivery per channel target into a per-channel queue.
+5. Channel workers call the provider: APNs over HTTP/2, the FCM HTTP v1 API, an SMS gateway, an email service.
+6. Provider responses and later callbacks (delivered, bounced, invalid token) update the delivery status store.
+7. In-app messages go to an inbox table. If the user is online, a WebSocket gateway pushes them too (see [real-time delivery](/courses/system-design-interviews/real-time-delivery)).
+
+Campaigns take a separate path. The scheduler expands the segment into batches of about 1,000 users and feeds them into the marketing topic at a controlled rate.
+
+## Deep dives
+
+### Isolating urgent traffic from bulk
+
+The classic failure is an OTP stuck behind 50M sale messages. Three layers prevent it.
+
+- **Separate topics and queues per priority and channel.** Transactional traffic has its own consumers and its own capacity.
+- **Separate worker pools.** This is the bulkhead pattern from [resilience](/courses/system-design-interviews/resilience-retries-breakers-bulkheads). A slow email vendor fills only the email pool.
+- **Reserved provider quota.** If the SMS account allows N messages per second, reserve a share for OTPs. Marketing gets the rest through a token bucket (see [rate limiting](/courses/system-design-interviews/rate-limiting)).
+
+Choice: priority-separated topics plus per-channel pools. A single queue with priority fields is simpler, but Kafka has no priority ordering inside a partition.
+
+### Reliability without duplicates
+
+Kafka gives at-least-once delivery. A worker can crash after calling the provider but before committing its offset. The retry would send again.
+
+- **Ingest dedup.** The idempotency key is stored with a unique constraint. A repeated request returns the original notification_id (see [idempotent APIs](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency)).
+- **Send dedup.** Before calling the provider, the worker claims `(notification_id, channel, target)` in Redis with SET NX and a TTL of a day. A second worker that loses the claim skips the send.
+- **Retries.** Transient errors (timeouts, 5xx, 429) retry with exponential backoff and jitter, then go to a dead-letter queue. Permanent errors do not retry. An "unregistered" token from APNs or FCM means the app was removed, so you delete the token.
+
+Exactly-once delivery to a third party is impossible. If the provider times out, you do not know whether the SMS went out. For OTPs, accept the rare duplicate over a lost code. For marketing, prefer dropping over a duplicate.
+
+### Campaign fan-out and user caps
+
+A campaign is a fan-out problem, like a news feed write fan-out.
+
+1. The segment is a stored query. The expander pages through it and writes batches of user IDs.
+2. Each batch becomes router work. Throughput is throttled to the provider's allowed rate, not to your worker count.
+3. Per-user frequency caps live in Redis counters keyed by `user:category:day`. A user who already got three marketing pushes today is skipped.
+4. Quiet hours need the user's timezone. Messages that land in quiet hours are delayed to a scheduled queue, not dropped.
+
+For long or resumable campaigns, track progress per batch so a crash does not resend finished batches. A workflow engine fits here (see [long-running tasks](/courses/system-design-interviews/long-running-tasks-and-workflows)).
+
+### Providers, preferences and compliance
+
+- **Multiple vendors per channel.** SMS has the most outages. Keep two vendors behind an adapter and a circuit breaker. Fail over on error rate.
+- **Preference reads are hot.** Every notification reads preferences. Cache them with a short TTL and invalidate on update.
+- **Compliance.** Unsubscribe links in email, opt-outs honoured within the cap window. In India, commercial SMS needs templates and sender IDs registered on the telecom DLT platform, so template IDs must map to registered ones.
+- **Payload limits.** APNs and FCM cap notification payloads at about 4 KB. Send an ID and let the app fetch details.
+
+## Interview answer
+
+"I would build an asynchronous pipeline. The API accepts a request with an idempotency key, stores it and returns 202. It publishes to Kafka, with transactional and marketing traffic on separate topics and worker pools so an OTP never waits behind a campaign. Router workers apply preferences, caps and quiet hours, render templates, and write one delivery per channel into per-channel queues. Channel workers call APNs, FCM, SMS and email vendors with retries, backoff, a dead-letter queue and a Redis claim per target to limit duplicates. Campaigns expand segments into batches and are throttled to provider quotas. Delivery is at-least-once: I accept a rare duplicate OTP rather than a lost one."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| One queue for everything | Simple to run | Campaigns delay OTPs | Small internal tool |
+| Topics per priority and channel | Isolation, independent scaling | More topics and pools to operate | Mixed urgent and bulk traffic |
+| Send dedup with Redis claim | Few duplicates | Extra hop; a crash after claim can drop a send | Marketing, most push |
+| No send dedup, retry freely | Never loses a message | Duplicates on crashes | OTP and security alerts, with short TTL codes |
+| Single SMS vendor | Simpler contracts and code | Vendor outage stops OTPs | Early stage only |
+| Two vendors behind a breaker | Survives vendor outages | Cost, template registration twice | OTP-critical products |
+
+## Failure modes
+
+- **Campaign starves OTPs.** Symptom: OTP p99 jumps from 2 s to minutes during a sale. Fix: separate topics, pools and reserved provider quota.
+- **Stale device tokens.** Symptom: high "unregistered" error rate and wasted sends. Fix: delete tokens on that error and refresh tokens on app start.
+- **Retry storm against a throttled vendor.** Symptom: 429s climb and the queue grows. Fix: honour Retry-After, add jitter, open the circuit and fail over.
+- **Duplicate blasts after a consumer crash.** Symptom: users report two identical pushes. Fix: send-claim dedup and per-batch progress for campaigns.
+- **Hot preference row.** Symptom: preference store CPU spikes during campaigns. Fix: cache preferences and read in batches per user batch.
+
+## Likely follow-ups
+
+**How does it scale 10×?**
+Kafka partitions and worker pools scale horizontally, so the bottleneck becomes provider quotas. You negotiate higher limits, spread across more vendor accounts, and shape campaigns over a longer window. The notification log grows to 10 TB a day, so you shorten hot retention and move older rows to object storage.
+
+**How do you guarantee an OTP arrives?**
+You cannot guarantee it, because carriers and devices are outside your control. You minimise the path: its own topic, reserved quota and a fallback vendor. The app also offers "resend via SMS" or a voice call after 30 seconds.
+
+**How do you track whether a notification was opened?**
+Push opens come back from the app as an event. Email opens use a tracking pixel and clicks use redirect links. All of these land in the same status store and feed analytics.
+
+**What if the same event fires twice from the caller?**
+The caller's idempotency key, such as `order-981-shipped`, makes the second request return the first notification_id. Nothing new is queued.
+
+## What changes by level
+
+- **Mid-level:** a clean queue-based pipeline, channel workers, retries and a preference check.
+- **Senior:** priority isolation with reserved quotas, a clear duplicate-versus-loss stance per category, and provider failover.
+- **Staff:** cost per channel (SMS is far more expensive than push), compliance rules, and a platform API other teams can adopt safely.
+
+## Common wrong answers
+
+- "Call APNs directly from the order service." That couples every team to every provider. Correct: one platform behind an async API.
+- "We guarantee exactly-once delivery." No system can when a provider times out. Correct: at-least-once plus dedup, with the trade-off chosen per category.
+- "Scale workers to send faster." Throughput is capped by provider limits. Correct: rate-limit to the quota and spread campaigns over time.
+- "One queue with a priority field." Kafka does not reorder within a partition. Correct: separate topics and pools.
+
+## Takeaway
+
+A notification system is an asynchronous fan-out pipeline whose hard parts are isolation, deduplication and providers you do not control. Separate urgent from bulk traffic first; everything else follows.
+
+## Further reading
+
+- [Firebase Cloud Messaging documentation](https://firebase.google.com/docs/cloud-messaging)
+- [Apple: Sending notification requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns)

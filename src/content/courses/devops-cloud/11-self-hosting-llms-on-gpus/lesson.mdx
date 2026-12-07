@@ -1,0 +1,189 @@
+Most AI engineers call managed APIs. But "when would you self-host, and how would you run it?" comes up in almost every loop that touches cost or data residency. The model side (KV cache, batching, prefill and decode) is in [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency). The decision of whether to self-host at all is in [Managed APIs vs self-hosting](/courses/shipping-llm-apps/managed-apis-vs-self-hosting). This lesson is the operations: engine, GPU sizing, Kubernetes, autoscaling, cold starts and cost.
+
+## The pods were Ready, but nothing answered
+
+A fintech team moves a fine-tuned Llama 3.1 8B onto Kubernetes so customer data stays in its own VPC. They copy their FastAPI Deployment, set an HPA at 70% GPU utilization and ship. New pods report Ready after 10 seconds, then return errors for three minutes while weights load. The HPA scales to the maximum within an hour and never scales down. At 2 p.m. a traffic spike queues requests for 40 seconds. The interviewer asks what they got wrong.
+
+## What it means
+
+Self-hosting means running open-weight models on GPUs you rent, behind an inference engine that exposes an OpenAI-compatible HTTP API.
+
+- **vLLM** is the default engine. It brought PagedAttention (KV cache in fixed-size blocks) and continuous batching, and adds prefix caching, quantized weights and KV, tensor parallelism and Prometheus metrics.
+- **SGLang** is the main alternative. Its RadixAttention reuses KV cache across requests that share prefixes, which helps multi-turn chat, agents and few-shot prompts. It also has fast structured-output decoding.
+- **TGI** (Hugging Face Text Generation Inference) has been in maintenance mode since late 2025. Its README now recommends vLLM and SGLang, so don't pick it for new work.
+- **TensorRT-LLM and NVIDIA Dynamo** squeeze out more throughput on NVIDIA hardware, at the cost of more build and tuning work.
+
+Three ideas run the whole topic:
+
+1. **GPU memory holds weights plus KV cache.** Whatever remains after the weights decides how many tokens can be in flight.
+2. **Continuous batching** adds and removes sequences at every decode step. Throughput rises with concurrency until the KV cache is full.
+3. **A pod is not ready until weights are on the GPU.** That takes minutes, which shapes probes, autoscaling and cost.
+
+## Example
+
+A vLLM Deployment on Kubernetes, trimmed to the parts interviewers ask about. It is based on the vLLM Kubernetes docs:
+
+```yaml
+containers:
+  - name: vllm
+    image: vllm/vllm-openai:v0.x.y          # pin a version, never :latest
+    args: ["--model", "acme/llama-3.1-8b-support-ft",
+           "--max-model-len", "8192",
+           "--gpu-memory-utilization", "0.90",
+           "--quantization", "fp8"]
+    env:
+      - name: HF_TOKEN
+        valueFrom: { secretKeyRef: { name: hf-token, key: token } }
+    resources:
+      limits: { nvidia.com/gpu: "1" }        # GPUs are requested as limits
+    volumeMounts:
+      - { name: model-cache, mountPath: /root/.cache/huggingface }
+      - { name: shm, mountPath: /dev/shm }
+    startupProbe:                            # allow model loading
+      httpGet: { path: /health, port: 8000 }
+      periodSeconds: 10
+      failureThreshold: 60                   # up to 10 minutes
+    readinessProbe:                          # in the Service only if it can generate
+      httpGet: { path: "/health_generate?timeout_s=20", port: 8000 }
+      periodSeconds: 10
+      timeoutSeconds: 30
+    livenessProbe:
+      httpGet: { path: /health, port: 8000 }
+      periodSeconds: 10
+volumes:
+  - name: model-cache
+    persistentVolumeClaim: { claimName: model-cache }   # weights survive restarts
+  - name: shm
+    emptyDir: { medium: Memory, sizeLimit: 2Gi }        # shared memory for tensor parallel
+```
+
+Autoscaling on queue depth with KEDA, reading vLLM's Prometheus metric:
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: vllm }
+spec:
+  scaleTargetRef: { name: vllm }
+  minReplicaCount: 1                 # keep one warm; cold start is minutes
+  maxReplicaCount: 8
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(vllm:num_requests_waiting{model_name="acme/llama-3.1-8b-support-ft"})
+        threshold: "25"              # waiting requests per replica; tune with load tests
+```
+
+## Interview answer
+
+"I'd self-host with vLLM, or SGLang if the traffic shares a lot of prefixes. TGI is in maintenance mode now. First I size memory: parameters times bytes per parameter for weights, then KV bytes per token times context times concurrency, inside the 90% of GPU memory vLLM claims. An 8B model in FP8 is about 8 GB, which leaves most of an L4 or L40S for KV cache. A 70B model in FP16 needs about 140 GB, so two 80 GB GPUs with tensor parallelism, or one if I quantize to INT4. On Kubernetes I request GPUs as limits, mount memory-backed `/dev/shm` and a model-cache volume, and use a startup probe long enough for the weights to load. Readiness is `/health_generate`, so a pod only takes traffic once it can produce tokens. I autoscale on queue depth with KEDA, not GPU utilization, because vLLM pre-allocates memory and always looks busy. I keep at least one warm replica, because cold starts take minutes. Cost per million tokens is GPU dollars per hour divided by tokens per hour actually served, so utilization decides whether this beats the API."
+
+## Under the hood
+
+**Memory sizing.**
+
+```text
+weights   = params × bytes/param        (FP16/BF16 2, FP8/INT8 1, INT4 ≈ 0.5)
+budget    = GPU memory × gpu_memory_utilization (default 0.9)
+KV pool   = budget − weights − activations/CUDA graphs (a few GB)
+tokens in flight ≈ KV pool ÷ KV bytes per token
+```
+
+Llama 3.1 8B has 32 layers, 8 KV heads and head dimension 128. That is 128 KiB per token of FP16 KV, as worked in the [KV cache lesson](/courses/llm-fundamentals/kv-cache).
+
+```text
+L4 (24 GB), FP16 weights:  21.6 − 16 − ~2 ≈ 3.6 GB KV  ≈ 29K tokens  (3 sequences at 8K)
+L4 (24 GB), FP8 weights:   21.6 − 8 − ~2  ≈ 11.6 GB KV ≈ 95K tokens  (11 sequences at 8K)
+H100 (80 GB), FP8 weights: 72 − 8 − ~2    ≈ 62 GB KV   ≈ 500K tokens
+```
+
+`--max-model-len` caps context so one long request can't take the pool, and `--max-num-seqs` caps concurrency. Pick both from your traffic's real prompt and output lengths.
+
+**Quantization.** Weight quantization shrinks memory and speeds up decode, which is memory-bandwidth bound. FP8 on Hopper or Ada GPUs is close to lossless for most models. INT4 methods (AWQ, GPTQ) fit 70B on one 80 GB GPU but cost some quality, so run your eval set before and after. KV quantization (`--kv-cache-dtype fp8`) halves KV bytes per token and is a separate choice. Details are in the [Quantization lesson](/courses/llm-fundamentals/quantization).
+
+**Parallelism.** When weights don't fit on one GPU, tensor parallelism (`--tensor-parallel-size 2`) splits each layer across GPUs. It does an all-reduce every layer, so keep it within one node on NVLink. That traffic goes through shared memory, which is why `/dev/shm` must be a memory-backed volume. Docker's 64 MB default breaks it. Pipeline parallelism across nodes is for models too big for one node.
+
+**Why GPU utilization is the wrong autoscaling signal.** NVIDIA's utilization metric reports the fraction of time any kernel ran, not how much work was done. vLLM also reserves 90% of memory at startup. So both signals read high at light load, and an HPA on them scales up and never back down. Scale on saturation instead. `vllm:num_requests_waiting` (queue depth) suits throughput and cost. Running batch size or `vllm:kv_cache_usage_perc` suits latency-sensitive services. Use p95 TTFT from `vllm:time_to_first_token_seconds` as a guardrail. GKE's and EKS's inference autoscaling guides give the same advice.
+
+**Cold start, piece by piece.**
+
+```text
+GPU node provisioning (if no free node)     minutes
+image pull (CUDA + PyTorch, multi-GB)       tens of seconds to minutes
+weight download (16 GB at ~500 MB/s)        ~30 s;  140 GB ≈ 5 min
+load to GPU, CUDA graph capture, warmup     tens of seconds to minutes
+```
+
+To shorten it, cache weights on a PVC or local NVMe, pre-pull images onto GPU node images, keep warm spare capacity and keep `minReplicaCount` at 1 or more. Scale-to-zero only suits batch or internal tools that can wait minutes.
+
+**Cost per million tokens.**
+
+```text
+$ per 1M tokens = GPU $/hour ÷ (tokens/s × 3,600 × utilization) × 1,000,000
+```
+
+Tokens per second must come from a benchmark at your real prompt and output lengths and concurrency, with your latency SLO still met. Utilization is the share of the hour that throughput is actually used. Nights and weekends drag it down. Compare the result with the API price per million for a model of similar quality on your eval set, and add the engineer time to run GPUs and on-call.
+
+## Numbers to know
+
+- **Weights:** about 2 GB per billion parameters in FP16, 1 in FP8, about 0.5 in INT4. 8B FP16 ≈ 16 GB, 70B FP16 ≈ 140 GB.
+- **vLLM memory claim:** `--gpu-memory-utilization` defaults to 0.9 of GPU memory.
+- **Llama 3.1 8B / 70B KV (FP16):** 128 KiB / 320 KiB per token.
+- **vLLM K8s example:** `/dev/shm` as a 2 GiB memory `emptyDir`, a 50 Gi model-cache PVC, readiness `/health_generate?timeout_s=20` with `timeoutSeconds` above 20, liveness on `/health`.
+- **AWS EKS KEDA example:** about 25 waiting requests per pod as the scale-out trigger, with p95 latency as a guardrail. Tune it with load tests.
+- **Cold start:** minutes for 70B-class models, dominated by node provisioning and weight loading.
+- **Cost:** 25% utilization means 4× the full-load cost per token.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| vLLM | Broad model support, OpenAI-compatible API, big community, good defaults | Tuning flags matter, fast-moving releases | Default engine for most teams |
+| SGLang | Strong prefix reuse (RadixAttention), fast structured output | Smaller ecosystem than vLLM | Agents, multi-turn chat, shared few-shot prompts |
+| TensorRT-LLM / Dynamo | Highest NVIDIA throughput, disaggregated serving | Engine builds, NVIDIA-only, more ops | Large fleets where a few percent pays for engineers |
+| FP16 weights | No quality risk | 2× memory, slower decode | Small models with spare memory |
+| FP8 or INT4 weights | More KV room, faster decode, fewer GPUs | Some quality loss, must be evaluated | Most production self-hosting |
+| Keep warm replicas | No cold starts for users | Paying for idle GPUs | Interactive, latency-SLO traffic |
+| Scale to zero | No idle cost | Minutes of cold start | Batch jobs, internal tools |
+
+## Failure modes
+
+- **Ready before it can generate.** Readiness on a plain TCP or `/health` check sends traffic to a pod still loading weights or with a wedged engine. Fix: a startup probe with a long `failureThreshold`, and `/health_generate` for readiness.
+- **Killed during startup.** Liveness fires before the model loads, so the pod restarts forever (CrashLoopBackOff). Fix: a startup probe sized from a measured load time.
+- **HPA pinned at max.** Scaling on GPU utilization or memory never scales down. Fix: KEDA on `vllm:num_requests_waiting` or batch size, with a scale-down stabilization window.
+- **OOM or preemption under load.** Long prompts plus high concurrency exhaust the KV pool. Symptom: p99 spikes and preemption counters climb. Fix: cap `--max-model-len` and `--max-num-seqs`, use FP8 KV, or add replicas.
+- **Tensor parallel crashes.** NCCL errors at startup because `/dev/shm` is 64 MB. Fix: mount a memory-backed `emptyDir` at `/dev/shm`.
+- **Every pod downloads 140 GB.** Scale-out saturates the network and the hub rate-limits you. Fix: a shared model cache (PVC, local NVMe or an object store mirror) in the same region.
+- **Quality drops after quantizing.** It looked fine in a quick chat test. Fix: run the eval suite against the quantized build before rollout, and canary it.
+
+## Likely follow-ups
+
+**How would you scale a self-hosted LLM to handle a spike?**
+Scale out on queue depth with KEDA, and keep at least one warm replica plus spare GPU node capacity so new pods don't wait on provisioning. A spike shorter than the cold start can't be absorbed by scaling. Absorb it with a queue and timeouts, or by overflowing to a managed API through the gateway.
+
+**When does self-hosting beat the API on cost?**
+When traffic is high and steady enough to keep GPUs busy most of the day. Compute dollars per million tokens from benchmarked throughput and real utilization, and compare with the API on the same eval quality. Below a few GPUs of steady load, staff time usually decides it for the API. Data residency and fine-tuned models are the other reasons to self-host.
+
+**Why is `/dev/shm` needed?**
+With tensor parallelism, vLLM's worker processes exchange tensors through shared memory and NCCL. Containers get a 64 MB `/dev/shm` by default, which is far too small. Mounting a memory-backed `emptyDir` gives it room.
+
+**How do you roll out a new model version safely?**
+Run it as a separate Deployment and route a small share of traffic with a gateway or a weighted Service mesh. Compare eval scores, TTFT and error rates, then shift traffic. Keep the old Deployment warm until the new one has proved itself, because rollback is a cold start otherwise.
+
+## Common wrong answers
+
+- **"Autoscale on GPU utilization like CPU."** vLLM pre-allocates memory and the utilization metric counts time busy, not work done. Scale on queue depth or batch size.
+- **"Use the same probes as the API service."** A model server needs minutes to start and can be up but unable to generate. Use a startup probe plus a generation-aware readiness check.
+- **"Self-hosting is cheaper because there's no per-token fee."** You pay per GPU-hour whether or not it's used. At low utilization, cost per token is several times the API price.
+- **"A 70B model needs 70 GB."** That's FP8 weights only. Add KV cache and overhead, or in FP16 it's 140 GB of weights alone.
+
+## Takeaway
+
+Size memory as weights plus KV, give pods a startup probe and generation-aware readiness, scale on queue depth, keep a warm replica, and price it as GPU-hours divided by tokens actually served.
+
+## Further reading
+
+- [vLLM docs: Deploying with Kubernetes](https://docs.vllm.ai/en/latest/deployment/k8s.html)
+- [GKE: Best practices for autoscaling LLM inference workloads](https://docs.cloud.google.com/kubernetes-engine/docs/best-practices/machine-learning/inference/autoscaling)
+- [Kwon et al., Efficient Memory Management for LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180)

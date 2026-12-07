@@ -1,0 +1,143 @@
+import { LgCrashResume } from "@/components/widgets/LgCrashResume";
+
+## The refund agent that paid twice
+
+A finance agent processes vendor refunds. It reads the invoice, checks the contract, asks a manager to approve, then calls the payments API. One night a deploy restarts the worker pods mid-run. The runs restart from the top. They re-pay for every LLM call, re-ask managers who already approved, and two refunds go out twice because the payment call had succeeded just before the crash. Durable execution is how you make a long agent run survive that night.
+
+## What it means
+
+**Durable execution** means a run's progress is saved as it goes, so after a crash, a deploy or a long pause it continues from the last completed step instead of from the beginning.
+
+Three pieces make it work:
+
+- **Checkpoints.** After each step, the runtime writes the state plus "what runs next" to durable storage, keyed by a thread or workflow ID.
+- **Resume.** A new process loads the latest checkpoint and continues. Completed steps are not re-executed.
+- **Idempotent side effects.** The step that was running when the crash hit runs again. Anything it does to the outside world must be safe to repeat.
+
+The same mechanism serves two cases. A crash stops a run by accident. A human approval stops it on purpose and may last a day. Both need the state on disk, not in a process's memory.
+
+## Example
+
+A four-step run, checkpointed after each step, with a crash during step 3:
+
+```text
+thread_id = refund-8812
+
+ckpt 0  input applied                 next: read_invoice
+ckpt 1  invoice = {...}               next: check_contract
+ckpt 2  contract_ok = true            next: request_approval
+        request_approval -> interrupt, run paused (hours)
+        manager approves -> resume
+ckpt 3  approved = true               next: pay
+        pay: POST /payments  Idempotency-Key: refund-8812-pay   -> 201
+        *** worker killed by deploy before ckpt 4 is written ***
+
+new worker: load latest ckpt for refund-8812  -> ckpt 3, next: pay
+        pay reruns from its first line
+        POST /payments  Idempotency-Key: refund-8812-pay   -> 200 (original result replayed)
+ckpt 4  payment_id = pay_51x          next: END
+```
+
+Steps 1 to 3 did not re-run, so no LLM calls were repaid and the manager was not asked again. The payment step did re-run, and the idempotency key made the second call return the first result instead of paying twice.
+
+## Interview answer
+
+"I make agent runs durable by checkpointing state after every step to Postgres, keyed by thread ID, so any worker can resume from the last completed step. That covers crashes and human approvals the same way: an approval is just a deliberate pause, and the resume can land a day later on a different pod. The rule that makes it safe is that the interrupted step re-runs from its start, so every side effect must be idempotent: I derive an idempotency key from the run ID and step, and the downstream API or my own outbox table dedupes on it. Non-deterministic work, like LLM calls, happens inside steps so its result is recorded and not regenerated on replay. For deploys, in-flight runs keep running on the version they started with, either by rainbow deploys or by versioning the state schema and graph. LangGraph checkpointers give me this for agents. For long business workflows I'd use a durable execution engine like Temporal."
+
+## Under the hood
+
+**Where checkpoints fall.** In LangGraph a checkpoint is written after every super-step: one tick in which all scheduled nodes run, possibly in parallel. If one of several parallel nodes fails, the successful nodes' writes are kept as pending writes, and only the failed node re-runs. Resume by invoking the same thread with no new input:
+
+```python
+config = {"configurable": {"thread_id": "refund-8812"}}
+graph.invoke(None, config)   # continue from the latest checkpoint
+# graph.invoke(new_input, config) would start a new run on the thread instead
+```
+
+<LgCrashResume />
+
+The widget runs a three-step pipeline and lets you fail the middle step two ways. If a node raises while the process lives, any checkpointer resumes. If the process is killed, only a database-backed checkpointer resumes: an in-memory saver loses everything with the process.
+
+**Durability modes.** LangGraph lets you choose how eagerly checkpoints are written: `"sync"` persists each checkpoint before the next step starts (safest), `"async"` persists while the next step runs (faster, small risk on crash), and `"exit"` persists only when the run ends (fastest, but a mid-run crash cannot resume).
+
+**The re-run rule.** A checkpoint sits between steps, never inside one. Whatever the interrupted step did before the crash can happen again. Three ways to handle it:
+
+1. **Idempotency keys.** Derive a stable key from `run_id + step_name`, send it to APIs that support it (payments usually do), or record it in your own table with a unique constraint before acting.
+2. **Small side-effect steps.** Put each external action in its own step right after the decision, so little work repeats.
+3. **Record non-deterministic results.** Wrap LLM calls, random IDs and current-time reads in steps (LangGraph tasks, Temporal activities) so replay reuses the recorded value.
+
+```python
+def pay(state):
+    key = f"{state['run_id']}-pay"
+    # Payments API dedupes on the key: a retry returns the original charge.
+    resp = payments.create(amount=state["amount"], vendor=state["vendor"],
+                           idempotency_key=key)
+    return {"payment_id": resp.id}
+```
+
+**Temporal-style durable execution.** Engines such as Temporal record an event history for every workflow. Workflow code must be deterministic. Side effects, including LLM and tool calls, run as activities with retry policies. After a crash, a worker replays the workflow code against the history: completed activities return their recorded results instead of running again. Activities can still run more than once (at-least-once), so they need idempotency too. A workflow can wait on a timer or a human signal for days without holding a process. The agent-framework version of this is the checkpointer plus interrupt. See [Long-running tasks and workflows](/courses/system-design-interviews/long-running-tasks-and-workflows).
+
+**Deploying while runs are in flight.** A paused run holds state written by old code. If the new code renames a node or a state field, the resume breaks or, worse, does the wrong thing. Options:
+
+- **Rainbow deploys.** Keep old versions serving their in-flight runs while new runs go to the new version, and shift traffic gradually. Anthropic's research system does this so deploys do not break long-running agents.
+- **Versioned state.** Store a `graph_version` in the state and keep resume compatible: add fields with defaults, do not rename nodes in place, migrate old checkpoints explicitly.
+- **Engine versioning.** Temporal offers patching and worker versioning so old histories replay against compatible code.
+
+## Numbers to know
+
+- **Checkpoints per run:** at least one per step. A one-node chat turn in LangGraph writes three (input, input applied, node done).
+- **Wasted spend from restarts:** runs × crash rate × steps completed before the crash × cost per step. 10,000 runs a day, 4% crashing at step 20, $0.03 a step = $240 a day thrown away.
+- **Approval waits:** plan for hours to days. Never hold a process, connection or lock across one.
+- **State size:** every checkpoint stores the state. Keep blobs (PDFs, large tool outputs) in object storage and put a reference in state.
+- **Retention:** checkpoints accumulate per step per thread. Delete or archive finished threads on a schedule.
+- **Idempotency key lifetime:** keep keys at least as long as the longest possible resume window, which includes approvals.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| No persistence, restart on failure | Simplest | Repays every LLM call, repeats side effects | Short, read-only, cheap runs |
+| In-memory checkpointer | Resume after exceptions, fast | Lost on process death or deploy | Tests, notebooks |
+| Database checkpointer (Postgres) | Survives crashes, any worker can resume | Write per step, storage growth | Production agents with tools or approvals |
+| Durable execution engine (Temporal and similar) | Retries, timers, signals, versioning, visibility | New platform to run, determinism rules | Multi-day business workflows around agents |
+| Queue plus job table | Familiar infrastructure | You build resume logic yourself | Simple multi-step batch jobs |
+
+## Failure modes
+
+- **Double side effect after resume.** A duplicate email or charge appears after a crash. The step re-ran without an idempotency key. Fix: keys derived from run and step, enforced by the API or a unique constraint.
+- **Resume starts from scratch.** The code passes the original input again instead of resuming the thread. In LangGraph pass `None` as input on the same `thread_id`.
+- **Pending approvals vanish after deploy.** An in-memory checkpointer, or a second process that cannot see the first one's state. Fix: shared durable checkpointer.
+- **Resume crashes on new code.** `KeyError` or "unknown node" when old paused runs resume after a release. Fix: version the state, keep old node names, or route old runs to the old version.
+- **Replay diverges.** On a Temporal-style engine, workflow code that reads the clock or calls an LLM directly gives a different path on replay and fails with a non-determinism error. Fix: move that work into activities.
+- **Checkpoint table grows without bound.** Storage alarms months later. Fix: retention jobs and smaller state.
+
+## Likely follow-ups
+
+**How would you make an agent resumable after a crash, or after an approval that takes a day?**
+Checkpoint state after each step in a shared database keyed by thread ID, and resume from the latest checkpoint on any worker. Treat the approval as an interrupt that saves state and ends the request, then resume when the decision arrives. Make every side effect idempotent because the interrupted step re-runs.
+
+**What exactly re-runs on resume?**
+The step that was in progress when the crash or interrupt happened, from its first line. Completed steps are skipped and their outputs come from the checkpoint. With parallel steps, only the failed ones re-run.
+
+**How do you deploy a breaking change while runs are paused?**
+Keep old runs on old code (rainbow deploy or version routing) until they drain, or make the new code read the old state shape. Add state fields with defaults and avoid renaming nodes in place.
+
+**When would you pick Temporal over a LangGraph checkpointer?**
+When the agent is one part of a long business process with timers, retries across many services, and audit needs, or when you already run Temporal. For an agent loop with tools and approvals, a database checkpointer is usually enough.
+
+## Common wrong answers
+
+- **"Just retry the whole run."** That repays every LLM call, re-asks humans and repeats side effects. Resume from the last checkpoint.
+- **"Checkpointing makes tools exactly-once."** It gives at-least-once for the interrupted step. Exactly-once effects need idempotency.
+- **"Keep the process waiting for the approval."** Processes restart and connections time out. Persist and resume.
+- **"Deploys don't affect agents."** Paused runs carry old state into new code. Plan versioning.
+
+## Takeaway
+
+Checkpoint every step to shared storage, resume from the last one, and make every side effect idempotent because the interrupted step always runs again. Version state so deploys do not break paused runs.
+
+## Further reading
+
+- [LangGraph durable execution](https://docs.langchain.com/oss/python/langgraph/durable-execution)
+- [Temporal, Workflow definition and determinism](https://docs.temporal.io/workflow-definition)
+- [Anthropic, How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)

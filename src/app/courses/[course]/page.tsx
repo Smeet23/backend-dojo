@@ -41,7 +41,15 @@ async function CourseBody({ courseId }: { courseId: string }) {
   const { course, lectures } = getCourse(courseId)!;
   return (
     <div>
-      <Link href="/" className="text-sm text-muted hover:text-text">← All courses</Link>
+      <Link href={course.archived ? "/archive" : "/"} className="text-sm text-muted hover:text-text">
+        {course.archived ? "← Archive" : "← All tracks"}
+      </Link>
+      {course.archived && (
+        <p className="mt-4 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-muted">
+          Archived course. Its interview-relevant material now lives in the{" "}
+          <Link href="/" className="text-accent underline underline-offset-2">tracks</Link>; progress here is kept.
+        </p>
+      )}
       <h1 className="mt-4 text-3xl font-semibold tracking-tight sm:text-4xl">{course.title}</h1>
       <p className="mt-2 max-w-xl text-muted">{course.summary}</p>
       {course.playlistUrl && (

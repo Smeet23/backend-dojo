@@ -1,0 +1,214 @@
+Building an MCP server is mostly ordinary Python: typed functions with good docstrings. The interview signal is in the details: tool errors versus protocol errors, stdout discipline, a stable tool list, and how you test it. The code below uses the official MCP Python SDK v2 (2.0.0 shipped on 2026-07-28, the same day as the spec revision it implements; 2.3.0 is current as of December 2026).
+
+## Three agents want the same notes API
+
+Your team keeps runbooks in a small notes service. The on-call agent, the coding assistant and a Slack bot all want to read them. Last quarter each team wrote its own `get_note` function tool, and they disagree on error handling. You will replace all three with one MCP server that has one tool and one resource, and that any MCP host can launch or call.
+
+## What it means
+
+A minimal server needs four decisions:
+
+1. **Primitives.** A **tool** for what the model decides to fetch (`get_note`). A **resource** for context the host can attach (`notes://titles`). See [MCP primitives](/courses/agents-mcp/mcp-primitives).
+2. **Schemas.** The SDK builds `inputSchema` from type hints and `outputSchema` from the return type, so types are your contract.
+3. **Errors.** Failures the model can fix come back as a tool result with `isError: true`. Broken requests are JSON-RPC protocol errors.
+4. **Transport.** `stdio` for a local process the host launches, Streamable HTTP for a shared service. Same code, different `run()` call (see [transports](/courses/agents-mcp/mcp-transports-and-stateless-spec)).
+
+## Example
+
+The server, in one file:
+
+```python
+# notes_server.py   (uv add "mcp[cli]"  -> MCP Python SDK v2)
+import logging
+from typing import TypedDict
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+logging.basicConfig(level=logging.INFO)   # StreamHandler writes to stderr by default
+log = logging.getLogger("notes")
+
+mcp = MCPServer("Notes")
+
+NOTES = {
+    "db-failover": "1. Page DBA. 2. Promote replica. 3. Update DNS.",
+    "deploy-rollback": "Run `make rollback ENV=prod`, then verify /healthz.",
+}
+
+
+class Note(TypedDict):
+    title: str
+    body: str
+
+
+@mcp.tool()
+def get_note(title: str) -> Note:
+    """Return one runbook note by its exact title, e.g. 'db-failover'."""
+    if title not in NOTES:
+        raise ToolError(f"No note titled {title!r}. Known titles: {', '.join(sorted(NOTES))}.")
+    log.info("get_note title=%s", title)
+    return {"title": title, "body": NOTES[title]}
+
+
+@mcp.resource("notes://titles")
+def titles() -> str:
+    """Every note title, one per line."""
+    return "\n".join(sorted(NOTES))
+
+
+if __name__ == "__main__":
+    mcp.run()   # no argument = stdio
+```
+
+Because `get_note` returns a `TypedDict`, the tool gets an `outputSchema`, and successful results carry `structuredContent` as well as text. A client using the same SDK:
+
+```python
+# client.py
+import asyncio
+from mcp import Client, StdioServerParameters
+
+server = StdioServerParameters(command="uv", args=["run", "notes_server.py"])
+
+
+async def main() -> None:
+    async with Client(server) as client:            # spawns the subprocess
+        listed = await client.list_tools()
+        print([t.name for t in listed.tools])        # ['get_note']
+
+        ok = await client.call_tool("get_note", {"title": "db-failover"})
+        print(ok.is_error, ok.structured_content)    # False {'title': 'db-failover', 'body': ...}
+
+        miss = await client.call_tool("get_note", {"title": "dbfailover"})
+        print(miss.is_error, miss.content[0].text)   # True  Error executing tool get_note: No note titled ...
+
+        print(await client.read_resource("notes://titles"))
+
+asyncio.run(main())
+```
+
+The model reads the error text, sees the known titles, and retries with `db-failover`. One `raise` gives you a self-correcting agent.
+
+## Interview answer
+
+"I'd use the official Python SDK's `MCPServer`, which was called FastMCP in v1. Each tool is a typed function: type hints become the `inputSchema`, the docstring becomes the description, and a typed return gives an `outputSchema` plus `structuredContent`. Static context like a list of titles is a resource, not a tool. For errors, anything the model can fix, like a bad title or an out-of-range date, I raise as a tool error. That comes back as a normal result with `isError: true` and a message that says how to fix it. Protocol errors are for broken requests like an unknown tool, and the model usually never sees them. On stdio, stdout is reserved for JSON-RPC, so all logging goes to stderr. I register tools in a fixed order, because the spec says `tools/list` should be deterministic, which keeps the host's prompt cache warm. I test with an in-memory client in pytest, then poke at it in the MCP Inspector before wiring it into a real host."
+
+## Under the hood
+
+**Two kinds of error.** The spec separates them:
+
+```json
+// Tool execution error: a result. The model reads it and can self-correct.
+{"jsonrpc": "2.0", "id": 4, "result": {"resultType": "complete",
+  "content": [{"type": "text", "text": "Error executing tool get_note: No note titled 'dbfailover'..."}],
+  "isError": true}}
+
+// Protocol error: no result. For malformed requests, unknown tools, server faults.
+{"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "Unknown tool: get_notes"}}
+```
+
+Input validation failures (wrong date format, value out of range) belong in tool execution errors, so the model can fix its arguments. The spec says clients SHOULD pass tool execution errors to the model and MAY pass protocol errors.
+
+In SDK v2 that maps to three cases:
+
+- `raise ToolError("...")` → `isError: true` with your message, logged as one INFO line.
+- Any other exception → `isError: true` with a generic `Error executing tool <name>`, plus a traceback in your log. The model learns only that it failed.
+- `raise MCPError(...)` → a JSON-RPC protocol error. No result, nothing for the model.
+
+Never `return` an error string. It arrives with `isError: false`, so the model and your metrics both treat it as success.
+
+**stdout is the protocol.** Over stdio, each line on stdout must be one JSON-RPC message. A stray `print` corrupts the stream and the host drops the connection. Python's `logging` writes to stderr by default. Protocol-level logging (`ctx.info()` and similar) is deprecated in 2026-07-28 and in SDK v2.
+
+**Deterministic tool listing.** As of 2026-07-28, servers SHOULD return `tools/list` in the same order when the tool set has not changed. Hosts put tool definitions near the top of the prompt, so a reordered list changes the prefix and misses the [prompt cache](/courses/llm-fundamentals/prompt-caching). Register tools statically at import time. Don't build the list from a set or from per-request config.
+
+**State.** The 2026-07-28 core has no sessions, so don't keep per-connection state in globals. If a workflow needs state, return a random handle such as `draft_8f3c...` and take it as an argument, bound to the authenticated user.
+
+**Running it.**
+
+```bash
+uv run mcp dev notes_server.py                                    # opens the MCP Inspector
+uv run mcp run notes_server.py                                    # stdio, as a host would launch it
+uv run mcp run notes_server.py --transport streamable-http         # http://127.0.0.1:8000/mcp
+npx @modelcontextprotocol/inspector                               # Inspector web UI on its own (also --cli)
+```
+
+The **MCP Inspector** is the official debugging UI. It has a tab per primitive, builds argument forms from your schemas, and shows each call's result, so you can check error results and structured output by hand.
+
+**Testing in code.** The SDK's `Client` accepts the server object itself and connects in memory, with no process or port:
+
+```python
+import pytest
+from mcp import Client
+from notes_server import mcp
+
+@pytest.mark.anyio
+async def test_unknown_title_is_tool_error() -> None:
+    async with Client(mcp) as client:
+        result = await client.call_tool("get_note", {"title": "nope"})
+        assert result.is_error
+        assert "Known titles" in result.content[0].text
+```
+
+**The client side in an agent.** A host's job is: start or connect to each server, `tools/list`, convert each tool to the model provider's function-calling format, and route the model's tool calls back as `tools/call`. Framework adapters do this for you. For example, `langchain-mcp-adapters` turns every MCP tool into a LangChain tool, so a LangGraph `ToolNode` can run local and MCP tools in one list. Those adapters are async, so your graph nodes must be `async def` too. With the SDK's `Client`, a stdio server stays alive for the whole `async with` block. Some adapters open a fresh connection per tool call by default, which relaunches a stdio server every time.
+
+## Numbers to know
+
+- **SDK versions:** Python SDK 2.0.0 shipped 2026-07-28. 2.3.0 is current as of Dec 2026. It serves 2026-07-28 and older handshake-era clients from one app.
+- **v1 → v2 rename:** `mcp.server.fastmcp.FastMCP` became `mcp.server.MCPServer`. The old import path is removed, with no alias.
+- **Default HTTP endpoint:** `http://127.0.0.1:8000/mcp`.
+- **Tool names:** SHOULD be 1 to 128 characters from `A–Z a–z 0–9 _ - .`.
+- **Unknown tool:** JSON-RPC `-32602`.
+- **stdio child environment:** the SDK client passes only an allow-list (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER` on POSIX). Pass API keys explicitly with `env=`.
+- **Respawn cost, worked:** 40 tool calls against a stdio server that takes 0.8 s to start cost 32 s if relaunched per call, versus 0.8 s if kept alive.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Official SDK `MCPServer` | Spec-tracking, schemas from types, both eras served | Fewer extras such as middleware | Default choice for a Python server |
+| Standalone FastMCP project | Extra features such as auth helpers and proxies | A separate project to track against the spec | You need its specific features |
+| Low-level SDK server | Full control over every handler | Much more code to write | Unusual protocol needs, custom dispatch |
+| Raise `ToolError` | Model reads a precise, fixable message | You must write good messages | Expected failures: not found, bad input |
+| Let exceptions propagate | No code | Model sees a generic failure only | Truly unexpected bugs |
+
+## Failure modes
+
+These are the classic connection failures, with what to check:
+
+- **Server exits or hangs at startup.** Wrong interpreter, a relative path, or a missing package in the environment the host uses. Check: run the exact `command` and `args` yourself in a terminal, and use absolute paths.
+- **Works alone, breaks under a host.** Something prints to stdout. Check: grep for `print(` and route logs to stderr.
+- **Missing API key in the server.** The SDK's stdio client does not inherit your environment. Fix: pass it with `env=`.
+- **Tools load but the model never picks them.** Vague names or descriptions. Check: print each tool's name and description and read them as the model will.
+- **The model loops on the same failing call.** Errors are generic, either returned as strings or raised as plain exceptions. Fix: `ToolError` with the valid options in the message.
+- **HTTP 401 or 403 from a remote server.** Missing token or wrong scopes. See [MCP auth](/courses/agents-mcp/mcp-auth).
+- **4xx only after deploying the HTTP server.** The SDK's DNS-rebinding protection accepts only localhost `Host` headers by default. Fix: configure transport security with your real hostname.
+
+## Likely follow-ups
+
+**When does an error become `isError` and when a protocol error?**
+If the model could fix it by changing its arguments or trying something else, it is a tool error with `isError: true`. If the request itself is invalid, such as an unknown tool name or a malformed message, or the server is broken, it is a JSON-RPC error. Input validation failures count as tool errors, so the model can correct them.
+
+**Why does tool order matter?**
+Tool definitions sit in the prompt prefix. If the order changes between calls, the prefix changes and prompt caching misses, which raises cost and time to first token. The 2026-07-28 spec says servers SHOULD list tools deterministically.
+
+**How do you test an MCP server?**
+Unit-test the functions directly. Then use in-memory `Client(mcp)` tests to check schemas, `isError` and `structuredContent` through the real protocol. Use the Inspector for manual checks, and run one end-to-end test through the stdio launch command a host will use.
+
+**How would you ship this to other teams?**
+Serve the same `mcp` object over Streamable HTTP as stateless replicas behind a load balancer, put OAuth in front, and publish the URL. Version tool changes carefully, because hosts may pin or hash tool definitions (see [MCP security](/courses/agents-mcp/mcp-security)).
+
+## Common wrong answers
+
+- **"Return the error message as the tool's output."** It arrives with `isError: false`. Raise a tool error.
+- **"Print debug output, the host will ignore it."** On stdio, stdout is the protocol channel.
+- **"`from mcp.server.fastmcp import FastMCP`."** That is SDK v1. In v2 it is `from mcp.server import MCPServer`.
+- **"Keep per-user state in a dict keyed by connection."** There are no sessions in 2026-07-28. Use explicit handles bound to the user.
+
+## Takeaway
+
+Typed functions become tools, `ToolError` makes failures fixable, stderr keeps stdio clean, and a fixed tool order keeps caches warm. Test it in memory, then in the Inspector.
+
+## Further reading
+
+- [MCP Python SDK documentation](https://py.sdk.modelcontextprotocol.io/)
+- [MCP spec 2026-07-28: Tools, error handling](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+- [MCP Inspector](https://github.com/modelcontextprotocol/inspector)

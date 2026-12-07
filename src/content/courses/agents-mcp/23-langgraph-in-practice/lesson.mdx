@@ -1,0 +1,186 @@
+import { LgInterruptFlow } from "@/components/widgets/LgInterruptFlow";
+
+Many Indian AI engineer postings name LangGraph, so some loops include a framework-fluency round: "build this in LangGraph" or "explain how LangGraph resumes a paused run". This lesson is the condensed version: state, reducers, edges, checkpointers and interrupts, with the details interviewers probe.
+
+## A refund agent that must wait for a human
+
+A D2C brand's support agent can look up orders and issue refunds. Refunds above ₹2,000 need a finance reviewer, who may answer in ten minutes or the next morning. The service deploys several times a day. The interviewer asks you to sketch it in LangGraph and explain what happens to the paused run during a deploy.
+
+## What it means
+
+**LangGraph** is a low-level orchestration runtime for long-running, stateful agents. You describe the app as a graph:
+
+- **State.** A typed object (usually a `TypedDict`) that every node can read. It is the shared memory of one run.
+- **Nodes.** Plain Python functions. Each takes the state and returns a **partial update**: only the keys it changed.
+- **Edges.** Which node runs next. **Conditional edges** route on the state, and an edge pointing backwards makes a loop.
+- **Reducers.** Per-key rules for merging an update into the existing value. The default is replace.
+- **Checkpointer.** Saves the state after every super-step under a `thread_id`, so a run can stop and continue later.
+- **Interrupt.** `interrupt(payload)` pauses the run inside a node. `Command(resume=value)` continues it, and `value` becomes the return value of `interrupt()`.
+
+LangGraph does not require LangChain. LangChain's prebuilt `create_agent` runs on top of LangGraph.
+
+## Example
+
+A tool-calling agent with an approval gate inside the refund tool:
+
+```python
+from typing import Annotated, TypedDict
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import AnyMessage
+from langchain_core.tools import tool
+from langgraph.graph import StateGraph, START
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.types import interrupt, Command
+from langgraph.checkpoint.postgres import PostgresSaver
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]  # append, replace by id
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """Return status, amount and delivery date for an order id like 'ORD-8812'."""
+    return orders.get(order_id)
+
+@tool
+def issue_refund(order_id: str, amount_inr: int) -> str:
+    """Refund an order. Amounts above 2000 INR need a human reviewer."""
+    if amount_inr > 2000:
+        decision = interrupt({"action": "issue_refund", "order_id": order_id, "amount_inr": amount_inr})
+        if decision != "approve":
+            return f"Refund not issued: reviewer said {decision!r}"
+    payments.refund(order_id, amount_inr, idempotency_key=f"refund:{order_id}")  # after the interrupt
+    return "Refund issued"
+
+tools = [lookup_order, issue_refund]
+llm = init_chat_model(MODEL).bind_tools(tools)
+
+def agent(state: State) -> dict:
+    return {"messages": [llm.invoke([SYSTEM, *state["messages"]])]}
+
+builder = StateGraph(State)
+builder.add_node("agent", agent)
+builder.add_node("tools", ToolNode(tools))
+builder.add_edge(START, "agent")
+builder.add_conditional_edges("agent", tools_condition)  # tool calls -> "tools", else END
+builder.add_edge("tools", "agent")                       # the loop
+
+with PostgresSaver.from_conn_string(DB_URI) as checkpointer:
+    checkpointer.setup()                                  # creates tables once
+    graph = builder.compile(checkpointer=checkpointer)
+```
+
+Running it:
+
+```python
+config = {"configurable": {"thread_id": "ticket-4471"}}
+out = graph.invoke({"messages": [("user", "ORD-8812 arrived broken, refund 3499")]}, config)
+out["__interrupt__"]   # [Interrupt(value={'action': 'issue_refund', 'order_id': 'ORD-8812', 'amount_inr': 3499})]
+
+# Next morning, from the reviewer's approval endpoint, possibly on another pod:
+graph.invoke(Command(resume="approve"), config)
+```
+
+The first `invoke` returns with the run paused and the checkpoint in Postgres. No process waits. The second call loads the checkpoint for `ticket-4471`, re-runs the `tools` node, and this time `interrupt()` returns `"approve"`.
+
+## Interview answer
+
+"In LangGraph I define a typed state, nodes that return partial updates, and edges, including a conditional edge from the model node to a tool node and back. The `messages` key uses the `add_messages` reducer so updates append instead of replace. I compile with a Postgres checkpointer, which saves state after every super-step under a `thread_id`. For approvals I call `interrupt()` with the exact action, which pauses the run and frees the process. The approval endpoint resumes with `Command(resume=...)` on the same thread, from any pod. On resume the node re-runs from its first line, so anything before the interrupt must be idempotent, and the side effect goes after it with an idempotency key."
+
+## Under the hood
+
+**Execution model.** LangGraph's runtime is inspired by Google's Pregel. A run proceeds in **super-steps**: every active node runs, all their updates are applied through each key's reducer, then the next nodes activate. Parallel nodes share one super-step, sequential nodes take one each. The run ends when no node is active and no messages are in transit.
+
+**Reducers matter for parallel writes.** If two nodes in the same super-step write the same key and that key has no reducer, LangGraph raises `InvalidUpdateError`, because it cannot choose between them.
+
+```python
+import operator
+class ReviewState(TypedDict):
+    essay: str                                   # replace (default)
+    scores: Annotated[list[int], operator.add]   # three graders append in one super-step
+    messages: Annotated[list[AnyMessage], add_messages]
+```
+
+`add_messages` beats `operator.add` for chat: it converts dicts to message objects, assigns ids, replaces a message with a matching id and supports `RemoveMessage`. That is how trimming and human edits work.
+
+**Checkpoints and threads.** A checkpoint is a snapshot of the state plus the pending tasks, saved after each super-step. The `thread_id` in `config["configurable"]` selects the thread. Pass only the new message on each turn; the checkpointer loads the history. Useful calls:
+
+- `graph.get_state(config)` returns the latest snapshot, including `next` (the nodes waiting to run).
+- `graph.get_state_history(config)` lists past checkpoints for replay or time travel.
+- `graph.update_state(config, values)` edits state before resuming, for example to fix a wrong tool argument.
+
+**Interrupt rules** (from the LangGraph docs):
+
+- A checkpointer and a `thread_id` are required. A new thread id starts an empty state.
+- On resume, the node restarts **from its beginning**, not from the `interrupt()` line.
+- Code before `interrupt()` must be idempotent. Put inserts, payments and emails after it.
+- Do not wrap `interrupt()` in a bare `try/except`. It works by raising a special exception.
+- Keep multiple interrupts in one node in a fixed order, since resume values are matched by index.
+- Payloads must be JSON-serializable.
+
+Toggle the checkpointer and the side-effect position below to see the two classic bugs: no checkpointer means nowhere to save the pause, and an audit insert before `interrupt()` runs twice.
+
+<LgInterruptFlow />
+
+**Other routing tools.** `Send(node, arg)` fans out one node per item when the count is known only at run time. A node can return `Command(goto="node", update={...})` to update state and route in one step. A compiled graph can be a node in another graph (a subgraph), which is how supervisor-style multi-agent systems are built.
+
+**Loop limits.** `recursion_limit` in the run config caps super-steps per run and raises `GraphRecursionError` when exceeded. Set it deliberately for agent loops (see [The agent loop](/courses/agents-mcp/the-agent-loop)).
+
+## Numbers to know
+
+- **Default recursion limit.** 10,007 super-steps since LangGraph 1.1.4 (10,000 in 1.0.6 to 1.1.3). Older tutorials say 25. For an agent loop, set something like 25 to 50 yourself.
+- **One checkpoint per super-step.** A 6-turn tool loop writes about 12 checkpoints. Plan Postgres growth and a pruning policy.
+- **History cost.** With 100-token messages, turn t sends about (2t − 1) × 100 input tokens. Over 20 turns the model reads 100 × (1 + 3 + … + 39) = 40,000 tokens in total.
+- **Checkpointers.** `InMemorySaver` for tests, `SqliteSaver` for one machine, `PostgresSaver` for production (package `langgraph-checkpoint-postgres`).
+- **Version.** `langgraph` 1.2.x on PyPI as of 2026-12-07. LangGraph reached 1.0 in October 2025.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Prebuilt `create_agent` | Least code, still has checkpointer and interrupts | Less control over steps and routing | Standard model-plus-tools loops |
+| Hand-built `StateGraph` | Explicit nodes, custom routing, approval points anywhere | More code to write and test | Workflows with fixed stages or several gates |
+| `interrupt()` inside the tool | Approval sits next to the side effect | Tool code re-runs on resume | One risky tool among many |
+| Static breakpoint (`interrupt_before=["tools"]`) | No code change in tools | Pauses on every tool call, not only risky ones | Debugging, or when every tool needs review |
+| `InMemorySaver` | Zero setup, fast tests | Lost on restart | Notebooks and unit tests only |
+| `PostgresSaver` | Survives deploys, shared across pods | Storage growth, a DB dependency | Any production thread |
+
+## Failure modes
+
+- **Bot forgets between turns.** No checkpointer, or a new `thread_id` per request. Fix: compile with a checkpointer and derive the id from the conversation, such as `f"{user_id}:{conversation_id}"`.
+- **Duplicate side effects after approval.** An insert or charge placed before `interrupt()` runs again on resume. Symptom: two audit rows or two refunds per approval. Fix: move it after the interrupt and add an idempotency key.
+- **Resume does nothing.** The approval endpoint resumes a different `thread_id`. Symptom: the original thread stays paused forever. Fix: store the thread id with the pending approval and resume that one.
+- **`InvalidUpdateError` on fan-out.** Parallel nodes write a key with no reducer. Fix: add `operator.add` or a custom reducer.
+- **Duplicated history.** The client sends the full message list and the checkpointer also loads it. Fix: send only the new message.
+- **Runaway loop.** The model keeps calling tools. Symptom: high cost per thread, then `GraphRecursionError`. Fix: a low `recursion_limit`, plus loop detection on repeated identical tool calls.
+
+## Likely follow-ups
+
+**What happens to a paused run during a deploy?**
+Nothing is running, so nothing is lost. The checkpoint sits in Postgres. When the reviewer approves, any new pod loads the thread and resumes. The new code must still understand the old state schema, so state changes need to be backward compatible.
+
+**Why does the node re-run on resume, and what does that imply?**
+LangGraph restores the checkpoint taken before the node and runs the node again, and `interrupt()` now returns the resume value instead of pausing. So the node must be safe to re-run up to the interrupt: reads and upserts are fine, inserts and payments are not.
+
+**How do you let a reviewer edit the action instead of only approving?**
+Resume with a structured value such as `{"decision": "edit", "amount_inr": 2500}` and have the tool use the edited arguments. Alternatively call `update_state` to rewrite the pending tool call, then resume. Either way, log the original and edited action for audit.
+
+**How do you test a LangGraph app without paying for model calls?**
+Swap in a fake chat model with scripted replies and an `InMemorySaver`, then assert on `get_state(config).values`. Test routing, reducers and interrupt-resume paths deterministically, and keep real-model behavior for the eval suite.
+
+## Common wrong answers
+
+- **"`interrupt()` resumes from the line where it paused."** The whole node re-runs from its first line.
+- **"The checkpointer saves only at the end of a run."** It saves after every super-step, which is what makes crash recovery and pauses work.
+- **"Pass the whole conversation on every invoke."** With a checkpointer, pass only the new message, or `add_messages` will append duplicates.
+- **"The default recursion limit is 25."** That was true in older versions. Since 1.1.4 it is 10,007, so set your own.
+
+## Takeaway
+
+LangGraph is typed state with reducers, a graph of nodes, and a checkpointer per thread. `interrupt()` plus `Command(resume=...)` turns that into durable approvals, as long as everything before the interrupt is safe to run twice.
+
+## Further reading
+
+- [LangGraph docs: Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- [LangGraph docs: Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)
+- [LangGraph docs: Persistence](https://docs.langchain.com/oss/python/langgraph/persistence)

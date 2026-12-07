@@ -1,0 +1,146 @@
+In a design round the API step gets about five minutes. It should turn each functional requirement into one endpoint, show you know the protocol choices, and plant the hooks (pagination, idempotency, auth) that the deep dives will use.
+
+## Five minutes to define the contract
+
+You are designing Ticketmaster. Requirements are done: users can view events, search events and book tickets. The interviewer says "Let's see the API." One candidate writes `POST /bookTicket` with a `userId` in the body and an unbounded list endpoint. Another writes three resource endpoints, takes the user from the token, cursor-paginates the list and puts an idempotency key on the booking. The second one has already answered three deep-dive questions before they are asked.
+
+## What it means
+
+The **API step** defines the contract between clients and your system. Each endpoint maps to a functional requirement, and the high-level design is then built one endpoint at a time.
+
+Three API styles come up:
+
+- **REST.** Resources as plural nouns (`/events`, `/bookings`), HTTP methods as verbs, status codes for outcomes. The interview default.
+- **GraphQL.** One endpoint and a typed schema. The client asks for exactly the fields it needs, across related objects, in one round trip.
+- **gRPC.** Remote procedure calls defined in Protobuf, over HTTP/2, with code-generated clients and built-in streaming. Usually for internal service-to-service calls.
+
+Four patterns show up in almost every design: **pagination** for anything that grows, **idempotency** for writes that clients retry, **versioning** so the API can evolve, and **auth from the token** rather than from the request body. The full REST treatment is in [REST API design](/courses/backend/rest-api-design).
+
+## Example
+
+Ticketmaster, as you would write it on the board.
+
+```http
+GET /v1/events/{event_id}
+-> 200 { "id": "evt_9", "name": "...", "venue": {...}, "starts_at": "..." }
+
+GET /v1/events?query=coldplay&city=mumbai&limit=20&cursor=eyJpZCI6ImV2dF85In0
+-> 200 { "items": [ ...20 events... ], "next_cursor": "eyJpZCI6ImV2dF8yOSJ9" }
+
+POST /v1/bookings
+Authorization: Bearer <token>
+Idempotency-Key: 8f14e45f-ea2b-4c1e-9d1a-0b6c3e7a2f11
+{ "event_id": "evt_9", "ticket_ids": ["tkt_101", "tkt_102"] }
+-> 201 { "id": "bkg_77", "status": "reserved", "expires_at": "..." }
+-> 409 if a ticket is already held by someone else
+```
+
+Choices worth saying out loud:
+
+- **No `user_id` in the body.** The server reads it from the verified token. Otherwise any client could book as anyone.
+- **Cursor pagination on search,** because results are large and change while users scroll.
+- **Idempotency key on the booking,** because a mobile client that times out will retry, and a retry must not book twice.
+- **`/v1` in the path,** the simplest versioning scheme to explain.
+- **409 Conflict** for a held ticket, so the client can tell "someone else got it" from "server broke".
+
+## Interview answer
+
+"I write one endpoint per functional requirement, REST by default, with plural resources and the user taken from the auth token, never the body. Every list endpoint is paginated, with a cursor when the data is large or changing. Every write a client might retry, especially payments and bookings, takes an idempotency key, and the server stores and replays the first result. I version in the path with /v1 and only make additive changes within a version. I pick GraphQL when many clients need different shapes of nested data, and gRPC for internal service-to-service calls where typed contracts, low overhead and streaming matter. For real-time pushes I add WebSockets or SSE separately."
+
+## Under the hood
+
+**Methods and idempotency.** Per HTTP semantics (RFC 9110), GET, PUT and DELETE are idempotent: repeating them has the same effect as doing them once. POST is not, and PATCH is not guaranteed to be. That is why creates are the dangerous retry.
+
+**Idempotency keys.** The client generates a unique key per logical operation and sends it on every retry. The server stores the key with the result:
+
+```text
+on POST /bookings with key K (scoped to the caller):
+  if K exists and finished   -> return the stored status and body
+  if K exists and in flight  -> 409, client retries later
+  else insert K as in-flight (unique constraint), do the work,
+       store the response under K, return it
+```
+
+Stripe follows this pattern and lets keys be pruned after they are at least 24 hours old. Full treatment in [Idempotent APIs and optimistic concurrency](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency).
+
+**Offset vs cursor pagination.**
+
+```sql
+-- Offset: page 5,000 of 20 items
+SELECT * FROM events ORDER BY id LIMIT 20 OFFSET 99980;
+-- the database walks 99,980 rows only to discard them
+
+-- Cursor (keyset): continue after the last id the client saw
+SELECT * FROM events WHERE id > 'evt_29' ORDER BY id LIMIT 20;
+-- an index seek, then 20 rows, at any depth
+```
+
+Offset cost grows with depth, and inserts during scrolling shift rows, so users see duplicates or skip items. A cursor encodes the position, usually the sort key plus a unique tiebreaker. It stays fast and stable, but it cannot jump to page 500. Make the cursor opaque (base64) so you can change its contents later.
+
+**REST vs GraphQL vs gRPC.**
+
+- **GraphQL's N+1 problem.** A query for 20 events with each venue resolves the venue field once per event: 1 query for events plus 20 for venues. The standard fix is batching with a tool like DataLoader, which collects the 20 venue IDs and issues one `WHERE id IN (...)`. GraphQL also makes HTTP caching harder, because queries usually go as POST to one URL, and it needs field-level authorization and query cost limits.
+- **gRPC** sends compact binary Protobuf over HTTP/2, with multiplexed streams and unary, server, client and bidirectional streaming. Contracts are generated from `.proto` files. Browsers cannot speak native gRPC, so public web clients need gRPC-Web or a REST gateway in front.
+
+**Versioning and evolution.** Adding an optional field or a new endpoint is safe. Removing or renaming a field, changing a type or tightening validation breaks clients. Keep changes additive within `/v1`. Ship `/v2` only for breaking changes, and run both until clients migrate.
+
+**Async and long-running work.** If the work takes seconds or more, return `202 Accepted` with a job resource (`GET /v1/jobs/{id}`) and let the client poll, or push completion by webhook or SSE.
+
+## Numbers to know
+
+- **Time on the API step:** about 5 minutes; usually 2–4 endpoints.
+- **Page size:** default 20–50, with a hard cap such as 100, so no request can ask for a million rows.
+- **Offset cost:** rows read ≈ offset + limit. Page 5,000 at 20 per page reads 100,000 rows.
+- **Idempotency key retention:** Stripe prunes keys after at least 24 hours. Keep keys at least as long as clients retry.
+- **Status codes to use:** 200, 201 Created, 202 Accepted, 400, 401, 403, 404, 409 Conflict, 429 Too Many Requests (with `Retry-After`), 500, 503.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| REST + JSON | Universal, HTTP caching, easy to debug | Over- or under-fetching, many round trips for nested views | Public APIs, the interview default |
+| GraphQL | Client picks fields, one round trip for nested data | N+1 risk, harder caching, query cost limits needed | Many client types with different data needs |
+| gRPC | Typed contracts, compact binary, streaming, HTTP/2 multiplexing | No native browser support, harder to inspect | Internal service-to-service calls |
+| Offset pagination | Simple, jump to any page | Slow at depth, unstable under inserts | Small, slow-changing admin lists |
+| Cursor pagination | Constant cost, stable while data changes | No random page jumps | Feeds, search results, large tables |
+| URL versioning (`/v1`) | Obvious, cache-friendly | URL churn on major versions | Default |
+| Header versioning | Clean URLs | Hidden, easy to forget in tools | Teams with strong client tooling |
+
+## Failure modes
+
+- **Double booking or double charge on retry.** A client times out after the server committed, then retries a POST. Symptom: duplicate rows with the same user and payload seconds apart. Fix: idempotency keys with a unique constraint.
+- **Deep-page timeouts.** Crawlers or "export all" scripts page through with OFFSET. Symptom: database CPU climbs and p99 grows with page number. Fix: cursor pagination and a max page size.
+- **GraphQL N+1.** One list view triggers hundreds of small queries. Symptom: query count per request scales with list length. Fix: DataLoader-style batching and query cost limits.
+- **Broken mobile clients.** A field was renamed in place. Symptom: crash reports from older app versions right after a deploy. Fix: additive changes only, contract tests, new version for breaking changes.
+- **Impersonation.** The server trusts `user_id` from the body. Fix: derive identity from the verified token and authorize every resource access.
+
+## Likely follow-ups
+
+**Why not GraphQL for everything?**
+It shines when many clients need different nested shapes. It costs HTTP caching, adds N+1 and query-cost risks, and needs field-level authorization. For a system with a few well-known screens, REST is simpler to cache, secure and operate.
+
+**How does an idempotency key work when two retries arrive at once?**
+The first request inserts the key as in-flight under a unique constraint. The second insert fails, so it either waits and returns the stored result or gets a 409 to retry later. The work runs exactly once.
+
+**How do you paginate a feed sorted by time?**
+Use a cursor of `(created_at, id)`, with `id` as a tiebreaker for equal timestamps. The query is `WHERE (created_at, id) < (cursor values) ORDER BY created_at DESC, id DESC LIMIT 20`, served by a composite index.
+
+**When would you use gRPC in this design?**
+Between internal services, such as the booking service calling inventory, where typed contracts and low latency matter and both sides are ours. Public and browser clients still get REST through the gateway.
+
+## Common wrong answers
+
+- **"`POST /createBooking` with the user ID in the body."** Verbs belong in methods, and identity comes from the token. Use `POST /bookings`.
+- **"Return all events; the client can filter."** Unbounded lists break at scale. Paginate everything that can grow.
+- **"Retries are safe because the client only retries on errors."** A timeout does not mean the server failed. Without idempotency keys, retried POSTs duplicate work.
+- **"GraphQL is faster than REST."** It can save round trips, but each query can fan out into many backend calls. Speed depends on resolvers and batching.
+
+## Takeaway
+
+One REST endpoint per requirement, identity from the token, cursors on growing lists, idempotency keys on retried writes and `/v1` versioning. Reach for GraphQL or gRPC only with a stated reason.
+
+## Further reading
+
+- [Hello Interview, API design](https://www.hellointerview.com/learn/system-design/core-concepts/api-design)
+- [Stripe API, Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [GraphQL, Performance (batching and the N+1 problem)](https://graphql.org/learn/performance/)

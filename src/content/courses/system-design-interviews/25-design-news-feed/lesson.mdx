@@ -1,0 +1,195 @@
+## The prompt
+
+"Design the home feed for a social network like Facebook, X or Instagram. Users follow other users, and when they open the app they see recent posts from the people they follow."
+
+News feed is reportedly about a fifth of Meta's system design questions (a secondhand Exponent figure), and every major prep list includes it. It tests one idea above all: **fan-out**. Do you do the work when a post is written, pushing it into every follower's feed, or when a feed is read, pulling from every followee? The follow-ups are about the accounts that break each choice: celebrities with tens of millions of followers, and users who follow thousands of accounts. Ranking, pagination and caching fill the rest of the round.
+
+## Requirements
+
+**Functional**
+
+- Create a post (text, optional media).
+- Follow and unfollow users. The graph is asymmetric (X, Instagram), not mutual friendship.
+- View the home feed: posts from followees, newest or ranked first, paginated with infinite scroll.
+- Out of scope unless asked: comments, likes UI, ads, search, notifications.
+
+**Non-functional**
+
+- 500M daily active users; each opens the feed about 10 times a day.
+- Feed load: **p99 under 500 ms**, with the first page under 200 ms at the server.
+- Freshness: a new post appears in followers' feeds within **about 5 seconds** for normal accounts; up to a minute is acceptable.
+- Availability over consistency: a feed missing a post for a few seconds is fine; an error page is not.
+- Skew: average 200 followers, but some accounts have 100M or more.
+
+## Estimates
+
+```text
+Feed reads       = 500M × 10 / 86,400 s          ≈ 58,000 /s   (peak ×3 ≈ 175,000 /s)
+Posts            = 10% of DAU post once a day    = 50M /day ≈ 580 /s
+Fan-out inserts  = 50M × 200 avg followers       = 10B /day ≈ 116,000 /s
+Celebrity post   = 1 post × 100M followers       = 100M inserts for a single write
+Feed cache       = 500M users × 500 post IDs × 8 B ≈ 2 TB of IDs (more with scores and overhead)
+Post storage     = 50M × 1 KB metadata           ≈ 50 GB /day; media goes to object storage + CDN
+```
+
+Reads outnumber posts 100 to 1, so precomputing feeds looks attractive. But one celebrity post costs as much fan-out as about 500,000 normal posts. That single number is why every real system ends up hybrid.
+
+## Core entities and API
+
+Entities: **User**, **Follow** (follower_id, followee_id, created_at), **Post** (post_id, author_id, created_at, text, media_ref), **Feed entry** (user_id, post_id, score).
+
+```http
+POST /v1/posts
+Content-Type: application/json
+
+{ "text": "Shipped the new release", "mediaIds": ["m_81"] }
+
+201 Created
+{ "postId": "p_7351", "createdAt": "2026-12-07T10:00:00Z" }
+```
+
+```http
+PUT /v1/users/u_42/followers/u_7        (u_7 follows u_42)
+DELETE /v1/users/u_42/followers/u_7
+```
+
+```http
+GET /v1/feed?limit=20&cursor=eyJzY29yZSI6MTczMzU2...
+
+200 OK
+{ "items": [ { "postId": "p_7351", "author": {...}, "text": "...", "likeCount": 12 } ],
+  "nextCursor": "eyJzY29yZSI6MTczMzU1..." }
+```
+
+Use an opaque cursor (last score and post ID), not `offset`. New posts arrive at the top while the user scrolls, so offsets show duplicates and skip items.
+
+## High-level design
+
+```text
+                 write path
+client ──▶ Post service ──▶ Posts DB (sharded by post_id) ──▶ Kafka "post.created"
+                                                                   │
+                                                     Fan-out workers (partitioned by author)
+                                                       │ read followers (Graph service)
+                                                       ▼
+                                          Feed cache: Redis sorted set per user
+                                          feed:{user} → (post_id, score), capped at ~800
+                 read path
+client ──▶ Feed service ──▶ 1. read feed:{user} IDs
+                            2. merge recent posts from followed celebrities (pull)
+                            3. rank, filter (deleted, blocked, unfollowed)
+                            4. hydrate: multi-get posts, authors, counts from caches
+                            5. return page + cursor
+```
+
+1. **Post.** The post service writes the post, then publishes `post.created`. Use an outbox so the event is never lost after the write (see [sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes)).
+2. **Fan-out.** Workers read the author's followers in pages from the graph service and insert the post ID into each follower's feed in Redis, trimming to the newest few hundred.
+3. **Read.** The feed service reads the precomputed IDs, merges in posts from followed celebrities pulled at read time, ranks, filters and hydrates.
+4. **Hydrate.** Post bodies, author profiles and counts come from separate caches by batch multi-get, so the feed cache stays small and edits show up everywhere.
+
+## Deep dives
+
+### Fan-out on write, on read, or hybrid
+
+| | Fan-out on write (push) | Fan-out on read (pull) |
+| --- | --- | --- |
+| Work happens | When a post is created | When a feed is opened |
+| Feed read | One cache read: fast | Query every followee's recent posts and merge: slow for users who follow thousands |
+| Post write | One insert per follower | One insert |
+| Breaks on | Celebrities: 100M inserts per post, delayed fan-out for everyone queued behind | Heavy followers and peak read traffic |
+| Wasted work | Feeds of users who never log in | None |
+
+**Choice: hybrid.** Push for normal accounts, pull for celebrities. Mark accounts above a threshold (say 100K–1M followers; tune it from fan-out lag) as pull-only. At read time the feed service fetches recent posts from the handful of celebrities the user follows (each is one cached "recent posts by author" list) and merges them with the precomputed feed. Twitter described exactly this move in its 2012 "Timelines at Scale" talk: home timelines in Redis capped at 800 entries, built by fan-out on write, with high-value accounts shifting to merge at read time.
+
+Two more refinements interviewers like:
+
+- **Skip inactive users.** Don't fan out to users inactive for 30 days. Rebuild their feed with a pull when they return.
+- **Prioritise fan-out.** Partition workers so a big account's fan-out can't block everyone else's; process active followers first.
+
+### Feed cache and hydration
+
+Store **IDs, not posts**, in a Redis sorted set per user, scored by time or rank score. That keeps a feed at a few KB, so 2 TB of IDs covers hundreds of millions of users across a cluster. Post bodies live once in a post cache keyed by post ID. Edits and deletes update one place. Hydration is a batched multi-get of 20 posts, their authors and their counts.
+
+- **Cap the list** (`ZADD` then `ZREMRANGEBYRANK` to keep the newest 500–800). Older pages fall back to a pull query.
+- **Cache misses** for a returning user trigger a rebuild from followees' recent posts. Coalesce concurrent rebuilds so a thundering herd doesn't hit the posts DB (see [caching at scale](/courses/system-design-interviews/caching-at-scale)).
+- **Counts** (likes, comments) are hot keys on viral posts. Aggregate in memory and flush periodically instead of incrementing one row per like.
+- **Replicate** feed shards; a lost shard can be rebuilt, but rebuilding millions of feeds at once is slow.
+
+### Ranking
+
+Chronological is a valid first answer and some products offer it as a mode. Ranked feeds work as a funnel:
+
+1. **Candidates:** the precomputed IDs plus pulled celebrity posts, about 500–1,000 items. Some products add out-of-network recommendations here.
+2. **Filter:** already seen, deleted, from blocked or muted authors, from accounts the user has since unfollowed.
+3. **Score:** a model predicts engagement per candidate from user–author affinity, post features (age, media type, early engagement) and context.
+
+```text
+score = w1·P(like) + w2·P(comment) + w3·P(share) + w4·P(dwell > 10 s) − w5·P(hide)
+        then decay by age and apply diversity rules (no five posts from one author in a row)
+```
+
+Ranking runs on a few hundred candidates per request, not on the whole graph, so it fits the latency budget. Precomputed features come from a feature store. As a fallback when the ranker is slow or down, return the candidates in time order. Name it and keep the model a black box unless the interviewer pushes; this is a systems round.
+
+### Storage and the follow graph
+
+- **Posts:** a sharded store keyed by `post_id` (Snowflake-style IDs sort by time). Also keep "recent posts by author" (author_id, created_at desc), which pull and rebuild both need.
+- **Follow graph:** two indexes, followers-of and following-of, each partitioned by the first user ID. A celebrity's follower list is huge, so fan-out reads it in pages. Twitter-scale systems built dedicated graph stores; a wide-column table or a sharded SQL table with both indexes is the interview answer.
+- **Unfollow** removes the edge at once and filters that author at read time; old entries age out of the feed. Block and privacy changes are filtered on read too, so correctness never waits on cleaning millions of cached feeds.
+
+## Interview answer
+
+"Feed reads run about 58,000 a second against 580 posts, so I precompute feeds. Posts go to a sharded posts store and emit an event through an outbox. Fan-out workers read the author's followers in pages and push the post ID into each follower's Redis sorted set, capped at about 800 IDs. Celebrities above a follower threshold aren't fanned out; at read time I merge their recent posts into the precomputed list. The feed service then filters, ranks a few hundred candidates with an engagement model, hydrates IDs into posts with batch multi-gets, and returns a cursor page. I skip fan-out to inactive users and rebuild their feed on return. Freshness target is a few seconds, and if ranking fails we serve chronological."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Push only | Fastest reads | Celebrity storms; wasted writes to inactive users | Small networks, no extreme skew |
+| Pull only | Cheap writes; always fresh | Slow, expensive reads for heavy followers | Few reads, or very small graphs |
+| Hybrid push + pull | Fast reads, bounded writes | Two paths to build and merge | Default at scale |
+| Store IDs in feed | Small cache; edits in one place | Hydration step per read | Default |
+| Store full posts in feed | No hydration | Huge cache; stale edits | Rarely worth it |
+| Chronological | Simple, predictable | Lower engagement; noisy for heavy followers | MVP, or a user-selected mode |
+| Ranked | Relevance | Model, features, explainability | Mature product |
+
+## Failure modes
+
+- **Fan-out lag.** A celebrity posts and normal users' posts take minutes to appear. Kafka consumer lag on the fan-out topic spikes. Lower the celebrity threshold, isolate big-account fan-out to its own workers, and alert on lag.
+- **Feed cache loss.** A Redis shard dies and millions of feeds rebuild at once, hammering the posts DB. Replicate shards, rate-limit rebuilds and serve a pull-based feed while they run.
+- **Duplicate or missing items while scrolling.** Offset pagination shifts as new posts arrive. Use a cursor on (score, post_id).
+- **Deleted post still shows.** Feeds hold stale IDs. Filter at hydration (the post cache returns a tombstone) rather than scrubbing every feed.
+- **Hot counters.** A viral post's like count becomes one hot row. Use sharded or in-memory aggregated counters.
+- **Ranker timeout.** p99 blows the budget. Set a deadline and fall back to time order.
+
+## Likely follow-ups
+
+**How does it scale 10×?** Reads go to 580,000 a second: add Redis shards and feed-service replicas, which scale horizontally. Fan-out inserts go to about 1.2M a second, so lower the celebrity threshold to cut the long tail of big fan-outs and partition fan-out workers further. The feed cache grows with active users, so cap the list harder and keep inactive users out.
+
+**How do you pick the celebrity threshold?** From measurements, not a magic number. Plot fan-out time against follower count and pick the point where one post's fan-out exceeds your freshness target or starts delaying others. Make it a config flag per account so you can move it.
+
+**How would you add posts from accounts the user doesn't follow?** Add a recommendation candidate source (embedding similarity, trending in region) to the candidate stage, and let the ranker blend them. The rest of the pipeline doesn't change.
+
+**How do you show "N new posts" while the user is reading?** Poll the head of the feed cheaply (newest score greater than the user's top item), or push a hint over an existing real-time connection (see [real-time delivery](/courses/system-design-interviews/real-time-delivery)). Never auto-insert above the user's position.
+
+## What changes by level
+
+- **Mid-level:** clear requirements, the push versus pull comparison with its costs, a Redis feed per user, and cursor pagination.
+- **Senior:** the celebrity math, the hybrid with a threshold, IDs plus hydration, skipping inactive users, rebuild on miss, and the ranking funnel with a fallback.
+- **Staff:** fan-out isolation and lag SLOs, cost of the feed cache, read-time filtering for privacy and deletes, out-of-network candidates, and what to measure (freshness lag, feed p99, cache hit rate).
+
+## Common wrong answers
+
+- "Fan out on write to everyone." One 100M-follower post becomes 100M writes and stalls the pipeline; say hybrid.
+- "Query the posts table with a JOIN on follows at read time." That is pull with no cache; it collapses for users who follow thousands, at 58,000 reads a second.
+- "Store the full post in every feed." Edits and deletes then touch millions of copies; store IDs and hydrate.
+- "Paginate with `OFFSET`." New posts shift every page; use a cursor.
+
+## Takeaway
+
+Precompute feeds by fan-out on write for normal accounts, pull celebrities at read time, and merge. Keep IDs in a capped per-user sorted set, hydrate from caches, and rank a few hundred candidates with a time-order fallback.
+
+## Further reading
+
+- [Hello Interview: Design Facebook News Feed](https://www.hellointerview.com/learn/system-design/problem-breakdowns/fb-news-feed)
+- [Raffi Krikorian, "Timelines at Scale" (QCon SF 2012, InfoQ)](https://www.infoq.com/presentations/Twitter-Timeline-Scalability)
+- [High Scalability: The architecture Twitter uses to deal with 150M active users](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/)

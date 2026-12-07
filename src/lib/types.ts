@@ -65,7 +65,13 @@ export type Lecture = {
   writtenFromTopic?: boolean;
   minutes: number;
   available: boolean;
+  /** Stretch material: worth knowing, but skip it when time is short. */
+  optional?: boolean;
+  /** Fast-moving facts in this lesson and when they were last checked, e.g. { what: "MCP spec 2026-07-28", on: "2026-12" }. */
+  verified?: { what: string; on: string };
 };
+
+export type Track = "ai" | "backend" | "system-design" | "devops";
 
 export type Course = {
   /** URL segment and progress-key prefix, e.g. "backend". */
@@ -74,6 +80,10 @@ export type Course = {
   summary: string;
   /** Built from non-public material, so its pages need the passcode. */
   private?: boolean;
+  /** Which study track the course belongs to on the home page. */
+  track?: Track;
+  /** Kept reachable from the archive (progress and widgets survive) but hidden from the tracks. */
+  archived?: boolean;
 } & (
   | {
       /** Creator of the source playlist or course. */

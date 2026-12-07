@@ -2,6 +2,8 @@ import type { Course, Lecture } from "@/lib/types";
 
 export const course: Course = {
   id: "ai-evals",
+  track: "ai",
+  archived: true,
   title: "AI Evals",
   summary: "Evaluating LLM applications: error analysis, LLM-as-judge, RAG and agent evals, CI/CD and monitoring, review interfaces and cost.",
   author: "Hamel Husain and Shreya Shankar",

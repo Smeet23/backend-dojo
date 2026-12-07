@@ -52,6 +52,7 @@ export function LectureList({ courseId, lectures, questionIds }: Props) {
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="font-medium">{l.title}</span>
                   <span className={`rounded-full px-2 py-0.5 text-xs ${badge}`}>{status}</span>
+                  {l.optional && <span className="rounded-full border border-border px-2 py-0.5 text-xs text-muted">Optional</span>}
                 </div>
                 <p className="mt-1 text-sm text-muted">{l.summary}</p>
                 {p.quizBest !== null && <p className="mt-1 text-xs text-muted">Best quiz score: {p.quizBest}%</p>}

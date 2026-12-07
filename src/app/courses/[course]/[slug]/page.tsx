@@ -64,6 +64,13 @@ async function LectureBody({ courseId, slug }: { courseId: string; slug: string 
       <p className="mt-4 text-sm font-medium text-accent">Lecture {lecture.id}</p>
       <h1 className="mt-1 text-3xl font-semibold tracking-tight sm:text-4xl">{lecture.title}</h1>
       <p className="mt-2 text-muted">{lecture.summary}</p>
+      {lecture.verified && (
+        <p className="mt-3">
+          <span className="inline-flex rounded-full bg-good-soft px-3 py-1 text-xs text-good">
+            Checked against {lecture.verified.what} · {lecture.verified.on}
+          </span>
+        </p>
+      )}
       {lecture.videoUrl !== undefined && (
         <p className="mt-3 text-xs text-muted">
           {lecture.videoUrl && lecture.writtenFromTopic ? (

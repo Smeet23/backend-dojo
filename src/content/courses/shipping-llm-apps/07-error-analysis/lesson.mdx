@@ -1,0 +1,165 @@
+import { EvAxialCodingLab } from "@/components/widgets/EvAxialCodingLab";
+
+## Users are unhappy, and nobody can say why
+
+An apartment leasing assistant answers prospects and residents over SMS and voice. It has a dozen tools: `get_tour_availability`, `schedule_tour`, `check_apartment_availability`, `transfer_call` and more. The CEO forwards three angry messages. The team's dashboard shows a generic "helpfulness" score of 4.2 out of 5, unchanged for a month. Nobody knows what is actually going wrong or how often. An interviewer asks: "Where do you start?"
+
+## What it means
+
+**Error analysis** is reading your pipeline's traces by hand to discover how it fails, and then counting each kind of failure. Its output is not a score. It is a short, app-specific **failure taxonomy**: 4–8 named, defined, binary failure modes, each with real examples and a rate.
+
+A **trace** is the full record of one interaction: user messages, every LLM call, every tool call with its arguments and results, and the final reply. You need the middle, not just the end. One leasing trace said "I've sent you a text confirmation" twice, and only the tool results showed the SMS tool had failed both times.
+
+The method borrows from grounded theory in social science:
+
+1. **Open coding.** Write a short free-text note on what went wrong in each trace. No categories yet.
+2. **Axial coding.** Cluster the notes into failure modes.
+3. **Label and count.** Mark every trace 1 or 0 per mode, and sum.
+4. **Iterate** until new traces stop revealing new kinds of failure (**theoretical saturation**).
+
+## Example
+
+The worked example is a recipe chatbot: one system prompt and one model call. The team generated queries along four dimensions (dietary restriction, meal purpose, time available, skill level), read 60 traces and wrote notes like these:
+
+| Query | Bad note | Good note |
+| --- | --- | --- |
+| Advanced vegan American lunch | wrong | Asked for vegan; recipe uses heavy cream and parmesan. |
+| Quick salmon dinner with lemon and herbs | missing info | Claims 20 minutes but includes a 10-minute marinade; no serving count. |
+| got any pescatarian dishes with salmon | fine? | Uses store-bought pesto without warning it may contain animal rennet. |
+
+After clustering and labeling, the taxonomy with counts (illustrative, 60 traces):
+
+| Failure mode | Definition | Traces | Rate |
+| --- | --- | ---: | ---: |
+| Dietary restriction not verified | A stated restriction is broken, or a risky ingredient goes unflagged | 11 | 18% |
+| Time estimate inconsistent | Stated time doesn't fit the request once all steps are counted | 9 | 15% |
+| Missing serving size | Recipe never says how many it serves | 7 | 12% |
+| Overcomplicated simple recipe | Extra steps on a "quick" or "simple" request | 5 | 8% |
+| Missing safety guidance | No safe internal temperature for meat or fish | 3 | 5% |
+
+Now priorities are data, not whoever complained loudest. If the prompt never asked for servings, "missing serving size" is a one-line prompt fix, not an eval. The dietary failure is a generalization failure worth an LLM judge, built in the next lesson.
+
+## Interview answer
+
+"I start by reading traces, not by picking metrics. I take about 100 diverse traces. If I have production traffic I sample across clusters, and if not I generate queries along three or four dimensions where I expect failures, then review them. For each trace I write a one-line note on the first upstream failure: the wrong tool, the invented unit, the missed handoff. Then I cluster the notes into four to eight binary failure modes with clear definitions. An LLM can draft that clustering, but I own the final taxonomy. I label every trace against it and count. That gives me rates, so I fix the frequent or costly failures first, fix pure specification gaps in the prompt, and build automated evals only for the rest. I repeat two or three rounds until new traces stop showing new failure types. A domain expert, ideally one person with final say, defines what counts as a failure."
+
+## Under the hood
+
+**Getting about 100 traces.** Real traffic beats anything you invent. One real leasing message was so garbled only "bedroom", "moving costs" and "square footage" were readable. With a large pool, cluster queries and sample across clusters, so you don't read 100 copies of the most common request.
+
+Without traffic, never prompt "give me 100 user queries". You get polite, repetitive text. Instead pick **dimensions** where you suspect failures, sample **tuples** (one value per dimension), and turn each tuple into a natural message. Review both steps by hand.
+
+```python
+from itertools import product
+
+intents = ["check availability", "schedule tour", "reschedule tour", "maintenance request"]
+personas = ["prospect, budget", "prospect, luxury", "current resident"]
+scenarios = ["clear, all details", "ambiguous", "terse or typo-ridden"]
+
+tuples = [t for t in product(intents, personas, scenarios)          # 36 combinations
+          if not (t[1].startswith("prospect") and t[0] == "maintenance request")]
+# then one LLM call per tuple: "Write one message this caller might send.
+# Vary tone, allow typos, do not list the attributes." Review every output.
+```
+
+**Open coding rules.**
+
+- Note the **first upstream failure** and move on. Downstream symptoms usually disappear when the first error is fixed.
+- Describe **what** happened, not why. Root-causing mid-review slows the pass and narrows what you notice.
+- Note assistant failures only. "User had typos" describes the input.
+- Be specific. "Wrong" can't be clustered. "Used heavy cream in a vegan recipe" can.
+- Don't hand this step to an LLM. Shown the failed-SMS trace, a frontier model said the query was "fulfilled with minor redundancy". It lacks your product context.
+
+Product context changes labels. A trace where the agent booked a new tour after "can I move it to Friday?" looks like success. It isn't once you know there was no reschedule tool, so the old tour was never cancelled. That became one of the most frequent failures in the dataset.
+
+**Axial coding.** Cluster notes into modes that are **binary**, **clearly defined** (title, one-line definition, one or two examples) and **non-overlapping**. An LLM is useful here as a first drafter: paste the notes and ask for groupings, "only from what is in the notes". Then rename, merge, split and map every note back. In the leasing project, clusters were scheduling, handoff and escalation, invented facts, reaction to tool errors, and channel formatting. Expect roughly an 80/20 split.
+
+In the widget below, you sort 16 open codes from 30 leasing traces into failure modes. A few are traps, such as notes that describe the input, or a transfer timeout that is really a tool-error failure.
+
+<EvAxialCodingLab />
+
+**Label and count.**
+
+```python
+import pandas as pd
+
+df = pd.read_csv("labeled_traces.csv")   # trace_id, note, one 0/1 column per mode
+modes = df.columns[2:]
+print(df[modes].sum().sort_values(ascending=False).to_frame("traces")
+      .assign(rate=lambda t: (t.traces / len(df)).round(2)))
+```
+
+**Multi-turn traces.** Judge the **session** first: did the user get what they came for? Use turn-level review only to debug. Then shrink the failure like a bug report:
+
+- **Reproduce as a single turn.** A shopping bot gives a 15-day return window on turn 4. Ask "What's the return window for the X1000?" alone. If it still says 15 instead of 30, it's a retrieval bug, testable with cheap single-turn cases.
+- **Truncate to N − 1 turns** for memory failures. Keep the conversation up to just before the bad reply and sample the next turn 10 times. If 6 of 10 ignore "I love sci-fi", you have a reproducible regression test.
+
+**Who labels.** Appoint one **benevolent dictator**: the domain expert whose judgment defines "good" (the head of support, a lawyer, the founder). When several people must label, measure agreement with **Cohen's kappa**, which removes chance agreement:
+
+```text
+P_o = share of items where both annotators agree
+P_e = p_A,pass × p_B,pass + p_A,fail × p_B,fail
+κ   = (P_o − P_e) ÷ (1 − P_e)
+```
+
+Two reviewers agree on 8 of 10 traces, and each passes 7. P_o = 0.80, P_e = 0.49 + 0.09 = 0.58, κ ≈ 0.52. That's only moderate, despite 80% raw agreement. Aim for κ ≥ 0.6 before building evaluators on those labels.
+
+## Numbers to know
+
+- **Starting sample:** about 100 diverse traces per round. The real target is saturation.
+- **Synthetic data:** 3+ dimensions with 3+ values each. Review tuples and queries by hand.
+- **Taxonomy size:** 4–8 binary failure modes.
+- **Rounds:** two or three before the taxonomy stabilizes. Criteria drift as you read.
+- **Distribution:** a few modes usually explain most failures (roughly 80/20).
+- **Inter-annotator agreement:** κ ≥ 0.6 is substantial. Below 0.4, fix the rubric.
+- **Empty notes are normal:** one expert read about 50 traces and noted failures in 21.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Real production traces | True input distribution, real weirdness | Needs traffic, privacy review | Any time you have users |
+| Synthetic queries from dimensions | Coverage of rare cases before launch | Can feel unrealistic; needs review | Pre-launch, or to target a rare failure |
+| One benevolent dictator labels | Consistent standard, fast decisions | One person's blind spots | Default for most products |
+| Multiple annotators plus kappa | Catches ambiguous criteria | Slow; needs alignment sessions | Regulated domains, fuzzy criteria |
+| LLM drafts clusters or labels, human corrects | Much faster | Drafts miss nuance; needs full review | After you've done one round by hand |
+
+## Failure modes
+
+- **Starting from generic metrics.** "Hallucination", "verbosity", "helpfulness" from a vendor miss app-specific failures like booking a closed Sunday. Start from open codes.
+- **Stopping at 20 traces.** You declare "nothing new" because you are tired. Rare but costly modes surface in production instead.
+- **Fixing while reviewing.** Debugging the prompt mid-pass halves throughput. Observe first, improve later.
+- **Unrealistic synthetic set.** Queries that read like "I am a beginner seeking a gluten-free family meal" leak the tuple. Everything downstream inherits that. Regenerate, and seed from real phrasing.
+- **Taxonomy frozen after round one.** Definitions drift as you read. Re-label after each change, or counts stop meaning anything.
+- **Engineers label alone.** Without the domain expert, subtle failures, such as letting a price-sensitive prospect walk away, go unnoticed.
+
+## Likely follow-ups
+
+**How do you know when to stop reading?**
+At theoretical saturation: new traces show new instances of known modes but no new kinds. About 100 traces is the rule of thumb, because below that it's easy to confuse fatigue with saturation.
+
+**Why not have an LLM read the traces for you?**
+It lacks your product context and taste, so it passes exactly the failures that matter, like a booking with no confirmation. Use LLMs to generate queries, draft clusters and pre-label, with a human correcting every row.
+
+**How do you handle a failure that's rare in your sample but serious?**
+Generate targeted synthetic inputs to trigger it, such as reschedule requests phrased 30 ways. Then you have enough examples to measure it and build an evaluator. Weigh priority by cost, not just frequency.
+
+**How do you prioritize after counting?**
+Rank by rate times cost. Fix specification failures (the prompt never asked) immediately. Build evaluators for generalization failures, where the instruction was clear but the model still fails on some inputs.
+
+## Common wrong answers
+
+- **"I'd set up an LLM judge to score all conversations for quality."** That measures nothing specific. You can't build an evaluator before you know the failure modes.
+- **"I'd rate each trace 1 to 5."** Mid-scale scores are noisy and not actionable. Use binary per-mode labels.
+- **"I'd log every downstream error in each trace."** Beginners should note the first upstream failure. The rest are usually knock-on effects.
+- **"Raw agreement of 90% between annotators is good."** With skewed labels, chance agreement is high. Report Cohen's kappa.
+
+## Takeaway
+
+Read about 100 traces, write specific notes, cluster them into a handful of binary failure modes, and count. Those counts decide what to fix and which evals to build.
+
+## Further reading
+
+- [Hamel Husain, A Field Guide to Rapidly Improving AI Products](https://hamel.dev/blog/posts/field-guide/)
+- [Hamel Husain and Shreya Shankar, LLM Evals FAQ](https://hamel.dev/blog/posts/evals-faq/)
+- [Shankar et al., Who Validates the Validators? (criteria drift)](https://arxiv.org/abs/2404.12272)

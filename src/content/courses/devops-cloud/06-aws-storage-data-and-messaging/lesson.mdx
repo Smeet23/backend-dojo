@@ -1,0 +1,175 @@
+import { PresignedUploadLab } from "@/components/widgets/PresignedUploadLab";
+
+## The upload endpoint that fell over at 50 MB
+
+Your document Q&A product lets users upload PDFs. Version one streams each file through the FastAPI service, parses and embeds it inside the request, then writes vectors to Postgres. A customer uploads a 200 MB contract bundle. The request times out at 60 seconds, the pod runs out of memory, and a retry re-embeds half the file twice. The interviewer asks: "Redesign this on AWS. Where do the bytes go, where does the state live, and what queues the work?"
+
+## What it means
+
+Four kinds of AWS service cover almost every AI backend:
+
+- **Object storage: S3.** Buckets hold objects by key, up to 50 TB each since December 2025. Reads are strongly consistent after a write. A **presigned URL** is a URL signed with your credentials that lets a client do one operation, such as PUT one key, until it expires. The bytes go straight to S3, not through your API.
+- **Relational: RDS and Aurora.** Managed Postgres, MySQL and others. Aurora is AWS's re-engineered engine with shared distributed storage and fast failover. Both support the **pgvector** extension, so vectors can live next to tenants, documents and ACLs in one transactional database.
+- **Key-value: DynamoDB, and ElastiCache.** DynamoDB is a serverless key-value and document store. You must design the partition key and sort key around your access patterns. ElastiCache is managed Valkey, Redis OSS or Memcached for in-memory caching, counters and rate limits.
+- **Messaging: SQS, SNS, EventBridge, Kinesis.**
+  - **SQS** is a queue. One consumer processes each message, and the consumer deletes it when done.
+  - **SNS** is pub/sub. One message is pushed to many subscribers.
+  - **EventBridge** is an event bus. Rules match events by content and route them to targets.
+  - **Kinesis Data Streams** is an ordered, replayable log split into shards, like a managed Kafka topic.
+
+## Example
+
+The redesigned ingestion path:
+
+```text
+1. Browser  → API      POST /documents {name, size, type}
+2. API      → Postgres INSERT documents(id, tenant_id, s3_key, status='pending')
+3. API      → Browser  presigned PUT for s3://acme-docs/t_81/doc_123.pdf, expires in 5 min
+4. Browser  → S3       PUT bytes directly (multipart for large files)
+5. S3       → SQS      ObjectCreated event notification → queue "ingest"
+6. Worker   ← SQS      ReceiveMessage (long poll 20 s), visibility timeout 15 min
+7. Worker   → S3       GetObject, parse, chunk
+8. Worker   → Bedrock  embed chunks
+9. Worker   → Postgres UPSERT chunks (doc_id, chunk_no) + vectors; status='ready'
+10. Worker  → SQS      DeleteMessage   (only after step 9 commits)
+    After 5 failed receives, SQS moves the message to "ingest-dlq".
+```
+
+Generating the presigned URL is a local signing operation with no network call:
+
+```python
+import boto3
+
+s3 = boto3.client("s3", region_name="ap-south-1")
+
+def presign_upload(tenant_id: str, doc_id: str) -> str:
+    key = f"{tenant_id}/{doc_id}.pdf"      # server picks the key, never the client
+    return s3.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": "acme-docs", "Key": key, "ContentType": "application/pdf"},
+        ExpiresIn=300,
+    )
+```
+
+The vector table in RDS Postgres:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE chunks (
+  doc_id    uuid   NOT NULL,
+  chunk_no  int    NOT NULL,
+  tenant_id text   NOT NULL,
+  body      text   NOT NULL,
+  embedding vector(1024) NOT NULL,
+  PRIMARY KEY (doc_id, chunk_no)          -- makes re-processing idempotent
+);
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
+```
+
+The widget below walks the same two-phase upload. Switch between presigned PUT and presigned POST, a small photo and a 300 MB video, your own key prefix and another user's, and a fresh or expired URL. Watch which checks S3 enforces and which your API must do.
+
+<PresignedUploadLab />
+
+## Interview answer
+
+"Bytes go to S3, never through my API. The API authenticates the user, records a pending row, picks the key itself and returns a presigned PUT or POST that expires in a few minutes. Large files use multipart. S3 sends an ObjectCreated event to SQS, and workers long-poll the queue. Each worker sets a visibility timeout longer than its worst-case processing time and deletes the message only after the database commit. Writes are idempotent on doc ID and chunk number, because SQS standard queues deliver at least once. After five failed receives, the redrive policy moves the message to a DLQ that I alarm on. Metadata, ACLs and vectors live in RDS or Aurora Postgres with pgvector until I have tens of millions of vectors. I'd use DynamoDB only for simple key lookups at very high scale, and SNS or EventBridge when one event needs several consumers."
+
+## Under the hood
+
+**Presigned URLs.** The URL carries the signer's access key ID, the expiry and a SigV4 signature over the method, bucket, key and signed headers. S3 recomputes the signature at request time. Consequences:
+
+- The URL can do only what its signer can do. If the signer's role lacks `s3:PutObject`, the upload fails.
+- The URL dies when the credentials die. Signed by a role session, it expires when the session ends, even if `ExpiresIn` is longer. Only IAM user keys reach the 7-day maximum.
+- A presigned PUT does not limit file size. A **presigned POST** carries a policy with `content-length-range` and key prefix conditions, so S3 enforces them.
+
+**SQS delivery.** A received message becomes invisible for the **visibility timeout**. If the consumer does not delete it in time, it reappears and another worker gets it. Each receive increments `ApproximateReceiveCount`. The redrive policy's `maxReceiveCount` sends a message to the DLQ once the count is exceeded.
+
+```text
+visibility timeout ≥ p99 processing time + margin
+  long jobs: heartbeat with ChangeMessageVisibility every N minutes
+  Lambda consumer: AWS recommends ≥ 6 × the function timeout
+```
+
+**Standard vs FIFO.** Standard queues give at-least-once delivery, best-effort order and nearly unlimited throughput. FIFO queues give ordering within a message group and deduplication within a 5-minute window. They are limited to 300 API calls per second per partition, or 3,000 messages per second with batches of 10, unless you enable high-throughput mode.
+
+**DynamoDB capacity.** One write capacity unit (WCU) writes an item of up to 1 KB per second. One read capacity unit (RCU) does one strongly consistent read of up to 4 KB per second, or two eventually consistent reads. Sizes round up. Each physical partition serves at most 3,000 RCU and 1,000 WCU, so one hot partition key throttles no matter how much table capacity you buy.
+
+```text
+WCU = writes/s × ceil(item KB / 1)
+RCU = reads/s  × ceil(item KB / 4)   (× 0.5 if eventually consistent)
+```
+
+**Choosing the messaging service.**
+
+```text
+"Do this job once"                → SQS (+ DLQ)
+"Tell several services"           → SNS topic → one SQS queue per consumer
+"Route by event content, schedule,
+ or receive SaaS/AWS events"      → EventBridge
+"Ordered stream, replay, many
+ readers at their own pace"       → Kinesis Data Streams (or MSK for Kafka)
+```
+
+## Numbers to know
+
+- **S3:** objects up to 50 TB. A single PUT is limited to 5 GB, so use multipart, with up to 10,000 parts. Each prefix sustains at least 3,500 writes and 5,500 reads per second.
+- **Presigned URLs:** up to 7 days with IAM user keys and SigV4, 12 hours from the console, and never longer than the signing session.
+- **SQS:** messages up to 1 MiB. Retention is 4 days by default and 14 days at most. Visibility timeout is 30 s by default and 12 hours at most. Long polling waits up to 20 s. Delay is up to 15 minutes. Values as of December 2026.
+- **DynamoDB:** items up to 400 KB. Per partition, 3,000 RCU and 1,000 WCU.
+- **Kinesis:** each shard takes 1 MB/s or 1,000 records/s in and serves 2 MB/s out. Retention is 24 hours by default and up to 365 days.
+- **Vectors:** pgvector on RDS or Aurora is comfortable into the low tens of millions of vectors per instance with HNSW. S3 Vectors, generally available since December 2025, stores up to 2 billion vectors per index for cheap, lower-QPS search.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Presigned PUT | Simple, any HTTP client | No size or type limit enforced by S3 | Trusted clients, small files |
+| Presigned POST | S3 enforces size range and key prefix | Form encoding, browser-oriented | Public uploads from browsers |
+| RDS/Aurora + pgvector | Vectors, metadata and ACLs in one transaction and query | Index memory, vertical scaling limits | Most RAG apps up to tens of millions of chunks |
+| DynamoDB | Single-digit-ms lookups at any scale, serverless | No joins or ad-hoc queries; key design is permanent | Known access patterns: sessions, job status, idempotency keys |
+| ElastiCache (Valkey/Redis) | Sub-ms reads, atomic counters | Memory cost, cache invalidation | Response caches, rate limits, hot metadata |
+| SQS standard | Simple, huge throughput, DLQs | At-least-once, no strict order | Background LLM jobs and ingestion |
+| SNS + SQS fan-out | One publish, many independent consumers | Two services to operate | Upload triggers indexing, audit and billing |
+| EventBridge | Content-based routing, schedules, SaaS sources | Higher per-event price, more latency than SQS | Cross-team events, cron-like triggers |
+| Kinesis | Ordered shards, replay, multiple readers | Shard management, per-shard limits | Clickstreams, token-usage events, CDC |
+
+## Failure modes
+
+- **Duplicate processing.** The visibility timeout (30 s default) is shorter than embedding a large PDF. The message reappears and a second worker re-embeds the file. Symptom: double chunks, double Bedrock spend. Fix: raise the timeout or heartbeat, and make writes idempotent with `(doc_id, chunk_no)` upserts.
+- **Poison message loop.** A malformed PDF crashes the parser on every receive. Without a redrive policy it cycles until retention expires. Fix: set `maxReceiveCount`, alarm on DLQ depth above zero, and redrive after the fix.
+- **DLQ loses messages.** For standard queues, the original enqueue time carries over to the DLQ. If DLQ retention is not longer than the source queue's, messages expire soon after landing. Fix: set DLQ retention to 14 days.
+- **Presigned URL expires early.** The URL was signed with task-role credentials that rotate within hours. Fix: keep `ExpiresIn` short and re-request a URL on 403.
+- **Unbounded uploads.** A presigned PUT accepts a 5 GB file. Fix: use a presigned POST with `content-length-range`, and verify size and type after upload.
+- **Hot DynamoDB partition.** Every write uses `tenant_id` as the partition key, and one big tenant dominates. Symptom: `ProvisionedThroughputExceededException` while table metrics look fine. Fix: add a high-cardinality component to the key, such as `tenant_id#doc_id`.
+- **pgvector index outgrows memory.** Symptom: query latency jumps when the HNSW index no longer fits in RAM. Fix: a bigger instance class, `halfvec`, partitioning by tenant, or a dedicated vector store.
+
+## Likely follow-ups
+
+**How do you handle a 2 GB upload?**
+Use S3 multipart upload. The API creates the multipart upload, presigns one URL per part, and calls `CompleteMultipartUpload` when the client reports all part ETags. Parts retry independently. Add a lifecycle rule to abort incomplete multipart uploads after a day so orphaned parts don't cost money.
+
+**Why SQS instead of calling the worker over HTTP?**
+The queue absorbs bursts, retries automatically, survives worker crashes and gives you a DLQ for poison inputs. Workers scale on queue depth (`ApproximateNumberOfMessagesVisible`), so a burst of uploads becomes a backlog, not a wave of 503s. The client polls a status endpoint or gets a webhook. See [long-running LLM jobs](/courses/shipping-llm-apps/long-running-llm-jobs).
+
+**When would you pick DynamoDB over Postgres for an AI app?**
+For a narrow, very hot access pattern with a natural key: conversation turns by `session_id`, idempotency keys, per-tenant token counters. Not for documents with ACL filters plus vector search, which need joins and secondary filters. Most teams keep Postgres as the system of record and add DynamoDB or Redis for specific hot paths.
+
+**SNS vs EventBridge?**
+Both fan out. SNS is cheaper and faster for simple topic broadcast, and SNS FIFO exists when order matters. EventBridge adds content-based filtering across many sources, schema discovery, archive and replay, and native AWS and SaaS event sources. Choose EventBridge for an organization-wide event bus and SNS for one producer broadcasting to known subscribers.
+
+## Common wrong answers
+
+- **"Upload the file to the API, then the API puts it in S3."** That doubles bandwidth, ties up API workers and makes timeouts likely. Presigned URLs send bytes directly to S3.
+- **"SQS guarantees exactly-once processing."** Standard queues deliver at least once. FIFO deduplicates sends within 5 minutes, but your worker can still process a message twice if it crashes before deleting it. Idempotent writes are required either way.
+- **"Use a separate vector database from day one."** pgvector on RDS keeps vectors, metadata and permissions consistent in one query. Move only when scale or latency data says so. See [pgvector](/courses/rag-fundamentals/pgvector).
+- **"Kinesis is just a faster SQS."** Kinesis is an ordered log that many consumers read and replay. SQS deletes each message after one consumer handles it. They solve different problems.
+
+## Takeaway
+
+Bytes go to S3 through presigned URLs, state goes to Postgres with pgvector, and work goes through SQS with idempotent consumers and a DLQ. Reach for DynamoDB, SNS, EventBridge or Kinesis only when you can name the access pattern that needs them.
+
+## Further reading
+
+- [AWS docs: Download and upload objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
+- [AWS docs: Amazon SQS visibility timeout](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html)
+- [AWS docs: Best practices for designing partition keys in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html)

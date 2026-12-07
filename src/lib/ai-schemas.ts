@@ -83,6 +83,33 @@ export const reviewSchema = z.object({
 });
 export type Review = z.infer<typeof reviewSchema>;
 
+export const guidedStepSchema = z.object({
+  score: pct,
+  good: z.array(z.string()).describe("What the candidate got right in this step, briefly"),
+  missing: z.array(z.string()).describe("Important points missing or wrong in this step, most important first"),
+  nextTime: z.string().describe("One sentence: how a strong candidate would phrase or structure this step"),
+});
+export type GuidedStepResult = z.infer<typeof guidedStepSchema>;
+
+export const drillReviewSchema = z.object({
+  score: pct,
+  verdict: z.enum(["passes", "mostly works", "fails"]).describe("Would it pass the given tests and the obvious edge cases?"),
+  bugs: z.array(z.string()).describe("Concrete bugs or failing cases, each with the input that breaks it"),
+  complexity: z.string().describe("Time and space complexity, one line"),
+  style: z.array(z.string()).describe("What an interviewer would say about structure, naming and testability, briefly"),
+  followUp: z.string().describe("One follow-up question the interviewer would ask next"),
+});
+export type DrillReview = z.infer<typeof drillReviewSchema>;
+
+export const storyReviewSchema = z.object({
+  score: pct,
+  missing: z.array(z.string()).describe("STAR parts or specifics that are missing or vague, most important first"),
+  strengths: z.array(z.string()),
+  probes: z.array(z.string()).describe("2-3 follow-up questions an interviewer would ask about this story"),
+  tightened: z.string().describe("A tighter 60-90 second version, in the first person, using only facts from the story"),
+});
+export type StoryReview = z.infer<typeof storyReviewSchema>;
+
 export type AiReport =
   | { id: number; kind: "interview"; title: string; createdAt: string; data: Scorecard }
   | { id: number; kind: "review"; title: string; createdAt: string; data: Review };

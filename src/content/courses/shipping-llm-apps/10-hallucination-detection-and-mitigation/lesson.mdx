@@ -1,0 +1,156 @@
+## Legal wants a number and a safety net
+
+Your insurance support assistant answers 30,000 policy questions a day from retrieved policy clauses. Last month it told a customer flood damage was "covered with a deductible" when the clause excluded it. Legal now asks two things. What is the hallucination rate? And what stops a wrong answer reaching a customer tomorrow? "We use RAG and temperature 0" will not satisfy them, or the interviewer.
+
+## What it means
+
+In production, a **hallucination** is a response claim that the evidence the system had does not support. That evidence is the retrieved chunks, the tool results and the conversation. This operational definition is **groundedness** (also called faithfulness), and it can be checked automatically. Why models hallucinate is covered in [Hallucinations](/courses/llm-fundamentals/hallucinations). The RAGAS metrics and judge setup are covered in [Evaluating RAG answers](/courses/rag-fundamentals/evaluating-rag-answers). This lesson is about operating it: measuring, detecting, and acting.
+
+A production defense has three layers:
+
+1. **Prevent.** Ground answers in retrieval and tools, and give the prompt an explicit "not found" path.
+2. **Detect.** Run an inline groundedness check on each response before or while it is shown. Separately, measure the rate offline on sampled traffic.
+3. **Mitigate.** When the check fails or evidence is weak: abstain, regenerate with a stricter prompt, fall back to quoting the source, or escalate to a human.
+
+Two numbers describe the system. The **hallucination rate** is the share of responses with at least one unsupported claim. The **abstention rate** is the share of questions the system declines. Pushing one down pushes the other up, so you track both.
+
+## Example
+
+A customer asks: "Is water damage from a burst pipe covered on Basic Home?" Retrieval returns three chunks, with a top reranker score of 0.82, above the 0.5 abstention gate. The model drafts an answer with sentence-level citations:
+
+```json
+{
+  "answer": [
+    {"text": "Sudden burst-pipe damage is covered.", "cites": ["c12"]},
+    {"text": "Gradual leaks over weeks are excluded.", "cites": ["c12"]},
+    {"text": "The deductible is $500.", "cites": ["c31"]},
+    {"text": "You must report it within 30 days.", "cites": ["c47"]}
+  ]
+}
+```
+
+The post-generation checks:
+
+| Check | Result |
+| --- | --- |
+| Citation IDs exist in the retrieved set | c12, c31 yes. **c47 was never retrieved: fabricated citation** |
+| Groundedness of each claim vs its cited chunk (threshold 0.5) | 0.94, 0.91, 0.88, 0.07 |
+| Action | Drop the unsupported sentence and regenerate once. If it fails again, answer the supported part and add "I couldn't confirm the reporting deadline; an agent will follow up." |
+
+One of four claims failed. Without claim-level checks, the whole answer would have shipped, invented deadline and all. Offline, this trace counts as one response-level hallucination caught inline, and the regeneration outcome is logged.
+
+## Interview answer
+
+"I define hallucination operationally as a claim the retrieved context or tool output doesn't support, because that's checkable. I measure it offline. Each day I sample production traces, stratified by intent, plus every thumbs-down and escalation. I split answers into atomic claims and check each against the context with a judge I've validated against human labels. I report claim-level and response-level rates, corrected for the judge's TPR and TNR, with a confidence interval. In the request path I layer defenses. An abstention gate on retrieval confidence says 'I don't know' when evidence is weak. The answer cites a chunk ID per sentence, and code checks the IDs exist. A fast groundedness classifier checks each claim against its cited chunk, and on failure I regenerate, fall back to quoting the source, or escalate. I tune the thresholds on labeled data by trading answer rate against hallucination rate, and I monitor both."
+
+## Under the hood
+
+**1. Measuring the rate in production.**
+
+```python
+def hallucination_rate(sample, extract_claims, verify):
+    claim_flags, response_flags = [], []
+    for t in sample:                                  # daily sample of traces
+        claims = extract_claims(t.answer)             # LLM splits into atomic claims
+        bad = [c for c in claims if not verify(c, t.retrieved_context)]
+        claim_flags += [c in bad for c in claims]
+        response_flags.append(bool(bad))
+    return sum(claim_flags) / len(claim_flags), sum(response_flags) / len(response_flags)
+```
+
+- **Sample deliberately.** Take a random slice stratified by intent or product, plus 100% of flagged traces: thumbs-down, escalations, re-asks. Report the random slice and the flagged slice separately. The flagged slice is biased.
+- **Validate the verifier.** It is a judge, so measure TPR and TNR on human-labeled claims. Then correct the raw rate as in [Calibrating the judge](/courses/shipping-llm-apps/trusting-your-judge).
+- **Slice.** A flat 3% can hide 15% on one product line or one document source.
+- **Separate the causes.** If the needed evidence wasn't retrieved, it's a retrieval failure. If it was retrieved and misread, it's a generation failure. If the answer matches a stale document, it's a content failure. Each has a different owner.
+
+**2. Inline groundedness checks.** Three common implementations:
+
+- **NLI-style classifier.** A small model scores whether a premise (the chunk) supports a hypothesis (the claim). Vectara's open HHEM-2.1-Open, built on FLAN-T5, returns a 0–1 consistency score, and its model card suggests 0.5 as the cut-off. It is far cheaper and faster than a second LLM call.
+- **LLM judge.** One narrow prompt: "Is this claim supported by this passage? PASS or FAIL, quote the supporting span." It handles paraphrase and numbers better, but adds a full model call.
+- **Managed guardrail.** As of 2026, Amazon Bedrock Guardrails offers a contextual grounding check. It scores grounding and relevance against the source, takes thresholds from 0 to 0.99, and blocks responses below them. Check your provider's current docs.
+
+Whichever you use, validate it on your own labeled claims. Paraphrases, unit conversions ("$1,000" vs "1000 USD") and negation are where checkers fail.
+
+**Streaming conflicts with checking.** Once a token is on the user's screen, you can't take it back. Options: buffer the full answer and check it (adds latency to the first visible token), check each sentence as it completes and stream only verified sentences, or stream with a "verifying" state and retract on failure. Regulated answers usually buffer.
+
+**3. Abstention thresholds.** Gate on evidence before generating, and on groundedness after. To set the gate, sweep the threshold on a labeled dev set and plot coverage against risk:
+
+```text
+threshold   answer rate   hallucination rate among answered
+  0.3          95%             6.0%
+  0.5          88%             2.5%
+  0.7          70%             1.0%
+```
+
+These numbers are illustrative. Pick the lowest threshold that meets the risk target the business signs off on. The expected-value view of when to abstain (answer only if p > λ / (1 + λ)) is in [Hallucinations](/courses/llm-fundamentals/hallucinations). Include unanswerable questions in the golden set, or you can't measure over-answering.
+
+**4. Citations, verified.** Ask for a chunk ID per sentence, or a verbatim quote. A citation is only useful if it is checked in two steps:
+
+```text
+existence:   every cited ID ∈ retrieved IDs        (code, free)
+support:     claim entailed by the cited chunk     (classifier or judge)
+```
+
+A real citation attached to a claim it does not contain is the most convincing kind of hallucination. Some provider APIs now return cited source spans natively. Still verify them.
+
+**5. Verification passes.** **Chain-of-Verification** (Dhuliawala et al., 2023) has the model draft an answer, plan verification questions about its own claims, answer them independently of the draft, and then revise. The paper reports fewer hallucinations on list questions, closed-book QA and long-form generation. It multiplies calls per answer, so use it offline or for high-stakes answers. Cheaper production patterns are a single regeneration with the failed claim named, an extractive fallback that quotes the clause, or a human handoff.
+
+## Numbers to know
+
+- **Claims compound:** at 2% unsupported per claim and 10 claims, 1 − 0.98¹⁰ ≈ 18% of answers contain an error. Check claims, not whole answers.
+- **Sample size for a rate:** n ≈ 1.96² × p(1 − p) ÷ e². To measure a 2% rate within ±1 point you need about 753 sampled responses per slice.
+- **HHEM-2.1-Open:** 0–1 score, with 0.5 as the model card's suggested threshold.
+- **Bedrock contextual grounding:** thresholds from 0 to 0.99 for grounding and relevance (as of 2026).
+- **Track together:** hallucination rate, abstention rate, escalation rate and regeneration rate.
+- **Judge validation:** 100–300 human-labeled claims, with TPR and TNR above 80–90%.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Retrieval-confidence abstention gate | Cheap; stops answers with no evidence | Over-refusal if set too high | Always, tuned on dev |
+| Citation-ID existence check | Free, exact, catches fabricated sources | Says nothing about support | Always, with citations |
+| NLI classifier per claim | Fast, cheap, runs inline | Weak on paraphrase, numbers, negation | High-volume inline checks |
+| LLM judge per claim | Best accuracy on nuance | Extra call per answer; latency | Offline measurement; high-stakes inline |
+| Chain-of-Verification | Fixes errors, not just flags them | Several calls per answer | Long-form or high-stakes, offline or async |
+| Human review | Highest assurance | Slow, costly | Regulated answers, low-confidence escalations |
+
+## Failure modes
+
+- **Over-refusal after tightening.** The hallucination rate falls and so do resolved tickets. The abstention rate tripled. Track both and set the threshold from the coverage-risk curve.
+- **Checked after streaming.** The guardrail flags a claim the user has already read. Buffer, or stream verified sentences only.
+- **Faithful but wrong.** The answer matches an outdated clause, so groundedness is 1.0. Version documents and add freshness checks on the source.
+- **Fabricated or misattributed citations.** The IDs look real. Validate existence in code and support with a classifier.
+- **Uncorrected verifier rate.** The verifier is lenient, and the dashboard says 1% when the corrected rate is 4%. Validate and correct.
+- **Retrieval miss treated as a model problem.** The team tunes prompts while the needed clause never reached the model. Check the trace for the evidence first.
+
+## Likely follow-ups
+
+**Accuracy dropped from 95% to 80% overnight. How do you diagnose it?**
+First check what changed: model version, prompt, index, documents or traffic mix. Slice the drop by intent and source. Then look at failing traces. If the right chunk is missing, it's retrieval or ingestion. If it's present but misread, it's generation. Also confirm the judge itself didn't change.
+
+**Where do you put the groundedness check if latency matters?**
+Use a cheap retrieval gate before generation, and a small classifier per sentence as the answer streams. Run the expensive LLM judge asynchronously on a sample for measurement. Reserve inline LLM verification for high-stakes intents.
+
+**What does the user see when the check fails?**
+The supported part of the answer plus an honest gap: "I couldn't confirm X". A link to the source or a handoff to a human is better than a confident guess. Log it as a caught hallucination.
+
+**Does a better model remove the need for this?**
+It lowers the rate but not to zero, and rare facts, stale sources and misread clauses remain. Detection and abstention are still needed, and the measurement tells you whether the new model actually helped.
+
+## Common wrong answers
+
+- **"RAG plus temperature 0 prevents hallucinations."** RAG moves the risk to faithfulness, and temperature 0 only makes the same guess repeatable. You still need checks.
+- **"Citations prove the answer is grounded."** Models cite real sources for claims they don't contain. Verify existence and support.
+- **"We measure hallucination with user thumbs-down."** Few users vote, and they skew negative. Sample and verify claims, and use feedback as a pointer.
+- **"Set the groundedness threshold to the max to be safe."** It blocks good answers. Choose the threshold from the coverage-risk curve on labeled data.
+
+## Takeaway
+
+Define hallucination as an unsupported claim, measure it on sampled traffic with a validated, corrected verifier, and defend inline with an abstention gate, verified citations and a claim-level groundedness check, watching the abstention rate as closely as the hallucination rate.
+
+## Further reading
+
+- [Dhuliawala et al., Chain-of-Verification Reduces Hallucination in Large Language Models](https://arxiv.org/abs/2309.11495)
+- [Vectara HHEM-2.1-Open model card](https://huggingface.co/vectara/hallucination_evaluation_model)
+- [Amazon Bedrock Guardrails: contextual grounding check](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-contextual-grounding-check.html)

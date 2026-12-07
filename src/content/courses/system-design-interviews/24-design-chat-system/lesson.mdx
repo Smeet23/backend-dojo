@@ -1,0 +1,213 @@
+import { HldDeliveryStepper } from "@/components/widgets/HldDeliveryStepper";
+
+## The prompt
+
+"Design a chat app like WhatsApp or Messenger. One-to-one and group chats, delivery and read receipts, online status, and messages that arrive when a phone comes back online."
+
+Chat is a must-do problem at Meta and Google, and it is the standard test of the real-time updates pattern. The interviewer is checking four things: how you hold **hundreds of millions of persistent connections**, how a message gets from one connection to another across thousands of servers, how you guarantee **no lost and no duplicated messages** on flaky mobile networks, and how groups and presence multiply traffic. Media and end-to-end encryption are common follow-ups.
+
+## Requirements
+
+**Functional**
+
+- One-to-one text chat; group chat up to 1,024 members.
+- States: sent (server has it), delivered (recipient's device has it), read.
+- Offline delivery: messages wait and arrive on reconnect, with a push notification.
+- Presence: online indicator and last seen. Typing indicators.
+- Media: images, voice notes, video, documents.
+- Out of scope unless asked: voice and video calls, server-side search, stories.
+
+**Non-functional**
+
+- 500M daily active users, about 40 messages each per day.
+- Latency: a message to an online user arrives in **under 500 ms** end to end, p99.
+- Reliability: once the sender sees one tick, the message is never lost.
+- Ordering: messages in a conversation appear in the order the server accepted them.
+- Availability: **99.99%**. Chat is a primary communication channel.
+- Mobile-friendly: survive dropped connections, high latency and battery limits.
+
+## Estimates
+
+```text
+Messages/day       = 500M × 40                   = 20 billion
+Average rate       = 20B / 86,400 s              ≈ 230,000 /s   (peak ×3–5 ≈ 1M /s on New Year's Eve)
+Receipts           : delivered + read per message → real event rate is about 3× messages
+Concurrent conns   ≈ half of DAU at peak         ≈ 250 million
+Gateway servers    = 250M / 500K conns each      ≈ 500   (plus spare for failover)
+Text storage       = 20B × 200 B × 30 days       ≈ 120 TB if kept 30 days on the server
+Media/day          = 10% of messages × 200 KB    ≈ 400 TB/day
+```
+
+Three conclusions. Connections are their own tier, scaled horizontally. Text is small; **media dominates storage and bandwidth**, so it goes to object storage behind a CDN, never through the chat path. Receipts and presence multiply the raw message rate, so they must be cheap.
+
+## Core entities and API
+
+Entities: **User**, **Device** (each with its own connection and keys), **Conversation** (1:1 or group), **Membership**, **Message** (conversation_id, seq, sender, client_msg_id, body or media reference), **Receipt** (up-to-seq per device), **Session** (device → gateway).
+
+Most traffic travels as frames over one WebSocket per device:
+
+```json
+{ "type": "send", "conversationId": "c_91", "clientMsgId": "8f1c…", "body": "<ciphertext>" }
+{ "type": "ack", "clientMsgId": "8f1c…", "seq": 4107, "serverTs": "2026-12-07T10:00:00Z" }
+{ "type": "message", "conversationId": "c_91", "seq": 4107, "from": "u_alice", "body": "<ciphertext>" }
+{ "type": "receipt", "conversationId": "c_91", "status": "read", "upToSeq": 4107 }
+```
+
+A few REST calls sit beside the socket:
+
+```http
+GET /v1/conversations/c_91/messages?afterSeq=4050&limit=100
+POST /v1/media/uploads          → returns a presigned URL for object storage
+POST /v1/devices/{id}/push-token
+```
+
+## High-level design
+
+```text
+ phones ──WebSocket──▶ L4 load balancer ──▶ Gateway servers (hold sockets, thin)
+                                               │ ▲
+                                               ▼ │ deliver to gateway
+                     ┌──────────── Chat service (stateless) ────────────┐
+                     │ dedupe, assign per-conversation seq, persist,     │
+                     │ look up sessions, route, emit receipts            │
+                     └───┬──────────────┬───────────────┬────────────────┘
+                 Session registry   Message store    Group service
+                 (device → gateway) (wide-column,    (members, cached)
+                  Redis, with TTL)   by conversation)
+                 Presence (Redis TTL)   Push service (APNs / FCM)
+
+ media: phone ──presigned PUT──▶ object storage ──▶ CDN
+```
+
+Alice sends "on my way" to Bob, who is online:
+
+1. Alice's app gives the message a **client message ID** (UUID), stores it locally as pending and sends it to gateway G1.
+2. G1 forwards to the chat service, which deduplicates on `(sender, client_msg_id)`, assigns the next **sequence number** in the conversation, and writes to the message store.
+3. Only after the durable write does it **ack Alice**: one tick. Persist before ack, or a crash between the two loses a message the sender believes was sent.
+4. The chat service looks up Bob's devices in the session registry: G7.
+5. G7 pushes the message down Bob's socket. Bob's app stores it and sends a delivery ack; Alice gets two ticks.
+6. When Bob opens the chat, a read receipt flows back the same way.
+
+If Bob has no live session, step 4 finds nothing. The message is already durable, so the service sends a push notification and waits for Bob to reconnect and sync.
+
+<HldDeliveryStepper />
+
+The stepper follows one message from Alice to Bob and shows the ticks change at each step. Toggle Bob between online and offline to see the inbox and push path.
+
+## Deep dives
+
+### Connections and routing at scale
+
+Chat needs the server to push. Polling wastes battery and adds seconds; SSE is one-way. A **WebSocket** per device is full-duplex with tiny framing, so messages, acks, receipts, typing and presence share it. The comparison lives in [real-time delivery](/courses/system-design-interviews/real-time-delivery).
+
+- **Gateways are thin.** They authenticate, hold sockets and forward frames. No business logic, so a deploy or crash only drops connections.
+- **Capacity.** Hundreds of thousands of idle sockets per server is normal; WhatsApp reported over 2 million connections on one Erlang server in 2012. Plan with 500K and keep spare capacity.
+- **Session registry.** `device_id → gateway_id` in Redis, written on connect, deleted on disconnect, with a TTL refreshed by heartbeats so a crashed gateway's entries expire.
+- **Routing.** The chat service either calls the named gateway directly or publishes to a per-gateway pub/sub channel that the gateway subscribes to. Both work; the registry lookup is the key step.
+- **Load balancing.** Use L4 and balance by connection count. Heartbeats every 30 seconds or so keep NATs from closing idle sockets.
+
+Correctness never depends on the registry being right. A stale entry means a failed push; the message is still in the store, and the device gets it on its next sync.
+
+### Delivery guarantees and ordering
+
+Mobile networks drop constantly, so every step is retried. That gives at-least-once delivery; deduplication on both ends turns it into **effectively-once** for the user.
+
+- **Sender retries** with the same `client_msg_id`; the server's dedup check (a unique key on sender plus client ID) returns the original ack. This is the idempotency-key pattern from [idempotent APIs](/courses/system-design-interviews/idempotent-apis-and-optimistic-concurrency).
+- **Server redelivers** until the device acks; the app drops IDs it already has.
+- **Ordering is per conversation, not global.** Route each conversation to one partition (hash the conversation ID) and assign `seq` from a per-conversation counter there. Clients display by `seq` and detect gaps ("I have 41 and 43; fetch 42"). Phone clocks drift, so client timestamps are for display only.
+- **Sync on reconnect.** The device sends its last `seq` per conversation (or one inbox cursor); the server streams everything after it in batches, oldest first.
+- **Receipts are batched:** "read up to seq 57" replaces 57 receipts.
+
+### Storage model
+
+| Data | Store | Why |
+| --- | --- | --- |
+| Messages | Wide-column (Cassandra, ScyllaDB), partition `(conversation_id, time_bucket)`, cluster by `seq` | Huge append rate; "latest 50 in this chat" is one partition slice |
+| Per-device inbox or cursors | Wide-column or Redis | "Everything after cursor X" for sync |
+| Sessions, presence | Redis with TTL | Tiny values, constant churn |
+| Users, groups, membership | Relational or strongly consistent KV | Low volume, needs correctness |
+| Media | Object storage + CDN | Large immutable blobs |
+
+```sql
+CREATE TABLE messages (
+  conversation_id bigint,
+  bucket          int,        -- e.g. 10-day window, keeps partitions bounded
+  seq             bigint,
+  sender_id       bigint,
+  client_msg_id   uuid,
+  body            blob,       -- ciphertext if E2EE
+  sent_at         timestamp,
+  PRIMARY KEY ((conversation_id, bucket), seq)
+) WITH CLUSTERING ORDER BY (seq DESC);
+```
+
+The time bucket stops a busy group from growing one unbounded partition; Discord's message store uses the same `(channel_id, bucket)` shape. Retention is a product choice. WhatsApp treats the phone as the store of record and deletes messages from servers after delivery. Slack and Telegram cloud chats keep full history for search and multi-device sync. Same architecture, very different storage bills.
+
+### Groups, presence and media
+
+**Groups fan out on write.** The chat service persists the message once in the group's partition, reads the cached member list, and delivers to each member's online devices; offline members get a push and sync later. It works because groups are bounded. Broadcast channels with millions of followers switch to fan-out on read: store once, clients pull when they open the channel. This is the same trade-off as the [news feed](/courses/system-design-interviews/design-news-feed).
+
+**Presence is ephemeral and best effort.** The gateway sets `presence:{user}` in Redis with a TTL refreshed by heartbeats; when heartbeats stop, the key expires and last seen is the last heartbeat. The cost is fan-out: a status change could notify every contact. So publish presence only to users **currently viewing** that chat, debounce reconnect flaps of a few seconds, and never put presence on the durable path. Typing indicators follow the same rules.
+
+**Media goes out of band.** The app compresses and encrypts the file with a fresh key, uploads it straight to object storage with a presigned URL, then sends a normal chat message carrying the media ID, the key and a hash. The recipient downloads through the CDN. Forwarding reuses the same blob. Gateways never carry megabytes.
+
+**End-to-end encryption** (WhatsApp uses the Signal Protocol) means servers relay ciphertext only. Consequences to state: no server-side search or content scanning, each device has its own keys so messages are encrypted per device (groups use sender keys to upload one ciphertext), and the server still sees metadata.
+
+## Interview answer
+
+"Twenty billion messages a day is about 230,000 a second, with 250 million concurrent connections, so I put thin WebSocket gateways behind an L4 balancer, about 500 of them, and a Redis session registry mapping devices to gateways. A stateless chat service dedupes on the client message ID, assigns a per-conversation sequence number, writes to a wide-column store partitioned by conversation and time bucket, and only then acks the sender. It routes to the recipient's gateway, or sends a push if they're offline; on reconnect the device syncs everything after its last sequence. Retries plus dedup on both ends give effectively-once delivery. Groups fan out on write because they're capped; presence is TTL-based and only sent to people viewing the chat; media goes straight to object storage with presigned URLs."
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| WebSocket | Full duplex, low overhead | Stateful tier; reconnect storms | Default for chat |
+| Long polling / SSE | Works through strict proxies | Extra requests or one-way only | Fallback transport |
+| Direct RPC to gateway | One hop, simple | Chat service must know gateway addresses | Moderate scale |
+| Pub/sub channel per gateway | Decoupled; easy fan-out | Broker to run; extra hop | Many services push to users |
+| Fan-out on write (groups) | Fast reads; simple delivery | Writes grow with group size | Groups up to about a thousand |
+| Fan-out on read (channels) | One write per message | Reads do the work | Broadcast channels |
+| Delete after delivery | Small storage; less to leak | No server history or search | Privacy-first messengers |
+| Keep full history | Multi-device sync, search | Storage cost; compliance scope | Workplace chat |
+
+## Failure modes
+
+- **Gateway crash.** Hundreds of thousands of clients reconnect at once and can knock over the next gateways. Clients use exponential backoff with jitter; drain gateways gradually on deploys.
+- **Ack before persist.** Rare lost messages that senders swear they sent. Show up as missing `seq` values; fix the order of operations.
+- **Duplicate messages.** Users see a message twice after a network blip. The dedup key is missing or scoped wrong; enforce uniqueness on `(sender, client_msg_id)`.
+- **Hot group partition.** A very active 1,000-member group pins one partition and its receipts flood the system. Batch receipts, bucket the partition by time, and cap group size.
+- **Presence storm.** A region-wide reconnect triggers millions of online/offline updates. Debounce, and send presence only to active viewers.
+- **Push token drift.** Offline users never get notified because tokens expired. Refresh tokens on app start and prune tokens that APNs or FCM reject.
+
+## Likely follow-ups
+
+**How does it scale 10×?** Add gateways (connections scale linearly), shard the session registry, and add message-store nodes. Keep users in a home region near them, and route cross-region messages over a backbone between regional chat services. Receipt batching and presence scoping matter more as volume grows.
+
+**How do you support multiple devices per user?** The registry maps a user to a set of device sessions, and delivery fans out to each. Each device keeps its own cursor and acks separately. With E2EE, each device has its own keys, so the sender encrypts per device.
+
+**How do you guarantee order in a group where two people send at once?** The server picks the order: both messages go through the conversation's partition, which assigns `seq` in arrival order. Every member renders by `seq`, so all devices agree, even if that differs from what each sender saw locally.
+
+**What if Kafka sits in the path?** Partition the topic by conversation ID so one consumer handles a conversation in order. It adds durability and replay but also latency; many designs write to the store synchronously and use Kafka only for side effects like push and analytics. See [queues, streams and event-driven design](/courses/system-design-interviews/queues-streams-and-event-driven).
+
+## What changes by level
+
+- **Mid-level:** WebSockets with a gateway tier, a session registry, persist-then-ack, offline storage with push, and a reasonable message table.
+- **Senior:** per-conversation sequence numbers and gap detection, idempotent sends and effectively-once delivery, receipt batching, presence scoping, media out of band, and the fan-out choice for groups versus channels.
+- **Staff:** reconnect storms and graceful drains, multi-region homing, retention as a cost and privacy decision, E2EE consequences for search and moderation, and the metrics that prove delivery (time to deliver, undelivered backlog age).
+
+## Common wrong answers
+
+- "Use HTTP polling every second." It costs battery and server load and still adds latency; use a persistent connection.
+- "Order by timestamp." Phone clocks drift and servers race; use server-assigned per-conversation sequence numbers.
+- "Kafka guarantees exactly-once, so we're done." Delivery to a phone over a flaky network is at-least-once; you still need client IDs and dedup.
+- "Broadcast presence to all contacts." That multiplies every connect and disconnect by hundreds; send it only to active viewers.
+
+## Takeaway
+
+Thin WebSocket gateways plus a session registry move messages; a stateless chat service persists before acking and orders by per-conversation sequence. Retries plus dedup give effectively-once delivery, and groups, presence and media each get their own cheap path.
+
+## Further reading
+
+- [Hello Interview: Design WhatsApp](https://www.hellointerview.com/learn/system-design/problem-breakdowns/whatsapp)
+- [Discord: How Discord stores trillions of messages](https://discord.com/blog/how-discord-stores-trillions-of-messages)
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455)

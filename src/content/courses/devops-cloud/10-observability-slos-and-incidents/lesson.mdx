@@ -1,0 +1,168 @@
+import { ErrorBudgetMeter } from "@/components/widgets/ErrorBudgetMeter";
+
+Interviewers ask about observability two ways. "How do you know your service is healthy?" tests whether you measure what users feel. "It's 2 a.m. and the pager fires, what do you do?" tests incident response. The [backend observability lesson](/courses/backend/observability) covers logs, metrics and traces, and [LLM tracing and observability](/courses/shipping-llm-apps/llm-tracing-and-observability) covers span trees for model calls. This lesson adds SLO math, alerting and the incident loop.
+
+## The dashboard was green while users waited
+
+Your RAG assistant has an alert on CPU above 80% and a dashboard of average latency. On launch day the CPU sits at 40% and the average looks fine. Meanwhile 6% of users wait 20 seconds for the first token, because the LLM provider is throttling you and your retries are stacking up. Support finds out before you do. The interviewer asks what you would measure and alert on instead.
+
+## What it means
+
+**Observability** is being able to answer new questions about production from the telemetry you already emit. It rests on three signals:
+
+- **Metrics:** cheap numeric time series such as request counts, latency histograms and token counters. Use them for dashboards and alerts.
+- **Logs:** structured events, one JSON line per event, carrying a request ID and trace ID. Use them for detail on one request.
+- **Traces:** a tree of timed spans for one request across services and steps: retrieval, rerank, model call, tool call. Use them to see where time and money went.
+
+**OpenTelemetry (OTel)** is the vendor-neutral standard for producing all three. Its SDKs instrument code, the Collector receives, processes and exports data, and OTLP is the wire protocol.
+
+Two checklists say what to measure:
+
+- **RED**, for services: **R**ate (requests per second), **E**rrors (failed requests per second), **D**uration (latency distribution).
+- **USE**, for resources: **U**tilization (busy fraction), **S**aturation (queued work), **E**rrors. Apply it to CPU, memory, DB connections, GPU KV cache and provider quota.
+
+Then the reliability vocabulary:
+
+- An **SLI** (indicator) is a ratio of good events to valid events, such as the share of requests that succeed in under 2 seconds.
+- An **SLO** (objective) is a target for an SLI over a window, such as 99.5% over 28 days.
+- An **SLA** (agreement) is a contract with penalties. It is set looser than the SLO.
+- The **error budget** is 1 − SLO: the share of events allowed to fail in the window.
+
+## Example
+
+SLIs for a RAG chat endpoint, written as good ÷ valid:
+
+```text
+Availability   good = responses not 5xx and stream completed     valid = all requests except 4xx
+TTFT           good = first token within 1.5 s                    valid = all streamed requests
+Quality        good = sampled answers passing groundedness judge  valid = sampled answers judged
+Cost           tracked, not an SLO: p50 and p95 cost per request, alert on daily spend anomaly
+```
+
+An SLO and its budget:
+
+```text
+SLO: 99.5% of requests get a first token within 1.5 s, over 28 days
+Traffic: 2,000,000 requests in 28 days
+Budget: 0.5% × 2,000,000 = 10,000 slow or failed requests
+Time view: 0.005 × 28 days × 1,440 min ≈ 202 minutes of full outage
+```
+
+Day 10, the budget is 70% spent. The error budget policy says: stop risky launches, put the top cause of slow requests on the sprint, and resume when the 28-day burn returns under 1.
+
+<ErrorBudgetMeter />
+
+The widget converts an availability SLO into minutes of downtime per 30 days. Pick a target, then spend the budget on incidents until deploys freeze. Notice that 99.9% gives about 43 minutes and 99.99% only about 4.
+
+## Interview answer
+
+"I start from what users feel. For an LLM endpoint the SLIs are availability, time to first token, full response latency, and a quality SLI such as groundedness pass rate on sampled traffic. I track cost per request next to them. Each SLO is a ratio over a window, for example 99.5% of requests get a first token within 1.5 seconds over 28 days, which leaves an error budget of 0.5%. I alert on burn rate, not on CPU or raw error counts. A page fires when we're burning budget 14 times faster than sustainable over both an hour and five minutes, and a ticket opens for slow burns. Under the hood: RED metrics per service, USE for resources like the DB pool, GPU KV cache and provider quota, and OTel traces across retrieval and model calls. In an incident I mitigate first, usually by rolling back, then find the root cause, then write a blameless postmortem with owned action items."
+
+## Under the hood
+
+**Percentiles, not averages.** Latency is long-tailed. An average hides the slow 5%, and the slow tail is often your heaviest users. Record latency as a histogram and query percentiles from it, aggregated across instances. Averaging per-pod p99s gives a wrong number.
+
+```promql
+histogram_quantile(0.95,
+  sum by (le) (rate(http_server_request_duration_seconds_bucket{route="/chat"}[5m])))
+```
+
+**Burn rate.** It measures how fast you spend the budget compared with an even spend across the window:
+
+```text
+burn rate      = observed bad fraction ÷ (1 − SLO)
+time to empty  = window ÷ burn rate
+budget spent   = burn rate × (alert window ÷ SLO window)
+```
+
+With a 99.9% SLO over 30 days, a 1.44% error rate is a burn of 14.4. At that rate the whole budget is gone in 720 h ÷ 14.4 = 50 hours, and one hour of it spends 2% of the budget.
+
+**Multiwindow, multi-burn-rate alerts** (Google SRE Workbook, for a 30-day window):
+
+| Severity | Long window | Short window | Burn rate | Budget spent |
+| --- | --- | --- | --- | --- |
+| Page | 1 h | 5 min | 14.4 | 2% |
+| Page | 6 h | 30 min | 6 | 5% |
+| Ticket | 3 days | 6 h | 1 | 10% |
+
+Both windows must exceed the threshold. The long window proves the problem is significant. The short window proves it is still happening, so the alert clears soon after a fix.
+
+**Alert on symptoms.** Page on things users feel: SLO burn, a stalled queue, failed checkouts. Causes such as high CPU, one pod restarting or a full disk at 70% go to dashboards or tickets. They are useful for diagnosis but cry wolf as pages. Every page should be urgent, actionable and need a human.
+
+**LLM-specific signals.**
+
+- **TTFT** (time to first token) is the latency users perceive for streamed answers. Track it separately from total duration, which mostly reflects output length.
+- **Time per output token** and output tokens per request explain slow totals.
+- **Tokens in, cached and out**, and **cost per request** computed from a versioned price table. Track it per feature and tenant, and per successful task, because retries and agent loops multiply it.
+- **Provider 429 rate and retry count.** This is USE saturation for your quota.
+- **Quality SLIs**: groundedness or judge pass rate on sampled traffic, refusal rate, guardrail block rate and user thumbs-down rate. A deploy can be up and fast yet wrong.
+- OTel's GenAI semantic conventions name these attributes (`gen_ai.request.model`, token usage) and server metrics such as `gen_ai.server.time_to_first_token`. As of December 2026 they are still marked Development, so pin the version you emit.
+
+**Incident loop.**
+
+1. **Detect.** The burn-rate alert pages the on-call engineer.
+2. **Triage and declare.** Gauge severity by user impact, name an incident commander, open a channel.
+3. **Mitigate first.** Roll back the last deploy, flip the flag, fail over to the backup model. Root cause comes later.
+4. **Communicate.** Update the status page and stakeholders on a fixed cadence.
+5. **Resolve and verify.** Watch the SLI recover.
+6. **Postmortem.** Write it blamelessly: a timeline, the impact in budget terms, contributing factors, what went well, and action items with owners and dates. Blameless means asking how the system allowed the mistake, not who made it.
+
+## Numbers to know
+
+- **99.9% over 30 days:** 43.2 minutes of budget. 99.5%: 3.6 hours. 99.99%: 4.3 minutes.
+- **Burn 14.4 over 1 h** spends 2% of a 30-day budget and empties it in 50 hours.
+- **Standard alert set:** 14.4× (1 h/5 min) and 6× (6 h/30 min) page; 1× (3 days/6 h) tickets.
+- **SRE Workbook example policy:** if one class of outage uses more than 20% of the budget in a quarter, it gets a P0 item in next quarter's planning.
+- **Chat TTFT target:** under about 1 s is a common starting point. Set yours from user research.
+- **Percentiles:** report p50, p95 and p99 from histograms, aggregated across instances.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Threshold alerts on causes (CPU > 80%) | Easy to set up | Noisy, misses user-facing failures | Capacity tickets, not pages |
+| Static error-rate alert (> 1% for 5 min) | Simple, catches outages | Ignores budget, flaps on low traffic | Very small services |
+| Multi-burn-rate SLO alerts | Pages scale with real budget risk, few false pages | Needs good SLIs and some setup | Any service with an SLO |
+| Tight SLO (99.99%) | Strong promise to users | 4 minutes a month, slows every change | Payments, auth, core APIs |
+| Loose SLO (99%) | Fast iteration | 7 hours a month of allowed failure | Internal tools, early products |
+| Sampled quality judging | Catches wrong-but-fast answers | Judge cost, needs calibration | Any LLM feature in production |
+
+## Failure modes
+
+- **Green dashboards, angry users.** You alert on averages and CPU while p95 TTFT doubles. Fix: SLIs measured at the edge or in the client, percentiles from histograms.
+- **Alert fatigue.** The on-call gets 40 pages a week and starts ignoring them. Fix: page only on burn rate and clear user-facing symptoms, and review every page in a weekly meeting.
+- **Low-traffic flapping.** Three errors out of 50 requests at night trip a 5% threshold. Fix: minimum request counts on alerts, longer windows, or synthetic probes.
+- **Silent quality regression.** A prompt change keeps latency and errors flat, but groundedness drops from 92% to 78%. Fix: a quality SLI on sampled traffic, with dashboards sliced by prompt version.
+- **Cost incident with no error.** An agent loop or a retry storm triples tokens per request. Fix: cost per request as a tracked signal, daily spend anomaly alerts and per-tenant budgets.
+- **Postmortems with no follow-through.** The same outage recurs. Fix: action items with owners and due dates, tracked as real work and tied to the budget policy.
+
+## Likely follow-ups
+
+**Why not set the SLO to 100%?**
+Nothing is 100% reliable. The network, the provider and your users' phones all fail sometimes. A 100% target leaves no budget, so every change becomes a risk nobody can take. The SLO should match what users notice, and the budget is what pays for shipping.
+
+**How do you set an SLO for a service with no history?**
+Measure the SLI for a few weeks first. Set the SLO slightly below current performance and at a level users accept, then tighten it as you learn. Write the error budget policy at the same time, or the SLO is just a number on a dashboard.
+
+**Your LLM provider has an outage. Does it burn your budget?**
+Yes, if users saw failures. Users don't care whose fault it was. That's why you build fallbacks: a second region, a second provider or a degraded mode. It's also why the provider's SLA has to be stricter than the SLO you promise.
+
+**What goes in a postmortem?**
+Summary and impact (users affected, minutes, budget spent), a timeline, the trigger and the contributing factors, detection and mitigation, what went well and badly, and action items with owners. It's blameless: it asks how the system made the mistake easy.
+
+## Common wrong answers
+
+- **"We monitor CPU and memory and alert at 80%."** Those are causes, not symptoms. Users feel latency and errors. Alert on SLO burn, and keep resources on dashboards.
+- **"Our average latency is 400 ms, so we're fine."** Averages hide the tail. Quote p95 or p99 from a histogram, and TTFT for streamed responses.
+- **"SLA and SLO are the same thing."** The SLO is the internal target. The SLA is a contract with penalties, set looser so you breach the SLO well before you owe customers money.
+- **"During an incident I'd first find the root cause."** Mitigate first by rolling back, failing over or flipping a flag. Root cause can wait until users are no longer hurting.
+
+## Takeaway
+
+Define SLIs from what users feel, including TTFT and answer quality for LLM apps, turn them into SLOs with error budgets, and page on burn rate. When it fires, mitigate first and learn later.
+
+## Further reading
+
+- [Google SRE Workbook: Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/)
+- [Google SRE Workbook: Example error budget policy](https://sre.google/workbook/error-budget-policy/)
+- [OpenTelemetry documentation](https://opentelemetry.io/docs/)

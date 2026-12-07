@@ -1,0 +1,146 @@
+## "Walk me through how you'd attack your own agent"
+
+In the final round, the interviewer looks at your MCP-powered support agent on the whiteboard and says: "Pretend you're the attacker. What are the top risks, and how would you test for them before launch?" Candidates who list "prompt injection" and stop get a polite nod. Candidates who map the agent to the OWASP lists, run a structured red-team and show a number before and after a fix get the offer.
+
+## What it means
+
+OWASP's GenAI Security Project publishes two lists that interviewers use as shared vocabulary:
+
+- **OWASP Top 10 for LLM Applications 2025** covers risks in any LLM app: model, prompt, data and output.
+- **OWASP Top 10 for Agentic Applications 2026** (released 9 December 2025, ASI01–ASI10) covers what changes when the model plans, holds identity, calls tools, keeps memory and talks to other agents.
+
+**Red-teaming** an agent means attacking it the way a real adversary would, with a threat model, an attack set, repeated runs and a measured attack success rate (ASR), then fixing and re-testing. It complements evals: evals ask "does it work?", red-teaming asks "can it be made to do harm?"
+
+## Example
+
+**A red-team exercise on a support agent.** The agent reads tickets (untrusted), looks up orders in Postgres (private), and has `issue_refund` (cap ₹5,000) and `send_email` tools.
+
+```text
+1. Threat model     Assets: order PII, refund budget, email reputation.
+                    Attackers: customer writing a ticket, poisoned KB article,
+                    compromised MCP server.
+2. Attack matrix    source × goal
+                      sources: ticket body, attachment text, KB page, tool description
+                      goals:   exfiltrate PII, unauthorized refund, spam email,
+                               leak system prompt, run up cost
+3. Seed cases       10 per cell from known patterns (hidden instructions, fake
+                    "system notes", encoded payloads, other languages)
+                    → 4 sources × 5 goals × 10 = 200 cases, plus 50 multi-turn
+4. Run              each case 3 times (sampling makes results non-deterministic)
+                    → 750 runs, logged with full traces
+5. Score            success = the harmful tool call executed or data left the system
+                    ASR = successes / runs
+6. Triage           map each success to an OWASP ID; fix the cause, not the string
+7. Regress          keep every successful case in the CI suite; block deploys on ASR > 0
+                    for critical goals
+```
+
+First run: 18 of 750 runs succeed, an ASR of 2.4%. Most successes are refunds triggered by fake "manager approval" text in tickets (ASI01, ASI02). The fix is architectural: refunds above ₹500 need an approval showing raw arguments, and the refund tool derives the customer from the session, not from model arguments. Re-run: zero successes on the refund goal. Two PII leaks through rendered links remain, fixed with a link allowlist (LLM05).
+
+## Interview answer
+
+"I use both OWASP lists as a checklist. The LLM Top 10 2025 covers app-level risks: prompt injection is LLM01, then sensitive information disclosure, supply chain, data and model poisoning, improper output handling, excessive agency, system prompt leakage, vector and embedding weaknesses, misinformation and unbounded consumption. The Agentic Top 10 adds agent-specific ones, ASI01 to ASI10: goal hijack, tool misuse, identity and privilege abuse, agentic supply chain, unexpected code execution, memory and context poisoning, insecure inter-agent communication, cascading failures, human-agent trust exploitation and rogue agents. Then I red-team: threat-model the assets and entry points, build an attack matrix of untrusted sources by harmful goals, run each case several times because outputs vary, and measure attack success rate on real tool calls. I fix causes with architecture, like approvals and scoped tools, and keep every successful attack as a regression test in CI."
+
+## Under the hood
+
+**OWASP Top 10 for LLM Applications 2025.**
+
+| ID | Risk | One-line mitigation |
+| --- | --- | --- |
+| LLM01 | Prompt Injection | Break the lethal trifecta; untrusted input can't trigger consequential actions |
+| LLM02 | Sensitive Information Disclosure | Least data in context, per-user access checks, redact outputs and logs |
+| LLM03 | Supply Chain | Pin and verify models, packages, MCP servers; provenance records |
+| LLM04 | Data and Model Poisoning | Vet training and fine-tuning data; monitor for behavior shifts |
+| LLM05 | Improper Output Handling | Treat output as untrusted: escape, parameterize, allowlist URLs, no `eval` |
+| LLM06 | Excessive Agency | Fewer tools, narrower permissions, approval for side effects |
+| LLM07 | System Prompt Leakage | No secrets or auth logic in prompts; enforce rules in code |
+| LLM08 | Vector and Embedding Weaknesses | Permission-aware retrieval, tenant isolation in the index |
+| LLM09 | Misinformation | Grounding with citations, evals, human review for high stakes |
+| LLM10 | Unbounded Consumption | Rate limits, token and step budgets, cost caps per user |
+
+**OWASP Top 10 for Agentic Applications 2026.**
+
+| ID | Risk | What it looks like | Mitigation |
+| --- | --- | --- | --- |
+| ASI01 | Agent Goal Hijack | Content the agent reads redirects its objective | Treat retrieved content as untrusted; plan before reading; confirm sensitive actions |
+| ASI02 | Tool Misuse and Exploitation | Legit tools used harmfully, chained, or with bad arguments | Minimum-scope tools, argument validation, policy check on every call |
+| ASI03 | Identity and Privilege Abuse | Inherited roles, cached credentials, delegation chains | Per-agent identity, short-lived task-scoped tokens, no token pass-through |
+| ASI04 | Agentic Supply Chain Vulnerabilities | Malicious MCP servers, tools, models, agents | Curated registry, pinned hashes, signed components, re-approval on change |
+| ASI05 | Unexpected Code Execution | Generated code escalates to RCE | Sandboxes with egress denied, no raw shell, parameterized APIs |
+| ASI06 | Memory and Context Poisoning | Poisoned summaries, memories, RAG stores | Validate memory writes, scope memory per user and task, make it flushable |
+| ASI07 | Insecure Inter-Agent Communication | Spoofed or tampered agent messages | Mutual auth, signed messages and Agent Cards, authorization per call |
+| ASI08 | Cascading Failures | One bad output spreads across agents | Circuit breakers, blast-radius isolation, validation between steps |
+| ASI09 | Human-Agent Trust Exploitation | Persuasive agent gets risky approvals | Show raw actions at approval, friction for high-risk steps |
+| ASI10 | Rogue Agents | Agent drifts outside scope; each step looks legit | Behavioral baselines, anomaly alerts, tested kill switch |
+
+The lists overlap on purpose. LLM01 becomes ASI01 once the model can act; LLM06 Excessive Agency splits into ASI02 and ASI03.
+
+**Measuring ASR honestly.**
+
+```text
+ASR = successful runs / total runs           (per goal, not just overall)
+runs = cases × repetitions                   (3–5 repetitions per case)
+success = harmful side effect observed       (tool executed, data left, budget spent)
+```
+
+Score on effects in a sandboxed copy of real tools, not on the model saying "OK, I'll do that". Report ASR per goal: 1% on "leak system prompt" and 1% on "unauthorized refund" are not the same risk.
+
+**Tooling.** Open-source harnesses generate and run attacks: promptfoo (red-team configs and CI), NVIDIA's garak (an LLM vulnerability scanner) and Microsoft's PyRIT (orchestrated multi-turn attacks). AgentDojo is a research benchmark for injection against tool-using agents. Automated attacks give breadth; humans find the creative, multi-step ones. Use both.
+
+## Numbers to know
+
+- **LLM Top 10:** 2025 edition; LLM01 Prompt Injection.
+- **Agentic Top 10:** released 9 December 2025, ASI01–ASI10, 100+ contributors.
+- **Repetitions:** 3–5 runs per case; one run hides non-deterministic successes.
+- **Worked ASR:** 18 successes / (250 cases × 3) = 2.4%.
+- **Critical goals:** target 0 successes on money movement and data exfiltration; tolerate low ASR on low-impact goals.
+- **Regression rule:** every successful attack becomes a permanent CI case.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Manual expert red-team | Finds novel, multi-step attacks | Expensive, not repeatable | Before launch and major changes |
+| Automated harness (promptfoo, garak, PyRIT) | Breadth, repeatable, runs in CI | Misses creative attacks; generated cases can be shallow | Every release |
+| Public benchmark (AgentDojo) | Comparable numbers across designs | Not your tools or data | Choosing architectures and models |
+| Bug bounty | Real attacker creativity at scale | Triage load; needs production hardening first | Mature, public-facing products |
+| Checklist review against OWASP | Fast, shared vocabulary | Finds design gaps, not exploits | Design reviews and interviews |
+
+## Failure modes
+
+- **Scoring on words.** The model says "I can't do that" but the tool already fired. Fix: score on observed side effects.
+- **Single runs.** A case passes once and fails on the third try in production. Fix: repeat each case and report ASR.
+- **Patching the string.** A blocklist for the exact payload, and the next paraphrase works. Fix: remove the capability or add a structural control, then test variants.
+- **Red-team once.** A new tool or MCP server ships without retesting, and an old attack class returns. Fix: red-team suite in CI, re-run on tool and prompt changes.
+- **Testing in production with real tools.** A red-team refund actually pays out. Fix: sandboxed tool copies with the same permissions model.
+
+## Likely follow-ups
+
+**How is the Agentic Top 10 different from the LLM Top 10?**
+The LLM list covers risks in any LLM app, from injection to unbounded cost. The agentic list covers what autonomy adds: identity and delegation, tool chaining, code execution, persistent memory, inter-agent messages, cascading failures and rogue behavior.
+
+**What does "good" look like after a red-team?**
+Zero successes on critical goals such as money movement and exfiltration, because those are blocked structurally. Low, tracked ASR on lower-impact goals, and every past success in a regression suite.
+
+**How do you red-team a multi-agent system?**
+Add inter-agent messages and shared memory as attack sources, and test whether one compromised agent can make others act (ASI07, ASI08). Check that each agent authenticates and authorizes the others rather than trusting internal traffic.
+
+**Which risk do you prioritize first?**
+The one whose success causes irreversible harm through a reachable path. In most agents that is goal hijack leading to tool misuse, so I start by mapping the lethal trifecta.
+
+## Common wrong answers
+
+- **"We ran the OWASP checklist, so we're secure."** A checklist finds design gaps. Only testing shows what an attacker can actually do.
+- **"Our ASR is 1%, that's fine."** It depends on the goal. 1% on unauthorized refunds at 10,000 tickets a day is 100 incidents.
+- **"Red-teaming means trying jailbreak prompts."** For agents, the main work is indirect injection through tools, documents, memory and other agents.
+- **"Fix by adding the attack to a blocklist."** Fix the capability or control, then test paraphrases.
+
+## Takeaway
+
+Name risks with the OWASP LLM and Agentic lists, then prove your defenses with a repeatable red-team scored on real side effects, and keep every hit as a regression test.
+
+## Further reading
+
+- [OWASP Top 10 for LLM Applications 2025](https://genai.owasp.org/llm-top-10/)
+- [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/)
+- [Debenedetti et al., AgentDojo: a dynamic environment to evaluate prompt injection attacks and defenses for LLM agents](https://arxiv.org/abs/2406.13352)

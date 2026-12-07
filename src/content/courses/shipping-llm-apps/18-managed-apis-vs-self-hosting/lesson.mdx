@@ -1,0 +1,133 @@
+"Should we self-host?" comes up in nearly every GenAI design round. The strong answer is not "open models are cheaper". It walks through data rules, capacity mode, GPU memory and utilization, with numbers.
+
+## The bank that can't send data abroad
+
+You are building a loan-document assistant for an Indian lender. The security team says prompts containing customer data must be processed inside India. The prototype calls a US-hosted provider API. Traffic is about 2 million tokens an hour during business hours and near zero at night. The CTO asks whether to buy GPUs, use a cloud-hosted model in an Indian region, or keep the provider API.
+
+## What it means
+
+There are three ways to get a model behind your endpoint:
+
+1. **Direct provider API.** Call the model vendor's endpoint. Pay per token, zero ops, newest models first. Data is processed where the vendor runs it, under its terms and retention settings.
+2. **Cloud-managed model service.** Amazon Bedrock, Microsoft Foundry (Azure OpenAI) or Google's Vertex AI (folded into the Gemini Enterprise Agent Platform in 2026) host the same or similar models inside your cloud account. You get IAM, private networking, regional processing choices and the cloud's quota system.
+3. **Self-hosting open weights.** Run an open-weight model with a server such as vLLM on GPUs you rent or own. You control data, model and latency, and you own capacity, upgrades and on-call.
+
+Within the managed options you also choose a **capacity mode**:
+
+- **On-demand:** pay per token, limited by TPM and RPM quotas, best effort under load.
+- **Provisioned or reserved:** pay for capacity by time (Azure PTUs, Bedrock's reserved tier), and get guaranteed throughput and steadier latency whether you use it or not.
+- **Batch:** about 50% off, results within about 24 hours.
+
+## Example
+
+Sizing a self-hosted option for the lender: an 8B open model in fp16, 32 concurrent sequences of 4,096 tokens.
+
+```text
+weights   = 8B params × 2 bytes                         ≈ 16 GB
+KV cache  = 128 KiB/token × 4,096 tokens × 32 sequences = 16 GiB
+total     ≈ 32 GB  + 10–20% for activations and runtime ≈ 35–38 GB
+```
+
+That does not fit a 24 GB GPU. It fits one 48 GB or 80 GB GPU. A 70B model in fp16 needs about 140 GB for weights alone, so two 80 GB GPUs before any KV cache. With fp8 weights (about 70 GB) on two 80 GB GPUs, roughly 70 GB remains for KV cache. At 320 KiB per token for Llama-3-70B, that is about 230K tokens in flight.
+
+Now the cost side, with assumed figures. A $4 per hour GPU serving 1,000 output tokens per second at full load makes 3.6M tokens an hour, about $1.11 per million. The lender's traffic is busy 10 hours a day and idle at night, so average utilization is around 30% and the effective price is about $3.70 per million, before staff time. Meanwhile a cloud-managed model in an Indian region meets the residency rule with no GPUs. The answer for this lender: cloud-managed, regional, on-demand, with a reserved tier only once steady volume justifies it.
+
+## Interview answer
+
+"I decide on four things: data rules, quality needed, volume shape and team capacity. If the data can't leave a region, I first check whether a cloud-managed service offers the model in that region or data zone, with private endpoints. That usually meets residency without running GPUs. Then capacity mode. On-demand for bursty traffic, provisioned or reserved for steady high volume or when I need predictable latency, and batch at half price for offline jobs. I self-host only for high steady volume, a hard requirement no managed option meets, or a fine-tuned open model. Then I size GPUs: parameters times bytes per parameter for weights, plus KV cache per token times tokens in flight, plus 10 to 20% overhead. Self-hosted cost per token scales with one over utilization, so idle GPUs at night can make it more expensive than the API."
+
+## Under the hood
+
+**Data residency.** Ask where inference runs, not just where data is stored. Azure's deployment types make this explicit (as of 2026):
+
+| Azure type | Inference processed in | Billing |
+| --- | --- | --- |
+| Global Standard / Provisioned / Batch | Any Azure region | Per token / PTU / 50% off |
+| Data Zone Standard / Provisioned / Batch | The US, EU or APAC data zone | Per token / PTU / 50% off |
+| Standard / Regional Provisioned | The chosen Azure geography | Per token / PTU |
+
+Bedrock has the same idea through in-region calls versus cross-region inference profiles, which route to other regions in a profile for capacity. Indian sector rules can be stricter than the general DPDP Act. RBI's 2018 directive, for example, requires payment-system data to be stored only in India. Confirm with your compliance team, then pick the narrowest processing scope that has the model you need. New models usually land in global deployments first and regional ones later.
+
+**Quotas.** Managed APIs cap requests per minute and tokens per minute per model, region and account or project. Limits are soft and raised by request, but increases take time and are not guaranteed. On Bedrock, on-demand traffic takes priority over batch jobs. Provisioned capacity has no RPM throttling within what you bought. Self-hosting has no quota, only the throughput of your GPUs.
+
+**GPU memory sizing.**
+
+```text
+weights  = params × bytes_per_param          (fp16/bf16 = 2, fp8/int8 = 1, int4 ≈ 0.5)
+KV/token = 2 × layers × kv_heads × head_dim × bytes_per_elem
+KV total = KV/token × context × concurrent sequences
+need     ≈ (weights + KV total) × 1.1–1.2
+```
+
+vLLM pre-allocates a fraction of GPU memory (`gpu_memory_utilization`, default 0.9) and fills what's left after weights with KV-cache blocks. So the real question is how many tokens in flight remain after weights. The [KV cache lesson](/courses/llm-fundamentals/kv-cache) has the per-model numbers.
+
+**Self-hosted cost per token.**
+
+```text
+$ per 1M tokens = GPU $/hour ÷ (tokens/sec × 3,600 × utilization) × 1,000,000
+```
+
+Tokens per second is aggregate throughput under batching at your real prompt and output lengths (see [LLM serving and latency](/courses/llm-fundamentals/llm-serving-and-latency)). Utilization is the lever: 25% utilization means four times the full-load price. APIs pool many customers, so they run hot and pass some of that on.
+
+**Running it.** LLM serving is unlike a web service. Cold starts load tens of GB of weights. Autoscale on queue depth or batch size, not GPU utilization, which reads "busy" while memory-bound. Spot GPUs suit only interruptible work. The deployment details are in [Self-hosting LLMs on GPUs](/courses/devops-cloud/self-hosting-llms-on-gpus) and [Managed LLM platforms](/courses/devops-cloud/managed-llm-platforms).
+
+## Numbers to know
+
+- **Weights:** about 2 bytes per parameter in fp16. 8B ≈ 16 GB, 70B ≈ 140 GB. fp8 halves it, int4 roughly quarters it.
+- **KV per token (fp16):** Llama-3-8B 128 KiB, Llama-3-70B 320 KiB.
+- **Overhead:** add 10–20% for activations and runtime. vLLM uses 90% of GPU memory by default.
+- **Batch:** about 50% off on Azure Global and Data Zone Batch, Bedrock batch and the direct provider APIs.
+- **Bedrock reserved tier:** 1- or 3-month commitments, which AWS guidance says save about 30–50% for steady load.
+- **Utilization:** self-hosted cost per token scales as 1 / utilization. 30% average utilization means 3.3× the full-load price.
+- **Break-even rule of thumb:** below a few GPUs' worth of steady traffic, managed APIs are usually cheaper once staff time is counted.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Direct provider API, on-demand | Newest models, zero ops, pay per token | Shared quotas, vendor's data location and terms | Prototypes, bursty traffic, no residency rule |
+| Cloud-managed, on-demand | IAM, private endpoints, regional or data-zone processing | Models arrive later in narrow regions; quotas per region | Residency or enterprise networking needs |
+| Provisioned or reserved | Guaranteed throughput, steady latency | Paid whether used or not; commitments | Steady high volume, latency SLOs |
+| Batch | About 50% off | Up to 24 hours, best effort | Offline evals, backfills, bulk enrichment |
+| Self-hosted open weights | Full data control, fine-tuned models, no per-token fee | GPUs, idle cost, upgrades, on-call | High steady volume, air-gapped needs, custom models |
+| Hybrid | Self-host the base load, API for overflow | Two stacks to run and evaluate | Large steady base with spiky peaks |
+
+## Failure modes
+
+- **Global routing breaks a residency promise.** The team picked the cheapest global deployment and processing left the country. Notice it in an audit or a customer questionnaire. Fix: pick a regional or data-zone deployment type and enforce it with policy.
+- **429s at peak on on-demand.** Throttling appears during business hours. Notice it in 429 rate and retry counts. Fix: backoff with jitter, request quota, spread across regions or models, and move steady base load to provisioned capacity.
+- **Paying for idle provisioned capacity.** PTUs bought for peak sit at 20% use. Track utilization of reserved units. Fix: reserve for the base load only and serve bursts on-demand.
+- **OOM under concurrency.** The self-hosted model works for one user and crashes at 30. Fix: size KV cache from the formula, cap max sequence length and max concurrent sequences.
+- **Idle GPUs.** A cluster sized for peak runs at 15% average utilization, so it costs more per token than the API. Fix: autoscale on queue depth, scale to a floor at night, or send overflow to an API.
+- **Self-hosted model falls behind.** Six months later managed models are clearly better and your evals show it. Fix: budget for regular re-evaluation and model swaps, which an API gives you free.
+
+## Likely follow-ups
+
+**How do you size GPUs for a 70B model?**
+Weights first: 70B × 2 bytes is 140 GB in fp16, so two 80 GB GPUs with tensor parallelism and little room left. In fp8 the weights are about 70 GB, leaving roughly 70 GB on two GPUs for KV cache. At 320 KiB per token that is about 230K tokens in flight, about 28 sequences of 8K. Then load-test throughput at real lengths.
+
+**When is provisioned throughput worth it?**
+When traffic is steady enough that the reserved capacity stays busy, or when you need predictable latency that best-effort on-demand doesn't give. Compute the monthly on-demand cost of your base load against the commitment. Reserve the base, and serve bursts on-demand.
+
+**How do you meet data residency without self-hosting?**
+Use a cloud-managed service in a regional or data-zone deployment that processes inference where the rules require, with private endpoints and no public egress. Check data retention and abuse-monitoring settings too. Self-host only if no managed option has a good enough model in scope.
+
+**Why not self-host to save money?**
+Per-token cost depends on utilization and staff time. A GPU that is busy 30% of the day costs over three times its full-load price per token, plus engineers to run it. At low or bursty volume the API wins. Self-hosting pays off at high steady volume or when control is the requirement.
+
+## Common wrong answers
+
+- **"Open models are free."** The weights are free. GPUs, idle hours, upgrades and on-call are not.
+- **"Data residency means where data is stored."** Inference processing location matters too. Global deployments may process prompts in any region.
+- **"GPU memory = parameters × 2."** That is weights only. KV cache grows with context × concurrency and often rivals the weights.
+- **"Scale self-hosted LLMs on GPU utilization."** vLLM pre-allocates memory and decode is memory-bound, so the metric reads high. Scale on queue depth or batch size.
+
+## Takeaway
+
+Pick by data rules, volume shape and team capacity, then capacity mode: on-demand for bursts, provisioned for steady load, batch for offline work. Self-host only when utilization stays high or control is mandatory, and size GPUs as weights plus KV cache plus overhead.
+
+## Further reading
+
+- [Microsoft Foundry: deployment types and data processing locations](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
+- [Amazon Bedrock: capacity, limits and cost optimization](https://docs.aws.amazon.com/bedrock/latest/userguide/capacity-limits-cost-optimization.html)
+- [vLLM documentation](https://docs.vllm.ai/en/latest/)

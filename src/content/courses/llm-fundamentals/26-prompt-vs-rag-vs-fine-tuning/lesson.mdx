@@ -1,0 +1,134 @@
+## The PM wants to fine-tune on the help center
+
+A lending startup wants a support assistant. It must answer from loan policies that change every week, reply in the brand's friendly tone, and file a JSON ticket when it can't help. The product manager says, "Let's fine-tune a model on our help center so it knows our products." The interviewer asks you whether that is the right call.
+
+## What it means
+
+Prompting, RAG and fine-tuning change three different things:
+
+- **Prompting** changes the **instructions** the model gets at inference time: the system prompt, few-shot examples and output format.
+- **RAG** changes **what the model sees**: it retrieves relevant text at query time and puts it in the context.
+- **Fine-tuning** changes **the weights**: the model's default behavior, style, format and skill on a narrow task.
+
+The short rule: **RAG for knowledge, fine-tuning for behavior, prompting first for both.** Facts that change, need citations or need access control belong in retrieval. A consistent format, tone or narrow skill that prompting can't reach cheaply belongs in fine-tuning. The three combine, and most production systems use at least two.
+
+## Example
+
+Map each requirement from the scenario to a lever.
+
+| Requirement | Lever | Why |
+| --- | --- | --- |
+| Answer from weekly-changing loan policies | RAG | Re-indexing takes minutes; retraining takes days and can't cite |
+| Friendly brand tone | Prompt plus a few examples | Usually enough; fine-tune only if the prompt grows huge |
+| JSON ticket when it can't help | Structured outputs | Schema-constrained decoding beats training for format |
+| Route 2M messages a day into 40 intents | Fine-tuned small model | A short prompt on a small model is far cheaper at this volume |
+
+Now the cost of the routing job. The prompting version uses a large model with 40 intent descriptions and 30 examples, about 2,500 input tokens per message. Assume $0.40 per million input tokens.
+
+```text
+Prompted:    2,500 tokens × 2,000,000 msgs = 5.0B tokens/day × $0.40/M = $2,000/day
+Fine-tuned:    250 tokens × 2,000,000 msgs = 0.5B tokens/day × $0.80/M = $400/day
+```
+
+The fine-tuned model is priced higher per token here, but the prompt is 10× shorter, so it still wins. Add the cost of collecting labels, training and re-evaluating every time the intents change. The prices are illustrative; check your provider.
+
+The PM's plan fails on the first row. Fine-tuning on the help center would not reliably teach the facts, could not cite them, and would be stale next week.
+
+## Interview answer
+
+"I treat them as three levers. Prompting changes instructions, RAG changes what the model sees, fine-tuning changes the weights. I start with a strong prompt and an eval set, because that's the cheapest to iterate. If failures are missing or stale knowledge, I add RAG: it updates in minutes, gives citations and respects permissions. If failures are behavior, such as a format, tone or narrow skill the prompt can't hold, or the prompt is so long that cost and latency hurt at our volume, I fine-tune, usually with LoRA on a smaller model. Fine-tuning is a poor way to add facts: models learn new facts slowly and it can increase hallucination. In practice I combine them: RAG for facts, a fine-tuned or distilled model for format and cost, and a prompt that ties them together."
+
+## Under the hood
+
+**The decision procedure.**
+
+```text
+1. Build an eval set (50–200 real cases) and a prompted baseline.
+2. Read the failures and label each one:
+     missing / stale / private knowledge  → RAG
+     wrong format                         → structured outputs, then fine-tune
+     wrong style or narrow skill          → better prompt + few-shot, then fine-tune
+     too slow / too costly at volume      → fine-tune or distill a smaller model
+     reasoning too weak                   → stronger or reasoning model first
+3. Change one lever, re-run the evals, repeat.
+```
+
+**Why fine-tuning is a poor fact store.** Ovadia et al. (2023) compared unsupervised fine-tuning with RAG for knowledge-heavy questions. RAG beat fine-tuning both on facts the model had seen in pretraining and on new facts. Gekhman et al. (2024) found that models learn new facts through fine-tuning slowly, and that once learned they increase the model's tendency to hallucinate. Facts in weights also have no source to cite, can't be filtered per user, and can't be deleted without retraining.
+
+**What each lever costs and when it updates.**
+
+| | Prompting | RAG | Fine-tuning |
+| --- | --- | --- | --- |
+| Changes | Instructions | Context | Weights |
+| Time to update | Minutes (new prompt version) | Minutes (re-index a document) | Hours to days (data, train, eval, deploy) |
+| Data needed | A few examples | The documents | Tens to thousands of labeled examples |
+| Per-request cost | Grows with prompt length | Retrieval plus extra context tokens | Short prompts; possible higher per-token price or hosting |
+| Citations and ACLs | No | Yes | No |
+| Failure it fixes | Unclear task | Missing or stale knowledge | Format, style, narrow skill, cost at scale |
+
+**Data needs.** OpenAI's fine-tuning guide sets a minimum of 10 examples and says improvements show up with 50 to 100. If 50 good examples have no effect, it says to rethink the task or prompt before adding data. LoRA on an open model usually uses hundreds to a few thousand examples (see the [LoRA lesson](/courses/llm-fundamentals/fine-tuning-with-lora)).
+
+**Ways to combine them.**
+
+- **RAG plus a fine-tuned generator.** Train the generator to answer from retrieved context and cite it. RAFT (Zhang et al., 2024) trains on a question, the right document and distractor documents, so the model learns to ignore the distractors.
+- **Fine-tune the retriever, not the generator.** Fine-tuning an embedding model or reranker on your query–passage pairs often lifts RAG more than touching the LLM.
+- **Distill the prompt.** Run a big model with a long prompt to label thousands of examples, then fine-tune a small model on those outputs (see the [distillation lesson](/courses/llm-fundamentals/distillation)). The behavior moves into the weights, and the prompt shrinks.
+- **Prompting on top of everything.** Even a fine-tuned model still needs a system prompt for the task, safety rules and the retrieved context.
+
+## Numbers to know
+
+- **Fine-tuning data:** OpenAI's minimum is 10 examples; gains typically show at 50–100. LoRA runs often use 500–5,000.
+- **Update speed:** a RAG index reflects a changed document in minutes; a fine-tune cycle takes hours to days, plus re-evaluation.
+- **Prompt cost scales with volume:** cost per day ≈ prompt tokens × requests × price. 2,500 tokens × 2M requests is 5B tokens a day.
+- **LoRA memory for a 7B model:** about 14 GB of frozen bf16 weights plus a small adapter, versus about 112 GB for full fine-tuning with Adam.
+- **Prompt caching** can cut the cost of a long, fixed prompt prefix sharply, which weakens the cost case for fine-tuning (see [prompt caching](/courses/llm-fundamentals/prompt-caching)).
+- **Platform availability changes.** As of December 2026, OpenAI's fine-tuning guide says its fine-tuning platform no longer accepts new users. Check which hosted options exist before you plan on one.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+| --- | --- | --- | --- |
+| Prompting only | Fastest to iterate; no data or training | Long prompts cost tokens and latency on every call; limited consistency | Starting out; low volume; task fits in instructions |
+| RAG | Fresh, citable, permission-aware knowledge | Retrieval pipeline to build and run; extra context tokens; retrieval failures | Facts change, are private, or need sources |
+| Fine-tuning (LoRA) | Consistent format and style; short prompts; small fast models | Labeled data, training, evals, model hosting; stale when the task changes | Stable task, high volume, behavior the prompt can't hold |
+| Long context, no retrieval | Simplest; model sees everything | Cost per call; lost-in-the-middle; window limits | Small, stable corpus under the window (see [long context vs RAG](/courses/rag-fundamentals/long-context-vs-rag-and-caching)) |
+| RAG plus fine-tuned generator | Grounded answers in the right format at low cost | Two systems to maintain and evaluate | Mature product with volume and labeled data |
+
+## Failure modes
+
+- **Fine-tuning for facts.** The model answers in the right tone with confidently wrong or outdated numbers. Symptom: errors cluster on facts that changed since the training data. Fix: move facts into retrieval and keep fine-tuning for behavior.
+- **Fine-tuning before evals.** The team trains, sees "better" answers on a few demos and ships. Symptom: regressions on cases nobody tested. Fix: build the eval set first and compare against the prompted baseline.
+- **Catastrophic forgetting.** A model tuned hard on one task gets worse at general instructions or safety refusals. Symptom: off-task requests fail. Fix: LoRA, lower learning rate, mix in general instruction data, test general skills.
+- **RAG for behavior.** Retrieving style guides or examples on every call to fix format drift. Symptom: format still varies, and prompts are long. Fix: structured outputs, or fine-tune.
+- **Stale fine-tune.** Intents or policies change, but the tuned model keeps the old ones. Symptom: a slow rise in misroutes. Fix: version the training data, monitor per-class accuracy, schedule retraining.
+
+## Likely follow-ups
+
+**"Can't we fine-tune on our docs so the model just knows them?"**
+It learns the style of the docs much faster than the facts. New facts are absorbed slowly and can raise hallucination, and you lose citations, per-user access control and quick updates. I'd put the docs in RAG and fine-tune only if format or tone still fails.
+
+**When does fine-tuning beat a long prompt on cost?**
+When volume is high and the task is stable. Compare prompt tokens × requests × price against the short prompt on the tuned model, plus training and re-evaluation. Prompt caching narrows the gap, so include it in the prompted cost.
+
+**How would you combine all three for this assistant?**
+RAG over the policies with citations. Structured outputs for the ticket JSON. A system prompt for tone and rules. Later, a LoRA-tuned small model for intent routing, distilled from the big model's labels. Each piece has its own eval.
+
+**What would you fine-tune first in a RAG system?**
+Often the embedding model or reranker, using query–passage pairs from logs. Retrieval is usually the weakest stage, and those models are cheap to tune and swap.
+
+## Common wrong answers
+
+- **"Fine-tuning teaches the model our knowledge base."** It mostly teaches behavior. Use retrieval for facts that change or need sources.
+- **"RAG and fine-tuning are alternatives; pick one."** They fix different failures and combine well.
+- **"Fine-tuning always reduces hallucination."** Training on facts the model doesn't know can increase it.
+- **"Start by fine-tuning to get the best quality."** Start with a prompt and evals. Fine-tune only for the failures they show.
+
+## Takeaway
+
+Prompting changes instructions, RAG changes context and fine-tuning changes weights. Use RAG for knowledge, fine-tuning for behavior and cost at scale, and decide from labeled eval failures, not from intuition.
+
+## Further reading
+
+- [Ovadia et al., 2023: Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs](https://arxiv.org/abs/2312.05934)
+- [Gekhman et al., 2024: Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?](https://arxiv.org/abs/2405.05904)
+- [Zhang et al., 2024: RAFT, Adapting Language Model to Domain Specific RAG](https://arxiv.org/abs/2403.10131)

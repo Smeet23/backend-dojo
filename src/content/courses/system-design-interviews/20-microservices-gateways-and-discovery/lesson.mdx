@@ -1,0 +1,149 @@
+Interviewers rarely ask "draw microservices". They ask why you split, what sits at the edge, and how services find each other. This lesson gives a defensible answer for each: monolith vs microservices, API gateway, BFF, service discovery and service mesh at the level a design round needs.
+
+## Forty engineers, one deploy
+
+A food-delivery startup has 40 engineers on one Django monolith. Deploys go out weekly and are often rolled back, because a restaurant-onboarding change keeps breaking checkout. A spike in live order tracking slows the whole site. The CTO proposes splitting into 30 microservices. Your job in the interview is to say which splits pay off, and what the system needs once it is split.
+
+## What it means
+
+A **monolith** is one deployable application with every feature inside. **Microservices** split the application into services, each owning one business capability and its own data, deployed independently and talking over the network. A **modular monolith** is one deployable with strict internal module boundaries, so later extraction is cheap.
+
+Once you split, three pieces of infrastructure appear:
+
+- An **API gateway** is the single front door for outside clients (north-south traffic). It handles routing, TLS, authentication, rate limits and request IDs.
+- A **Backend for Frontend (BFF)** is a thin, client-specific layer behind the gateway that aggregates calls and shapes responses for one client type, such as mobile.
+- **Service discovery** answers "where are the healthy instances of service X right now?" through a registry. A **service mesh** moves discovery, load balancing, retries, mTLS and telemetry for service-to-service (east-west) calls into proxies beside each service.
+
+## Example
+
+The split that fits the startup's pains:
+
+| Service | Why separate | Owns |
+|---|---|---|
+| Orders and checkout | Revenue-critical, must deploy safely | Orders, carts, order state |
+| Payments | Compliance scope, provider integrations | Payment intents, refunds, ledger |
+| Restaurants and menus | Separate team, frequent changes | Restaurants, menus, hours |
+| Delivery tracking | Very different load (location pings) | Courier locations, ETAs |
+| Notifications | Clear boundary, easy first extraction | Templates, delivery log |
+
+Accounts, promotions and support tools stay in the monolith. Five services for six or seven teams is healthy; thirty would not be.
+
+The request path after the split:
+
+```text
+mobile app → DNS → load balancer → API gateway → mobile BFF ─┬─▶ orders     (parallel)
+                    TLS, JWT check, rate limit, request ID    ├─▶ tracking
+                                                              └─▶ restaurants
+                                       one response shaped for the home screen
+```
+
+Inside the cluster, the BFF calls `http://orders`. Kubernetes DNS resolves the Service name, and the endpoints list holds only pods that pass their readiness probe.
+
+## Interview answer
+
+"I start with a modular monolith and extract a service only when a concrete pain justifies it: teams blocking each other, very different scaling, a reliability or compliance boundary. I draw boundaries along business capabilities, one bounded context per service, and each service owns its data, so no shared tables. I migrate with the strangler fig pattern: a facade in front, move one capability at a time, then delete the old code. At the edge I put an API gateway for TLS, JWT validation, rate limits and routing, and keep business logic out of it. Screen-specific aggregation goes in a BFF owned by the client team. Inside, on Kubernetes, discovery is Services plus DNS with readiness probes. I add a mesh like Istio or Linkerd only when I have dozens of services and need mTLS everywhere, consistent retries and per-hop telemetry, because it costs latency and a platform team to run."
+
+## Under the hood
+
+**What a split costs.** Every boundary turns a function call into a network call. That brings latency, partial failure, retries, eventual consistency between services (see [Sagas, outbox and dual writes](/courses/system-design-interviews/saga-outbox-and-dual-writes)), distributed tracing and a deploy pipeline per service. Availability multiplies across a synchronous chain:
+
+```text
+availability of a chain = product of each service's availability
+8 services at 99.9% → 0.999^8 ≈ 0.9920 → about 344 minutes down per 30-day month
+1 service at 99.9%  → about 43 minutes down per 30-day month
+```
+
+**Signs of a bad split.** One page needs 30 synchronous calls between services. Services must deploy in lockstep. Two services share tables "for now". A "customer service" is only CRUD over a table that everyone calls. That is a **distributed monolith**: the costs of both, the benefits of neither. The fix can be to merge services back.
+
+**Strangler fig.** Put a facade (gateway or proxy) in front. Pick a low-risk capability with a clear boundary. Build the new service with its own store, sync data with CDC during the move, shift traffic gradually with a shadow comparison, cut over, then delete the old code.
+
+**Gateway responsibilities.**
+
+| Gateway does | Gateway does not do |
+|---|---|
+| TLS termination, JWT validation | Business rules ("premium users get…") |
+| Per-key rate limits and quotas | Fine-grained authorization on records |
+| Routing, versioning, request IDs, tracing | Owning data |
+| Timeouts and breakers per backend | Screen-specific composition (that is the BFF) |
+
+Run it as many stateless instances across zones. Keep shared state such as rate-limit counters in an external store, and decide fail-open vs fail-closed when that store is down. A gateway that collects business logic becomes a shared monolith every team must change: the god-gateway anti-pattern. Examples: Kong, AWS API Gateway, Apigee, Envoy Gateway.
+
+**BFF vs GraphQL.** A BFF per client type (web, mobile, partner) lets the mobile team change its API without negotiating with the web team. A GraphQL gateway (for example Apollo Federation) lets clients request exact fields across services. Both avoid chatty clients; the BFF is simpler to secure and cache.
+
+**Load balancer vs gateway vs mesh.**
+
+| | Load balancer | API gateway | Service mesh |
+|---|---|---|---|
+| Traffic | Anywhere | North-south | East-west |
+| Understands | Connections (L4) or HTTP basics (L7) | Routes, consumers, keys, plans | Service identities and calls |
+| Typical features | Health checks, balancing algorithms | Auth, quotas, aggregation | mTLS, retries, traffic splitting, telemetry |
+
+**Discovery.** Instance IPs change with autoscaling, deploys and failures, so callers look them up at runtime.
+
+- **Client-side discovery:** the caller queries the registry and load-balances itself (Eureka with Spring Cloud LoadBalancer, gRPC client balancing). No extra hop, but logic in every language.
+- **Server-side discovery:** the caller hits a stable address (AWS ALB target groups, Kubernetes Service) that picks an instance. Simple clients, one more hop.
+- **Registries make a CAP choice:** Consul, etcd and ZooKeeper are CP (Raft or ZAB); Eureka is AP and prefers stale-but-available answers.
+- **Kubernetes:** a Service gets a stable ClusterIP and DNS name. EndpointSlices hold pods that pass readiness, and kube-proxy spreads connections across them. It balances connections, not requests, so a long-lived gRPC (HTTP/2) connection pins a client to one pod. Use a headless Service with client-side balancing, or a mesh.
+
+**Mesh mechanics.** A sidecar proxy (Envoy in Istio, a Rust micro-proxy in Linkerd) sits next to each instance and intercepts its traffic. The **data plane** (proxies) handles every request. The **control plane** pushes config and certificates; if it fails, proxies keep their last config. Sidecarless modes, such as Istio ambient mode with a per-node `ztunnel`, cut the per-pod cost. Deployment and Kubernetes basics are in [Kubernetes for app engineers](/courses/devops-cloud/kubernetes-for-app-engineers).
+
+## Numbers to know
+
+- **Serial availability:** 0.999^N. 8 services at 99.9% ≈ 99.2%, about 344 minutes down per 30-day month instead of 43.
+- **Team ratio:** aim for no more services than people to own them; several services per engineer is a warning sign.
+- **Gateway overhead:** about a millisecond or a few per request for a tuned proxy; slow plugins (remote auth per request) add far more.
+- **Mesh overhead:** two extra proxy hops per call, typically around a millisecond or less at the median per hop, more at the tail.
+- **Discovery lag:** registry propagation, client cache refresh and DNS TTLs mean a dead address can be served for seconds. Keep DNS TTLs to a few seconds.
+- **First extraction:** pick something like notifications or search, not billing; the first one is where you build the pipelines and observability.
+
+## Trade-offs
+
+| Option | Wins | Costs | Use when |
+|---|---|---|---|
+| Modular monolith | One deploy, ACID transactions, cheap refactors | Shared release train, scale everything together | Early product, under ~3–4 teams |
+| Microservices | Independent deploys, scaling and failure | Network calls, eventual consistency, ops load | Teams blocking each other, divergent scaling |
+| API gateway | One consistent edge for auth, limits, routing | Extra hop, a critical component | Any external API over several services |
+| BFF per client | Client teams own their API shape | More services; duplicated logic risk | Web and mobile need different payloads |
+| Client-side discovery | No extra hop, smart balancing | Library per language | gRPC, homogeneous stack |
+| Server-side discovery | Simple, language-agnostic clients | Extra hop, LB must be HA | Most platforms, Kubernetes default |
+| Service mesh | mTLS, retries and telemetry everywhere without code | Latency, resources, platform team | Dozens of services, zero-trust requirement |
+
+## Failure modes
+
+- **Distributed monolith.** Symptom: every feature deploys three services together. Fix: redraw boundaries around capabilities, or merge.
+- **Gateway outage takes down everything.** Cause: a bad routing rule pushed globally, or one instance. Fix: many stateless instances across zones, staged config rollouts.
+- **God gateway.** Symptom: product managers review gateway changes. Fix: move rules into services and composition into BFFs.
+- **Uneven gRPC load.** Symptom: one pod at 90% CPU, others idle, behind a ClusterIP Service. Cause: connection-level balancing. Fix: headless Service with client-side balancing, or a mesh.
+- **Errors during deploys.** Cause: instances get traffic before warm-up, or are killed before deregistration propagates. Fix: readiness probes, fail readiness first on shutdown, then drain.
+- **Cascading timeouts across the call graph.** Fix: per-hop timeouts within a deadline, bulkheads and breakers (see [Resilience: retries, breakers and bulkheads](/courses/system-design-interviews/resilience-retries-breakers-bulkheads)).
+
+## Likely follow-ups
+
+**When would you not split?**
+A small team, one product, no conflicting scaling or compliance needs. A modular monolith behind a load balancer scales horizontally, and the database is usually the bottleneck either way. I would split later along the module seams I already enforce.
+
+**Gateway vs service mesh: do I need both?**
+They solve different traffic. The gateway is policy for outside callers: keys, quotas, TLS at the edge. The mesh is policy between services: mTLS identity, retries, canaries. Small systems need only the gateway; large multi-team platforms often run both.
+
+**How do services share data without sharing a database?**
+Through the owning service's API for reads that need fresh data, and through published events for everything else. Consumers keep their own read models built from those events. Cross-service writes become sagas.
+
+**How do you migrate a live monolith?**
+Strangler fig. Put a facade in front, extract one capability with its own data, keep data in sync with CDC, shadow and compare responses, shift traffic gradually, cut over and delete the old code.
+
+## Common wrong answers
+
+- **"Microservices scale better, so start with them."** A monolith scales horizontally too. Split for team independence, divergent load or isolation, not by default.
+- **"Services can share the database to save work."** Then neither can change its schema. Each service owns its data.
+- **"Put auth, routing and business rules in the gateway."** Keep the gateway to cross-cutting concerns; business logic belongs in services.
+- **"Kubernetes balances every request evenly."** kube-proxy balances connections. HTTP/2 and gRPC need request-level balancing.
+
+## Takeaway
+
+Split only where independence pays for the network, data and ops cost, and draw boundaries around capabilities that own their data. Then add a thin gateway at the edge, BFFs per client, discovery from the platform, and a mesh only when scale demands it.
+
+## Further reading
+
+- [Martin Fowler, MonolithFirst](https://martinfowler.com/bliki/MonolithFirst.html)
+- [Chris Richardson, Pattern: API Gateway / Backends for Frontends](https://microservices.io/patterns/apigateway.html)
+- [Kubernetes docs, Service](https://kubernetes.io/docs/concepts/services-networking/service/)

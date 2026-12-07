@@ -51,6 +51,8 @@ import L23Lesson from "./24-tool-calling-and-prompt-injection/lesson.mdx";
 import { quiz as L23Quiz } from "./24-tool-calling-and-prompt-injection/quiz";
 import L24Lesson from "./25-scaling-laws-and-training-memory/lesson.mdx";
 import { quiz as L24Quiz } from "./25-scaling-laws-and-training-memory/quiz";
+import L25Lesson from "./26-prompt-vs-rag-vs-fine-tuning/lesson.mdx";
+import { quiz as L25Quiz } from "./26-prompt-vs-rag-vs-fine-tuning/quiz";
 
 /** Lesson bodies and quizzes for each available lecture, keyed by slug. */
 export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }> = {
@@ -79,4 +81,5 @@ export const lessons: Record<string, { Lesson: ComponentType; quiz: Question[] }
   "positional-encodings-and-long-context": { Lesson: L22Lesson, quiz: L22Quiz },
   "tool-calling-and-prompt-injection": { Lesson: L23Lesson, quiz: L23Quiz },
   "scaling-laws-and-training-memory": { Lesson: L24Lesson, quiz: L24Quiz },
+  "prompt-vs-rag-vs-fine-tuning": { Lesson: L25Lesson, quiz: L25Quiz },
 };

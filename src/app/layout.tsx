@@ -44,6 +44,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               Grok<span className="text-accent">stack</span>
             </Link>
             <div className="flex items-center gap-4">
+              <Link href="/plan" className="text-sm text-muted hover:text-text">Plan</Link>
+              <Link href="/mocks" className="text-sm text-muted hover:text-text">Mocks</Link>
               <PracticeLink />
               <SyncBadge />
               <ThemeToggle />
